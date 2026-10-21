@@ -7,144 +7,335 @@ import (
 	"strings"
 )
 
+// This file condenses command output for a model, under three rules taken from
+// what makes a filter like this safe to run unattended:
+//
+//  1. Fail open. A producer this file does not recognise, and any line it does
+//     not fully understand, is returned unchanged. Only the lossless pass —
+//     dropping escape sequences a terminal acts on rather than shows — runs on
+//     everything.
+//  2. Only fold a producer's own grammar. Rows of passing tests are folded
+//     only when the command says it is a test runner, the rows match that
+//     runner's pass syntax, the tests have a result line to pair them with,
+//     and the run failed. A log line that happens to start with PASS, or a
+//     `=== RUN` whose test has not reported yet, is not a pass.
+//  3. Say what was taken, and never cost more. Every fold is a line naming the
+//     count, folds that would not make the text shorter are not made, and a
+//     line that carries a failure word is never folded away at all.
+//
+// Nothing here is allowed to touch what wanctl itself appends to the output —
+// the truncation notice and the device-copy note. Escape sequences that would
+// span those notices (an OSC or DCS whose terminator was cut off by the byte
+// cap) are refused by the pattern below, and the notices' own lines are
+// protected from every fold.
+
+// escapeSequence matches what a terminal acts on rather than shows: CSI
+// (colour, cursor, erase), OSC (titles, hyperlinks), DCS/SOS/PM/APC strings,
+// charset designations and the two-byte escapes. Every alternative stops at a
+// newline and is length-bounded: a sequence cannot legitimately contain one,
+// and one that appears to (its terminator fell past a truncation boundary) must
+// not be allowed to swallow the notice printed after it.
+var escapeSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]` +
+	`|\][^\x07\x1b\n]{0,1000}(?:\x07|\x1b\\)` +
+	`|[PX^_][^\x1b\n]{0,1000}\x1b\\` +
+	`|[()][0-9A-Za-z]` +
+	`|[78=>DEHMc])`)
+
+// progressFrame matches a redrawn frame that reports progress and nothing else:
+// a tqdm/rich bar, a `done/total` counter, an ffmpeg encode line.
+var progressFrame = regexp.MustCompile(`\d{1,3}%|\b\d+/\d+\b|\[\d+:\d+<|\bframe=\s*\d+|\bit/s\b|\b[0-9.]+ ?[kKMGT]i?B/s\b`)
+
+// signalWord marks a line or frame that carries a diagnosis. Such text is never
+// dropped by any fold here: it is the reason the model ran the command.
+var signalWord = regexp.MustCompile(`(?i)\b(?:errors?|fail(?:ed|s|ure)?|panics?|fatal|denied|refused|forbidden|traceback|assert(?:ion)?|exception|mismatch|corrupt(?:ed)?|invalid|unable|warnings?)\b`)
+
+// protectedLine marks text wanctl itself appended, which no fold may touch.
+var protectedLine = regexp.MustCompile(`wanctl truncated|output truncated: showing last|the device kept the first|the device could not keep|the device did not keep`)
+
+// Producer grammars. Each pattern is the pass row a specified runner prints and
+// nothing else; see the file comment for why bare PASS/ok/test prefixes are not
+// enough.
+var (
+	goTestRun     = regexp.MustCompile(`^=== (?:RUN|PAUSE|CONT)\s+(\S+)`)
+	goTestResult  = regexp.MustCompile(`^\s*--- (PASS|FAIL|SKIP|BENCH): (\S+)`)
+	goPackageOK   = regexp.MustCompile(`^ok\s+\S`)
+	cargoTestOK   = regexp.MustCompile(`^test\s+.+\s\.\.\.\sok$`)
+	jsTestPass    = regexp.MustCompile(`^(?:\(pass\)|✓|✔|√)\s`)
+	pytestPassed  = regexp.MustCompile(`^\S+::\S+\s+PASSED\b`)
+	passFoldLimit = 2 // fold a run of at least this many passing results
+)
+
+type producer int
+
+const (
+	prodUnknown producer = iota
+	prodGoTest
+	prodCargoTest
+	prodJSTest
+	prodPytest
+)
+
+// producerOf reads the command a caller ran, which is the one piece of context
+// a generic output filter cannot have. Anything not named here is unknown and
+// gets the lossless pass only.
+//
+// The patterns are anchored on a command boundary rather than matched as
+// substrings: "cargo test" contains "go test", and reading it as Go's runner
+// would fold cargo's rows by the wrong grammar.
+var (
+	goTestCommand = regexp.MustCompile(`(?:^|[\s;&|(])go\s+test\b|(?:^|\s)gotestsum\b`)
+	cargoCommand  = regexp.MustCompile(`(?:^|[\s;&|(])cargo\s+(?:test|nextest)\b`)
+	jsTestCommand = regexp.MustCompile(`(?:^|[\s;&|(])(?:npx\s+)?(?:vitest|jest|mocha)\b|(?:^|[\s;&|(])(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test\b|--test\b`)
+	pytestCommand = regexp.MustCompile(`(?:^|[\s;&|(])(?:pytest|py\.test)\b|python[0-9.]*\s+-m\s+pytest\b`)
+)
+
+func producerOf(command string) producer {
+	c := strings.ToLower(command)
+	switch {
+	case cargoCommand.MatchString(c):
+		return prodCargoTest
+	case jsTestCommand.MatchString(c):
+		return prodJSTest
+	case pytestCommand.MatchString(c):
+		return prodPytest
+	case goTestCommand.MatchString(c):
+		return prodGoTest
+	}
+	return prodUnknown
+}
+
 // leanOutput is a command's output as the model receives it. Unless the
 // operator set WANCTL_MCP_LEAN=1 that is exactly what the device sent; with it,
 // the output is condensed first (see condenseOutput). The switch is read on
 // every call, like WANCTL_MCP_ALLOW_UNSAFE_TRUST_SERVER.
 //
 // code is the command's exit status, and 0 for output of a command that is
-// still running: there is no failure yet to read it for.
-func leanOutput(s string, code int) string {
+// still running: there is no failure yet to read it for. command is what the
+// caller ran — the one piece of context a generic output filter cannot have,
+// and what decides whether a runner's pass rows may be folded at all.
+func leanOutput(s string, code int, command string) string {
 	if s == "" || os.Getenv("WANCTL_MCP_LEAN") != "1" {
 		return s
 	}
-	return condenseOutput(s, code)
+	return condenseOutput(s, code, command)
 }
 
-// foldAfter is the longest run kept as it is. A shorter one costs about what
-// the line that would replace it costs.
-const foldAfter = 3
-
-// ansiSequence matches what a terminal acts on rather than shows: CSI (colour,
-// cursor movement, erasing), OSC (titles, hyperlinks) ended by BEL or ST, the
-// DCS/SOS/PM/APC strings, charset designations and the two-byte escapes. On the
-// way to the model each one becomes visible text such as \x1b[1;32m — tokens
-// that say nothing about what the command did.
-var ansiSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[()][0-9A-Za-z]|[78=>DEHMc])`)
-
-// passedTest matches a line, trimmed, that only reports a test that passed, as
-// go test (-v), cargo test, pytest -v, jest, vitest, mocha, bun and node --test
-// print it. Failures, skips, logs and summaries never match: they are what a
-// failed run is read for.
-var passedTest = regexp.MustCompile(`^(?:` +
-	`=== (?:RUN|PAUSE|CONT)\s+\S.*` +
-	`|--- PASS:\s+\S.*` +
-	`|PASS(?:\s+\S.*)?` +
-	`|ok\s+\S+\s+(?:\(cached\)|[0-9.]+s)(?:\s.*)?` +
-	`|\?\s+\S+\s+\[no test files\]` +
-	`|test .+ \.\.\. ok` +
-	`|\S+::\S+\s+PASSED(?:\s+\[\s*\d+%\])?` +
-	`|\(pass\)\s+\S.*` +
-	`|[✓✔√]\s+\S.*` +
-	`)$`)
-
-// condenseOutput takes out of command output what a terminal would have hidden
-// and what a person would skim past:
-//
-//   - escape sequences;
-//   - the frames of a progress bar or spinner, redrawn with a carriage return:
-//     only the last thing written on a line is kept;
-//   - more than foldAfter identical lines in a row: the first stays, followed
-//     by a line saying how many more there were;
-//   - when the command failed (code != 0), more than foldAfter lines in a row
-//     that only report passing tests, replaced by a line counting them. A run
-//     that passed is left whole: what ran is then the answer.
-//
-// Every fold says what it took. Nothing changes on the device: offsets, byte
-// counts and the spilled copy still describe what the command wrote, and
-// wanctl_read is never condensed, so the exact bytes are one redirect away.
-func condenseOutput(s string, code int) string {
-	lines := strings.Split(resolveCarriageReturns(ansiSequence.ReplaceAllString(s, "")), "\n")
-	if code != 0 {
-		lines = foldPassedTests(lines)
-	}
-	return strings.Join(collapseRepeats(lines), "\n")
-}
-
-// resolveCarriageReturns keeps, of each line, what was written after its last
-// carriage return — what the terminal ended up showing. A line that ends with
-// one, or is cleared with spaces before the next frame, keeps the last
-// non-blank text instead, so the final state of a progress bar survives. CRLF
-// is a line ending, not a redraw.
-func resolveCarriageReturns(s string) string {
-	if !strings.Contains(s, "\r") {
+// condenseOutput returns a command's output with escape sequences removed and,
+// when the output is long enough to be worth it and the command is one it knows,
+// its noise folded away. Exit code and command are what decide whether folding
+// is safe at all: a run that passed is left whole, because then what ran is the
+// answer, and an unrecognised command is only ever stripped of escapes.
+func condenseOutput(s string, code int, command string) string {
+	if s == "" {
 		return s
 	}
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	for i, line := range lines {
+	clean := escapeSequence.ReplaceAllString(s, "")
+	if clean == "" {
+		return clean
+	}
+	hadFinalNewline := strings.HasSuffix(clean, "\n")
+	lines := collapseRedraws(strings.Split(strings.TrimSuffix(clean, "\n"), "\n"))
+	lines = foldProducer(lines, code, producerOf(command))
+	lines = collapseRepeats(lines, !hadFinalNewline)
+	out := strings.Join(lines, "\n") + "\n"
+	if !hadFinalNewline {
+		out = strings.TrimSuffix(out, "\n")
+	}
+	// Never hand back something longer than the lossless pass: a fold that does
+	// not pay for itself is not made.
+	if len(out) > len(clean) {
+		return clean
+	}
+	return out
+}
+
+// collapseRedraws replaces a line rewritten in place with a carriage return by
+// what the terminal ended up showing, but keeps every frame when the frames are
+// not all progress output or when any of them carries a diagnosis. A dropped
+// frame's count is named, so the model can ask for the raw text.
+func collapseRedraws(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
 		if !strings.Contains(line, "\r") {
+			out = append(out, line)
 			continue
 		}
 		frames := strings.Split(line, "\r")
-		lines[i] = ""
-		for j := len(frames) - 1; j >= 0; j-- {
-			if strings.TrimSpace(frames[j]) != "" {
-				lines[i] = frames[j]
+		kept := make([]string, 0, len(frames))
+		for _, frame := range frames {
+			if frame = strings.TrimRight(frame, " \t"); strings.TrimSpace(frame) != "" {
+				kept = append(kept, frame)
+			}
+		}
+		if len(kept) <= 1 {
+			out = append(out, kept...)
+			continue
+		}
+		// The last frame is what the terminal showed, so it always stays. The
+		// frames before it are dropped only when every one of them is progress
+		// output with no diagnosis in it; anything else is information, and is
+		// printed on its own line instead.
+		last := kept[len(kept)-1]
+		droppable := true
+		for _, frame := range kept[:len(kept)-1] {
+			if !progressFrame.MatchString(frame) || signalWord.MatchString(frame) {
+				droppable = false
 				break
 			}
 		}
+		if droppable {
+			out = append(out, fmt.Sprintf("%s  (last of %d redraws)", last, len(kept)))
+			continue
+		}
+		out = append(out, kept...)
 	}
-	return strings.Join(lines, "\n")
+	return out
 }
 
-// foldPassedTests replaces each run of more than foldAfter passing-test lines
-// with a line counting them.
-func foldPassedTests(lines []string) []string {
+// foldProducer folds the rows a known runner prints for tests that passed.
+// Only a failed run is folded: in a run that passed, the list of what ran is
+// the result.
+func foldProducer(lines []string, code int, p producer) []string {
+	if code == 0 {
+		return lines
+	}
+	switch p {
+	case prodGoTest:
+		return foldPassRows(foldGoTest(lines), goPackageOK)
+	case prodCargoTest:
+		return foldPassRows(lines, cargoTestOK)
+	case prodJSTest:
+		return foldPassRows(lines, jsTestPass)
+	case prodPytest:
+		return foldPassRows(lines, pytestPassed)
+	}
+	return lines
+}
+
+// foldGoTest pairs each `=== RUN name` with the result line that names the same
+// test, and folds the pair only when the result says PASS. A test that has not
+// reported, a FAIL or a SKIP, and any log line in between are kept verbatim —
+// that is where a failing run's reason is.
+func foldGoTest(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	type block struct{ lines []string }
+	var pending []block
+
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		if len(pending) >= passFoldLimit {
+			out = append(out, fmt.Sprintf("[... %d passing tests omitted ...]", len(pending)))
+		} else {
+			for _, b := range pending {
+				out = append(out, b.lines...)
+			}
+		}
+		pending = nil
+	}
+
+	for i := 0; i < len(lines); {
+		if m := goTestRun.FindStringSubmatch(lines[i]); m != nil && !protectedLine.MatchString(lines[i]) {
+			name, end, verdict := m[1], i+1, ""
+			// A test's block runs to the line that reports the test itself.
+			// Subtest announcements and results in between belong to it, and a
+			// subtest that did not pass makes the parent fail too, so the worst
+			// verdict seen wins.
+			for ; end < len(lines); end++ {
+				if r := goTestResult.FindStringSubmatch(lines[end]); r != nil {
+					if r[2] != name && !strings.HasPrefix(r[2], name+"/") {
+						break
+					}
+					if verdict == "" || r[1] != "PASS" {
+						verdict = r[1]
+					}
+					continue
+				}
+				if m2 := goTestRun.FindStringSubmatch(lines[end]); m2 != nil {
+					if strings.HasPrefix(m2[1], name+"/") {
+						continue
+					}
+					break // another test started before this one reported
+				}
+			}
+			if verdict == "PASS" {
+				pending = append(pending, block{lines: lines[i:end]})
+				if end < len(lines) && goTestResult.MatchString(lines[end]) {
+					end++
+				}
+				i = end
+				continue
+			}
+			flush()
+			if end < len(lines) && goTestResult.MatchString(lines[end]) && verdict != "" {
+				end++
+			}
+			out = append(out, lines[i:end]...)
+			i = end
+			continue
+		}
+		// A result line whose test did not announce itself: still a pass row.
+		if m := goTestResult.FindStringSubmatch(lines[i]); m != nil && m[1] == "PASS" && !protectedLine.MatchString(lines[i]) {
+			pending = append(pending, block{lines: lines[i : i+1]})
+			i++
+			continue
+		}
+		flush()
+		out = append(out, lines[i])
+		i++
+	}
+	flush()
+	return out
+}
+
+// foldPassRows folds runs of a runner's pass row, leaving every other line —
+// failures, logs, summaries — exactly where it was.
+func foldPassRows(lines []string, pass *regexp.Regexp) []string {
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); {
-		j := i
-		for j < len(lines) && passedTest.MatchString(strings.TrimSpace(lines[j])) {
-			j++
-		}
-		if j == i {
+		if !pass.MatchString(strings.TrimSpace(lines[i])) || protectedLine.MatchString(lines[i]) {
 			out = append(out, lines[i])
 			i++
 			continue
 		}
-		run, announced := lines[i:j], ""
-		if n := len(run); j < len(lines) && strings.HasPrefix(strings.TrimSpace(run[n-1]), "=== ") {
-			// go test -v names a test before its output: the output that
-			// follows the run belongs to the last test announced, often the
-			// one that failed, so its name stays next to it.
-			run, announced = run[:n-1], run[n-1]
+		j := i
+		for j < len(lines) && pass.MatchString(strings.TrimSpace(lines[j])) && !protectedLine.MatchString(lines[j]) {
+			j++
 		}
-		if len(run) > foldAfter {
-			out = append(out, fmt.Sprintf("[... %d passing-test lines omitted ...]", len(run)))
+		if n := j - i; n >= passFoldLimit {
+			out = append(out, fmt.Sprintf("[... %d passing tests omitted ...]", n))
 		} else {
-			out = append(out, run...)
-		}
-		if announced != "" {
-			out = append(out, announced)
+			out = append(out, lines[i:j]...)
 		}
 		i = j
 	}
 	return out
 }
 
-// collapseRepeats keeps the first of more than foldAfter identical non-blank
-// lines in a row and says how many more there were.
-func collapseRepeats(lines []string) []string {
+// collapseRepeats folds a line printed over and over — a poll loop waiting for
+// a port, a retry — but only when the replacement is actually shorter, and
+// never the last line of a partial write: that line is still being written and
+// its remainder arrives in the next poll.
+func collapseRepeats(lines []string, endsMidLine bool) []string {
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); {
 		j := i + 1
 		for j < len(lines) && lines[j] == lines[i] {
 			j++
 		}
-		if n := j - i; n > foldAfter && strings.TrimSpace(lines[i]) != "" {
-			out = append(out, lines[i], fmt.Sprintf("[... previous line repeated %d more times ...]", n-1))
-		} else {
-			out = append(out, lines[i:j]...)
+		n := j - i
+		if n >= 3 && strings.TrimSpace(lines[i]) != "" && !protectedLine.MatchString(lines[i]) &&
+			!(endsMidLine && j == len(lines)) {
+			block := strings.Join(lines[i:j], "\n")
+			replacement := lines[i] + "\n" + fmt.Sprintf("[... previous line repeated %d more times ...]", n-1)
+			if len(replacement) < len(block) {
+				out = append(out, lines[i], fmt.Sprintf("[... previous line repeated %d more times ...]", n-1))
+				i = j
+				continue
+			}
 		}
+		out = append(out, lines[i:j]...)
 		i = j
 	}
 	return out

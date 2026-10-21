@@ -79,7 +79,7 @@ func workspaceText(ref client.WorkspaceRef, r *protocol.WorkspaceResult) string 
 	if r.Done {
 		exit = r.Code
 	}
-	output := leanOutput(r.Output, exit)
+	output := leanOutput(r.Output, exit, "")
 	if output == "" {
 		if r.Done && r.OutputBytes == 0 {
 			b.WriteString("(no output)\n")

@@ -1087,10 +1087,10 @@ func mcpExec(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallToolR
 		}
 		out := fmt.Sprintf("exit: %d\n", res.Code)
 		if stdout.total > 0 {
-			out += lineEnded(leanOutput(stdout.tailText(res), res.Code))
+			out += lineEnded(leanOutput(stdout.tailText(res), res.Code, command))
 		}
 		if stderr.total > 0 {
-			out += "--- stderr ---\n" + lineEnded(leanOutput(stderr.clampText(), res.Code))
+			out += "--- stderr ---\n" + lineEnded(leanOutput(stderr.clampText(), res.Code, command))
 		}
 		if stdout.total == 0 && stderr.total == 0 {
 			out += "(no output)\n"
@@ -1333,7 +1333,7 @@ func mcpExecPoll(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallT
 			out, exit = fmt.Sprintf("state: done, exit: %d, next_offset: %d\n", code, newOffset), code
 		}
 		if buf.total > 0 {
-			out += lineEnded(leanOutput(buf.clampText(), exit))
+			out += lineEnded(leanOutput(buf.clampText(), exit, ""))
 		} else {
 			out += "(no new output)\n"
 		}

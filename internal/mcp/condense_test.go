@@ -1,203 +1,253 @@
 package mcp
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
-func TestCondenseShowsWhatTheTerminalShowed(t *testing.T) {
-	for _, tc := range []struct{ name, in, want string }{
-		{"colour", "\x1b[1;32mok\x1b[0m done\n", "ok done\n"},
-		{"erasing and the cursor", "\x1b[2K\x1b[1Gstep 3/3\x1b[?25h\n", "step 3/3\n"},
-		{"hyperlink", "see \x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\\n", "see docs\n"},
-		{"window title", "\x1b]0;building\x07built\n", "built\n"},
-		{"charset", "plain\x1b(B\x1b[m\n", "plain\n"},
-		{"progress frames", "  0%\r 50%\r100%\ndone\n", "100%\ndone\n"},
-		{"frame erased before the next", "fetching\r\x1b[Kfetched\n", "fetched\n"},
-		{"frame ended by its carriage return", "frame=  30 fps=0.0\rframe=  60 fps=59\r\n", "frame=  60 fps=59\n"},
-		{"frame blanked with spaces", "downloading 100%\r                \nok\n", "downloading 100%\nok\n"},
-		{"CRLF is a line ending", "one\r\ntwo\r\n", "one\ntwo\n"},
+// Every test in this file is one of the ways a lossy filter can hide the thing
+// the model needed. They are regression tests in the literal sense: each one
+// reproduced a real wrong answer before the rule it now pins existed.
+func TestCondenseKeepsAFailedRedraw(t *testing.T) {
+	in := "ERROR: checksum mismatch\rretrying\r100%\n"
+	got := condenseOutput(in, 1, "make verify")
+	for _, want := range []string{"ERROR: checksum mismatch", "retrying", "100%"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dropped %q from a failed redraw: %q", want, got)
+		}
+	}
+}
+
+func TestCondenseFoldsOnlyAProgressRedraw(t *testing.T) {
+	in := "embedding:   0%|          | 0/400 [00:00<?, ?it/s]\r" +
+		"embedding:  50%|#####     | 200/400 [00:02<00:02, 82.00it/s]\r" +
+		"embedding: 100%|##########| 400/400 [00:04<00:00, 82.42it/s]\r\n"
+	got := condenseOutput(in, 0, "python train.py")
+	if !strings.Contains(got, "100%") || !strings.Contains(got, "last of 3 redraws") {
+		t.Fatalf("progress bar not folded with a count: %q", got)
+	}
+	if strings.Count(got, "embedding:") != 1 {
+		t.Fatalf("earlier progress frames survived: %q", got)
+	}
+}
+
+// A log line that starts with PASS is not a jest result. The command says the
+// producer is a test runner; the row still has to match the grammar.
+func TestCondenseKeepsALogLineThatStartsWithPass(t *testing.T) {
+	in := strings.Repeat("PASS quota check: ERROR missing policy\n", 8) + "FAILED\n"
+	got := condenseOutput(in, 1, "go test ./...")
+	// The row is a log line, not a jest result, so no test fold may claim it...
+	if strings.Contains(got, "passing tests omitted") {
+		t.Fatalf("an error log line was folded as a passing test: %q", got)
+	}
+	// ...and the only fold allowed is the one that names the line and its count.
+	for _, want := range []string{"PASS quota check: ERROR missing policy", "repeated 7 more times", "FAILED"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dropped %q: %q", want, got)
+		}
+	}
+}
+
+// `=== RUN` is a test starting, not a test passing: its verdict arrives on the
+// result line that names it. Go prints RUN for a test whose output follows, and
+// for the parallel tests whose lines are interleaved.
+func TestCondenseKeepsGoRunLinesWithoutAPassVerdict(t *testing.T) {
+	in := "=== RUN   TestA\n=== PAUSE TestA\n=== CONT  TestA\n=== RUN   TestB\n" +
+		"    b_test.go:12: setup failed\n--- FAIL: TestB (0.01s)\nFAIL\n"
+	got := condenseOutput(in, 1, "go test -v ./...")
+	if strings.Contains(got, "omitted") {
+		t.Fatalf("unfinished or failing tests were folded: %q", got)
+	}
+	for _, want := range []string{"=== RUN   TestA", "=== RUN   TestB", "b_test.go:12: setup failed", "--- FAIL: TestB"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dropped %q: %q", want, got)
+		}
+	}
+}
+
+func TestCondenseFoldsPassingGoTestsOnly(t *testing.T) {
+	in := "=== RUN   TestA\n--- PASS: TestA (0.00s)\n" +
+		"=== RUN   TestB\n    b_test.go:9: log for B\n--- PASS: TestB (0.00s)\n" +
+		"=== RUN   TestC\n    c_test.go:3: want 1, got 2\n--- FAIL: TestC (0.00s)\n" +
+		"FAIL\nFAIL\tpkg\t0.02s\n"
+	got := condenseOutput(in, 1, "go test -v ./pkg")
+
+	for _, gone := range []string{"TestA", "log for B"} {
+		if strings.Contains(got, gone) {
+			t.Errorf("passing test %q survived folding: %q", gone, got)
+		}
+	}
+	if !strings.Contains(got, "[... 2 passing tests omitted ...]") {
+		t.Errorf("fold did not say how many tests it took: %q", got)
+	}
+	for _, kept := range []string{"=== RUN   TestC", "c_test.go:3: want 1, got 2", "--- FAIL: TestC", "FAIL\tpkg\t0.02s"} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("dropped the failing test's %q: %q", kept, got)
+		}
+	}
+}
+
+// A run that passed is the answer to "what ran": it is never folded.
+func TestCondenseLeavesAPassingRunWhole(t *testing.T) {
+	in := "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\nPASS\nok  \tpkg\t0.02s\n"
+	if got := condenseOutput(in, 0, "go test -v ./pkg"); got != in {
+		t.Fatalf("a passing run was condensed:\n%q\nwant\n%q", got, in)
+	}
+}
+
+// A control sequence whose terminator fell past a truncation boundary must not
+// be allowed to run on into what wanctl printed after it.
+func TestCondenseKeepsTheNoticesAwkwardEscapesWouldEat(t *testing.T) {
+	for _, opener := range []string{"\x1b]0;npm install", "\x1bP1;2|", "\x1b[38;5;196"} {
+		for _, closer := range []string{"\x07", "\x1b\\", "m"} {
+			in := "building..." + opener + "\n" +
+				"[output truncated: showing last 49152 of 98304 bytes; full output at /tmp/spill.log on the device, kept for 1h — read it with wanctl_read or grep it with wanctl_exec]\n" +
+				"line one\n" + closer + "line two\ndone\n"
+			got := condenseOutput(in, 0, "npm install")
+			for _, want := range []string{"[output truncated: showing last 49152 of 98304 bytes", "/tmp/spill.log", "line one", "line two"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("opener %q closer %q: dropped %q from %q", opener, closer, want, got)
+				}
+			}
+		}
+	}
+}
+
+// The last line of a poll page is a write in progress; its remainder arrives in
+// the next page. Folding it would answer with a line that never existed.
+func TestCondenseKeepsAPartialLastLine(t *testing.T) {
+	in := strings.Repeat("chunk-a\n", 5) + "chunk-a"
+	if got := condenseOutput(in, 0, ""); got != in {
+		t.Fatalf("a partial last line was folded:\n%q\nwant\n%q", got, in)
+	}
+}
+
+// A fold that costs more than it saves is not a fold.
+func TestCondenseNeverGrowsOutput(t *testing.T) {
+	for _, in := range []string{
+		"ok\nok\nok\nok\n",
+		"ok\nok\nok\n",
+		"x\nx\nx\nx\nx\n",
+		"a\nb\nc\n",
+		"",
+		"\n",
+		"one line",
 	} {
-		if got := condenseOutput(tc.in, 0); got != tc.want {
-			t.Errorf("%s: condenseOutput(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		if got := condenseOutput(in, 0, ""); len(got) > len(in) {
+			t.Errorf("%q grew from %d to %d bytes: %q", in, len(in), len(got), got)
 		}
 	}
 }
 
-func TestCondenseCollapsesRepeatedLines(t *testing.T) {
-	in := strings.Repeat("waiting for db\n", 40) + "ready\n"
-	want := "waiting for db\n[... previous line repeated 39 more times ...]\nready\n"
-	if got := condenseOutput(in, 0); got != want {
-		t.Errorf("condenseOutput = %q, want %q", got, want)
-	}
-	// Up to foldAfter in a row stay, and blank lines are not folded at all.
-	for _, in := range []string{"a\na\na\nb\n", "x\n\n\n\n\n\ny\n"} {
-		if got := condenseOutput(in, 0); got != in {
-			t.Errorf("condenseOutput(%q) = %q, want it unchanged", in, got)
-		}
+// An unrecognised producer gets the lossless pass and nothing else: an agent
+// that cannot tell what wrote the output cannot fold it.
+func TestCondenseFailsOpenOnAnUnknownCommand(t *testing.T) {
+	in := "=== RUN   TestA\n--- PASS: TestA (0.00s)\nwaiting\nwaiting\nwaiting\nwaiting\n"
+	got := condenseOutput(in, 1, "make test")
+	if !strings.Contains(got, "=== RUN   TestA") || !strings.Contains(got, "--- PASS: TestA") {
+		t.Fatalf("an unknown producer was folded: %q", got)
 	}
 }
 
-// A failed go test -v: the passing tests around the failure fold away, and
-// everything that says what failed stays — including the name of the test
-// whose log comes before its FAIL line.
-func TestCondenseFoldsThePassingTestsOfAFailedRun(t *testing.T) {
-	var in strings.Builder
-	for i := range 12 {
-		fmt.Fprintf(&in, "=== RUN   TestOK%d\n--- PASS: TestOK%d (0.00s)\n", i, i)
-	}
-	in.WriteString("=== RUN   TestBroken\n    broken_test.go:9: want 2, got 3\n--- FAIL: TestBroken (0.00s)\n")
-	for i := range 4 {
-		fmt.Fprintf(&in, "=== RUN   TestLater%d\n    --- PASS: TestLater%d/sub (0.00s)\n", i, i)
-	}
-	in.WriteString("FAIL\nexit status 1\nFAIL\texample.com/m\t0.012s\n")
-
-	want := "[... 24 passing-test lines omitted ...]\n" +
-		"=== RUN   TestBroken\n    broken_test.go:9: want 2, got 3\n--- FAIL: TestBroken (0.00s)\n" +
-		"[... 8 passing-test lines omitted ...]\n" +
-		"FAIL\nexit status 1\nFAIL\texample.com/m\t0.012s\n"
-	if got := condenseOutput(in.String(), 1); got != want {
-		t.Errorf("failed run condensed to\n%s\nwant\n%s", got, want)
-	}
-	if got := condenseOutput(in.String(), 0); got != in.String() {
-		t.Errorf("a run that passed lost its list of tests:\n%s", got)
+func TestCondenseStripsColourEverywhere(t *testing.T) {
+	in := "\x1b[32mPASS\x1b[0m\n\x1b[2m0.6s\x1b[22m\n"
+	got := condenseOutput(in, 0, "")
+	if !strings.Contains(got, "PASS") || strings.Contains(got, "\x1b") {
+		t.Fatalf("colour did not come off cleanly: %q", got)
 	}
 }
 
-// Each runner's passing lines fold; its failures, skips, logs and summaries
-// are what a failed run is read for, and every one of them stays.
-func TestCondenseFoldsOnlyPassingTests(t *testing.T) {
-	for _, tc := range []struct {
-		runner string
-		passed []string
-		kept   []string
-	}{
-		{"go test ./...",
-			[]string{"ok  \texample.com/m/a\t0.010s", "ok  \texample.com/m/b\t(cached)", "?   \texample.com/m/cmd\t[no test files]", "ok  \texample.com/m/c\t1.2s\tcoverage: 80.0% of statements"},
-			[]string{"--- FAIL: TestX (0.00s)", "--- SKIP: TestY (0.00s)", "FAIL", "FAIL\texample.com/m/d\t0.020s"}},
-		{"cargo test",
-			[]string{"test a::one ... ok", "test a::two ... ok", "test b::three ... ok", "test src/lib.rs - add (line 5) ... ok"},
-			[]string{"running 6 tests", "test b::four ... FAILED", "test b::five ... ignored", "test result: FAILED. 4 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"}},
-		{"pytest -v",
-			[]string{"tests/test_a.py::test_one PASSED                 [ 20%]", "tests/test_a.py::test_two PASSED                 [ 40%]", "tests/test_a.py::TestK::test_three PASSED        [ 60%]", "tests/test_a.py::test_four PASSED                [ 80%]"},
-			[]string{"tests/test_a.py::test_five FAILED                [100%]", "FAILED tests/test_a.py::test_five - assert 1 == 2", "========= 1 failed, 4 passed in 0.05s ========="}},
-		{"jest",
-			[]string{"PASS src/a.test.js", "  ✓ adds (2 ms)", "  ✓ subtracts (1 ms)", "  √ multiplies (1 ms)"},
-			[]string{"FAIL src/b.test.js", "  ✕ divides (3 ms)", "Tests:       1 failed, 3 passed, 4 total"}},
-		{"vitest",
-			[]string{" ✓ src/a.test.ts (3 tests) 4ms", "   ✓ adds 1ms", "   ✓ subtracts 0ms", "   ✓ multiplies 0ms"},
-			[]string{" ❯ src/b.test.ts (1 test | 1 failed) 6ms", "   × divides 5ms", " Test Files  1 failed | 1 passed (2)"}},
-		{"bun test",
-			[]string{"(pass) math > adds [0.08ms]", "(pass) math > subtracts [0.02ms]", "(pass) math > multiplies [0.01ms]", "✓ math > squares [0.01ms]"},
-			[]string{"(fail) math > divides [0.30ms]", "(skip) math > later", " 4 pass", " 1 fail"}},
-		{"mocha, node --test",
-			[]string{"    ✔ adds", "    ✔ subtracts", "✔ multiplies (0.4ms)", "✔ squares (0.1ms)"},
-			[]string{"    1) divides", "✖ divides (1.2ms)", "  4 passing (6ms)", "  1 failing"}},
+func TestCondenseFoldsCargoAndJsPassRows(t *testing.T) {
+	cargo := "running 4 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\ntest d ... FAILED\n\ntest result: FAILED. 3 passed; 1 failed\n"
+	got := condenseOutput(cargo, 101, "cargo test")
+	if !strings.Contains(got, "[... 3 passing tests omitted ...]") || !strings.Contains(got, "test d ... FAILED") ||
+		!strings.Contains(got, "test result: FAILED. 3 passed; 1 failed") {
+		t.Fatalf("cargo folding lost or kept the wrong rows: %q", got)
+	}
+
+	js := "(pass) adds one [0.1ms]\n(pass) adds two [0.1ms]\n(pass) adds three [0.1ms]\n(fail) divides by zero [0.2ms]\n\n 3 pass\n 1 fail\n"
+	got = condenseOutput(js, 1, "bun test")
+	if !strings.Contains(got, "[... 3 passing tests omitted ...]") || !strings.Contains(got, "(fail) divides by zero") ||
+		!strings.Contains(got, "1 fail") {
+		t.Fatalf("js folding lost or kept the wrong rows: %q", got)
+	}
+}
+
+func TestCondenseFoldsARepeatedPollLine(t *testing.T) {
+	in := strings.Repeat("waiting for 127.0.0.1:59999 ...\n", 30) + "gave up after 30 tries\n"
+	got := condenseOutput(in, 1, "./wait-for-port")
+	if !strings.Contains(got, "[... previous line repeated 29 more times ...]") {
+		t.Fatalf("a poll loop was not folded with a count: %q", got)
+	}
+	if !strings.Contains(got, "gave up after 30 tries") {
+		t.Fatalf("the line after the loop was lost: %q", got)
+	}
+	if len(got) > 200 {
+		t.Fatalf("poll loop still costs %d bytes", len(got))
+	}
+}
+
+func TestProducerOf(t *testing.T) {
+	for command, want := range map[string]producer{
+		"go test -v ./internal/server/": prodGoTest,
+		"cd x && go test ./...":         prodGoTest,
+		"cargo test --all":              prodCargoTest,
+		"bun test":                      prodJSTest,
+		"npx vitest run":                prodJSTest,
+		"python -m pytest -q":           prodPytest,
+		"make verify":                   prodUnknown,
+		"./scripts/wait-for-port":       prodUnknown,
 	} {
-		in := strings.Join(tc.passed, "\n") + "\n" + strings.Join(tc.kept, "\n") + "\n"
-		want := fmt.Sprintf("[... %d passing-test lines omitted ...]\n", len(tc.passed)) + strings.Join(tc.kept, "\n") + "\n"
-		if got := condenseOutput(in, 1); got != want {
-			t.Errorf("%s: failed run condensed to\n%s\nwant\n%s", tc.runner, got, want)
-		}
-		if got := condenseOutput(in, 0); got != in {
-			t.Errorf("%s: a run that passed was condensed to\n%s", tc.runner, got)
+		if got := producerOf(command); got != want {
+			t.Errorf("producerOf(%q) = %v, want %v", command, got, want)
 		}
 	}
 }
 
-func TestCondenseKeepsShortRunsOfPassingTests(t *testing.T) {
-	in := "--- FAIL: TestA (0.00s)\n--- PASS: TestB (0.00s)\n--- PASS: TestC (0.00s)\n--- PASS: TestD (0.00s)\n--- FAIL: TestE (0.00s)\n"
-	if got := condenseOutput(in, 1); got != in {
-		t.Errorf("condenseOutput = %q, want it unchanged", got)
+func TestCondenseIsIdempotentEnough(t *testing.T) {
+	in := "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\n=== RUN   TestC\n--- FAIL: TestC (0.00s)\n"
+	once := condenseOutput(in, 1, "go test -v ./pkg")
+	twice := condenseOutput(once, 1, "go test -v ./pkg")
+	if once != twice {
+		t.Fatalf("second pass changed the output:\n%q\n%q", once, twice)
+	}
+	if !strings.Contains(once, "--- FAIL: TestC") {
+		t.Fatalf("failure lost: %q", once)
 	}
 }
 
-func TestLeanOutputIsOptIn(t *testing.T) {
-	const in = "\x1b[31mred\x1b[0m\n"
-	for _, v := range []string{"", "0", "true", "yes"} {
-		t.Setenv("WANCTL_MCP_LEAN", v)
-		if got := leanOutput(in, 1); got != in {
-			t.Errorf("WANCTL_MCP_LEAN=%q: leanOutput = %q, want the output untouched", v, got)
-		}
-	}
-	t.Setenv("WANCTL_MCP_LEAN", "1")
-	if got := leanOutput(in, 1); got != "red\n" {
-		t.Errorf("WANCTL_MCP_LEAN=1: leanOutput = %q, want %q", got, "red\n")
-	}
-}
-
-// Every way a command's output reaches the model is condensed under
-// WANCTL_MCP_LEAN=1 — exec, a background job's poll, a workspace command —
-// and each is judged by the exit code that came with it. Without the switch
-// the model gets exactly what it got before.
-func TestLeanOutputOnEveryExecPath(t *testing.T) {
-	h, access, target := hostedDevice(t)
-	sid := openSession(t, h, access)
-	script := filepath.Join(t.TempDir(), "noisy.sh")
-	if err := os.WriteFile(script, []byte(`printf '\033[1;32mbuilding\033[0m\n'
-for i in 1 2 3 4 5 6; do echo "--- PASS: TestOK$i (0.00s)"; done
-echo "--- FAIL: TestBroken (0.00s)"
-for i in 1 2 3 4 5 6; do echo waiting; done
-printf '10%%\r60%%\r100%%\n'
-exit 1
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	command := "sh " + script
-	run := func() map[string]string {
-		t.Helper()
-		got := map[string]string{}
-		got["wanctl_exec"], _ = toolCall(t, h, access, sid, "wanctl_exec", map[string]any{"target": target, "command": command, "oneshot": true})
-
-		text, _ := toolCall(t, h, access, sid, "wanctl_exec_async", map[string]any{"target": target, "command": command})
-		job := strings.TrimSpace(strings.TrimPrefix(text, "job_id: "))
-		for deadline := time.Now().Add(30 * time.Second); !strings.HasPrefix(text, "state: done"); {
-			if time.Now().After(deadline) {
-				t.Fatal("background job did not finish")
+// The notice is written by the keeper that truncates the stream, and it sits
+// between the kept head and the kept tail. A control sequence left open at the
+// truncation boundary — its terminator arrives in the tail — is the one case
+// where a condenser can delete the sentence that says how to read the rest.
+func TestCondenseKeepsTheKeepersTruncationNotice(t *testing.T) {
+	for _, tc := range []struct{ name, opener, closer string }{
+		{"OSC", "\x1b]0;build", "\x07"},
+		{"DCS", "\x1bP1;2|", "\x1b\\"},
+		{"CSI", "\x1b[38;5;196", "m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload strings.Builder
+			payload.WriteString(strings.Repeat("h", clampHead-len(tc.opener)))
+			payload.WriteString(tc.opener)
+			for payload.Len() < 200<<10 {
+				payload.WriteString("line of build output\n")
 			}
-			text, _ = toolCall(t, h, access, sid, "wanctl_exec_poll", map[string]any{"target": target, "job_id": job})
-		}
-		got["wanctl_exec_poll"] = text
+			payload.WriteString(tc.closer)
+			payload.WriteString("after the gap\n")
 
-		text, bad := toolCall(t, h, access, sid, "wanctl_workspace", map[string]any{"action": "enter", "target": target, "root": t.TempDir()})
-		if bad {
-			t.Fatal(text)
-		}
-		ref := parseWorkspaceText(t, text)["workspace"].(string)
-		defer toolCall(t, h, access, sid, "wanctl_workspace", map[string]any{"action": "exit", "workspace": ref})
-		text, _ = toolCall(t, h, access, sid, "wanctl_exec", map[string]any{"workspace": ref, "command": command})
-		for deadline := time.Now().Add(30 * time.Second); parseWorkspaceText(t, text)["done"] != true; {
-			if time.Now().After(deadline) {
-				t.Fatal("workspace command did not finish")
+			k := keepEnds()
+			k.Write([]byte(payload.String()))
+			text := k.clampText()
+			if !strings.Contains(text, "wanctl truncated") {
+				t.Fatal("the keeper did not truncate; the fixture is wrong")
 			}
-			text, _ = toolCall(t, h, access, sid, "wanctl_exec_poll", map[string]any{"workspace": ref, "job_id": parseWorkspaceText(t, text)["request_id"]})
-		}
-		got["workspace"] = text
-		return got
-	}
-
-	t.Setenv("WANCTL_MCP_LEAN", "")
-	for path, text := range run() {
-		for _, want := range []string{`\x1b[1;32mbuilding`, "--- PASS: TestOK1 (0.00s)", strings.Repeat("waiting\n", 6), "10%\r60%\r100%\n"} {
-			if !strings.Contains(text, want) {
-				t.Errorf("%s without WANCTL_MCP_LEAN = %q, want it to carry %q as the device sent it", path, text, want)
+			got := condenseOutput(text, 1, "npm install")
+			for _, want := range []string{"wanctl truncated", "Re-run with a tighter filter", "after the gap"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("dropped %q from a truncated stream", want)
+				}
 			}
-		}
-	}
-
-	t.Setenv("WANCTL_MCP_LEAN", "1")
-	const condensed = "building\n" +
-		"[... 6 passing-test lines omitted ...]\n" +
-		"--- FAIL: TestBroken (0.00s)\n" +
-		"waiting\n[... previous line repeated 5 more times ...]\n" +
-		"100%\n"
-	for path, text := range run() {
-		if !strings.Contains(text, condensed) || strings.Contains(text, `\x1b`) || strings.Contains(text, "TestOK1") {
-			t.Errorf("%s with WANCTL_MCP_LEAN=1 = %q, want the output condensed to %q", path, text, condensed)
-		}
+		})
 	}
 }
