@@ -348,7 +348,14 @@ func Within(dir, path string) bool {
 	}
 	dir = filepath.Clean(dir)
 	path = filepath.Clean(path)
-	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
+	if path == dir {
+		return true
+	}
+	prefix := dir
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(path, prefix)
 }
 
 // RuleFor builds the rule to remember for a request at the given scope.

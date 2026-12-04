@@ -126,7 +126,10 @@ type Open struct {
 // (fingerprint fp) is the one this grant names. A scoped command token names
 // none: it works for whoever holds it, behind the device's own pairing gate.
 func (o Open) ControllerOK(fp string) bool {
-	return o.ExecOnly != "" || o.ControllerFingerprint == fp
+	if o.ExecOnly != "" {
+		return true
+	}
+	return o.ControllerFingerprint != "" && o.ControllerFingerprint == fp
 }
 
 func (o Open) ValidFor(device string) bool {

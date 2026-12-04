@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	"wanctl/internal/config"
@@ -94,8 +95,14 @@ func serviceAgentArgs(name, portalFPs, mode, relay, transport string) ([]string,
 	if relay == "" {
 		return nil, fmt.Errorf("--relay: the unit needs a relay URL baked in")
 	}
+	if hasControlChar(relay) {
+		return nil, fmt.Errorf("--relay: must not contain control characters")
+	}
 	var extra []string
 	if name != "" {
+		if hasControlChar(name) {
+			return nil, fmt.Errorf("--name: must not contain control characters")
+		}
 		extra = append(extra, "--name", name)
 	}
 	if portalFPs != "" {
@@ -118,6 +125,10 @@ func serviceAgentArgs(name, portalFPs, mode, relay, transport string) ([]string,
 		extra = append(extra, "--transport", transport)
 	}
 	return extra, nil
+}
+
+func hasControlChar(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
 }
 
 // warnMissingPortalTrust reports the one misconfiguration whose only symptom is
@@ -162,15 +173,19 @@ func linuxUnitPath() (string, error) {
 	return filepath.Join(home, ".config", "systemd", "user", "wanctl.service"), nil
 }
 
-// systemdArgs renders arguments for an ExecStart line. systemd splits on
-// whitespace unless the argument is quoted, so anything with a space (a device
-// name like "lab box") would otherwise become two arguments.
+// systemdArgs renders arguments for an ExecStart line. systemd expands %
+// specifiers and splits on whitespace unless an argument is quoted, and raw
+// line breaks would terminate the directive and allow unit-line injection.
 func systemdArgs(extra []string) string {
+	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", `\r`, "\n", `\n`)
 	var b strings.Builder
 	for _, a := range extra {
 		b.WriteByte(' ')
-		if strings.ContainsAny(a, " \t\"\\") {
-			b.WriteString(`"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(a) + `"`)
+		a = strings.ReplaceAll(a, "%", "%%")
+		if a == "" || strings.ContainsAny(a, " \t\r\n\"'\\") {
+			b.WriteByte('"')
+			b.WriteString(esc.Replace(a))
+			b.WriteByte('"')
 			continue
 		}
 		b.WriteString(a)

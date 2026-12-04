@@ -150,19 +150,20 @@ func (p *PortalAdmins) Remove(fp string) error {
 	if len(parsed) != 1 {
 		return errors.New("exactly one portal fingerprint is required")
 	}
+	target := parsed[0]
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.loadLocked(); err != nil {
 		return err
 	}
-	if _, ok := p.set[fp]; !ok {
+	if _, ok := p.set[target]; !ok {
 		return nil
 	}
 	if len(p.set) == 1 {
 		return ErrLastPortalAdmin
 	}
 	next := cloneSet(p.set)
-	delete(next, fp)
+	delete(next, target)
 	return p.saveLocked(next)
 }
 

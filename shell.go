@@ -437,7 +437,7 @@ func promptSafe(s string) string {
 
 func isShellExit(line string) bool {
 	f := strings.Fields(line)
-	return len(f) <= 2 && (f[0] == "exit" || f[0] == "logout")
+	return len(f) >= 1 && len(f) <= 2 && (f[0] == "exit" || f[0] == "logout")
 }
 
 // shellOutput drops the one newline the device adds to every command. Its
