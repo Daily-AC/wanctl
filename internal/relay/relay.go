@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"wanctl/internal/admission"
+	"wanctl/internal/httpstream"
 	"wanctl/internal/limits"
 	"wanctl/internal/notify"
 	"wanctl/internal/serverlog"
@@ -129,6 +130,7 @@ type Relay struct {
 
 	notifyDedupeMu sync.Mutex
 	notifyDedupe   map[notifyDedupeKey]time.Time
+	clock          httpstream.Clock
 }
 
 // New constructs a Relay backed by the given TokenStore.
@@ -144,7 +146,37 @@ func New(ts TokenStore) *Relay {
 		enrollCodes:  map[string]*enrollCode{},
 		notifyDedupe: map[notifyDedupeKey]time.Time{},
 		notifySend:   notify.NewSender(notify.Options{}),
+		clock:        httpstream.RealClock{},
 	}
+}
+
+// SetClock injects a deterministic clock seam for simulation and hermetic
+// testing. A nil clock restores the real wall clock.
+func (r *Relay) SetClock(clk httpstream.Clock) {
+	if clk == nil {
+		clk = httpstream.RealClock{}
+	}
+	r.clock = clk
+}
+
+func (r *Relay) now() time.Time {
+	if r.clock == nil {
+		return time.Now()
+	}
+	return r.clock.Now()
+}
+
+func (r *Relay) after(d time.Duration) <-chan time.Time {
+	if r.clock == nil {
+		return time.After(d)
+	}
+	return r.clock.After(d)
+}
+
+func (r *Relay) newSideQueue() *sideQueue {
+	q := newSideQueue()
+	q.after = r.after
+	return q
 }
 
 // Handler returns the relay's HTTP mux.

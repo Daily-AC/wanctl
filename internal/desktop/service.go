@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -121,7 +120,7 @@ func isFullSnapshot(s protocol.DesktopSnapshot) bool {
 	return s.Source.Width == right-s.Origin.X && s.Source.Height == bottom-s.Origin.Y
 }
 
-var ErrWindowsOnly = errors.New(protocol.DesktopWindowsOnly)
+var ErrWindowsOnly = protocol.ErrDesktopWindowsOnly
 
 // Busy lets the agent defer its ordinary self-update until input has stopped.
 func (s *Service) Busy() bool {

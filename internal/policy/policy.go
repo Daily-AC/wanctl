@@ -14,16 +14,17 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"wanctl/internal/apppaths"
+	"wanctl/internal/protocol"
 	"wanctl/internal/script"
-	"wanctl/internal/transport"
 )
 
 // Mode controls what happens on a rule miss.
-type Mode string
+type Mode = protocol.PolicyMode
 
 const (
-	ModeNormal Mode = "normal" // prompt for approval on a miss
-	ModeBypass Mode = "bypass" // auto-allow everything (dangerous)
+	ModeNormal Mode = protocol.PolicyModeNormal // prompt for approval on a miss
+	ModeBypass Mode = protocol.PolicyModeBypass // auto-allow everything (dangerous)
 )
 
 // Scope is how broadly a remembered rule applies.
@@ -118,7 +119,7 @@ func (e *Engine) SetPowerShell(v bool) {
 // previous run, then to ModeNormal. This is why a `bypass` set at runtime (or via
 // an explicit flag) survives an agent restart instead of silently reverting.
 func Open(name string, mode Mode) (*Engine, error) {
-	dir, err := transport.ConfigDir()
+	dir, err := apppaths.ConfigDir()
 	if err != nil {
 		return nil, err
 	}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
 )
 
@@ -14,7 +13,7 @@ import (
 // which predates the status verb.
 type AgentStatus struct {
 	Name     string
-	Mode     policy.Mode
+	Mode     protocol.PolicyMode
 	Version  string
 	Detailed bool
 }
@@ -41,8 +40,8 @@ func (c *Client) Status(ctx context.Context, target string) (AgentStatus, error)
 func decodeStatus(reply protocol.Message) (AgentStatus, error) {
 	switch reply.Kind {
 	case protocol.KindStatus:
-		mode := policy.Mode(reply.ConsoleMode)
-		if mode != policy.ModeNormal && mode != policy.ModeBypass {
+		mode := protocol.PolicyMode(reply.ConsoleMode)
+		if mode != protocol.PolicyModeNormal && mode != protocol.PolicyModeBypass {
 			return AgentStatus{}, fmt.Errorf("remote status: invalid policy mode %q", mode)
 		}
 		return AgentStatus{Name: reply.Name, Mode: mode, Version: reply.Version, Detailed: true}, nil

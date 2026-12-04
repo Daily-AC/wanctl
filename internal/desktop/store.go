@@ -1,8 +1,6 @@
 package desktop
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -30,11 +28,7 @@ type Store struct {
 }
 
 func NewID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
-	}
-	return hex.EncodeToString(b[:])
+	return protocol.DesktopNewID()
 }
 func (s *Store) Put(peer string, snap protocol.DesktopSnapshot, now time.Time) (protocol.DesktopSnapshot, error) {
 	s.mu.Lock()

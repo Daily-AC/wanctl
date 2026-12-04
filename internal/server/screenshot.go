@@ -13,9 +13,21 @@ import (
 	"runtime"
 	"strings"
 
-	"wanctl/internal/desktop"
 	"wanctl/internal/protocol"
 )
+
+// CaptureRunner runs a delegated desktop screenshot helper when the process
+// runs in a headless session (such as Windows Session 0).
+type CaptureRunner func(ctx context.Context, action string, req protocol.DesktopRequest) (protocol.DesktopResult, []byte, error)
+
+// CaptureHooks decouples server's legacy screenshot verb from the platform
+// desktop automation package. Composition roots (such as agent) inject the
+// desktop hooks; nil fields fall back to direct local capture.
+type CaptureHooks struct {
+	SessionZero         func() (bool, error)
+	RunHelper           CaptureRunner
+	CheckCaptureSession func() error
+}
 
 // This file gives the `screenshot` verb a body on the three desktop platforms.
 //
@@ -55,10 +67,15 @@ func IsDesktopCapture(command string) bool {
 // Android agent, where the verb belongs to the elevated path instead. The
 // caller treats that exactly as it treats any other command.
 func RunScreenshot(ctx context.Context, command string, out io.Writer) (handled bool, code int, err error) {
+	return RunScreenshotWith(ctx, command, out, CaptureHooks{})
+}
+
+// RunScreenshotWith is RunScreenshot with injected platform desktop session hooks.
+func RunScreenshotWith(ctx context.Context, command string, out io.Writer, hooks CaptureHooks) (handled bool, code int, err error) {
 	if !IsDesktopCapture(command) {
 		return false, 0, nil
 	}
-	png, err := captureScreen(ctx)
+	png, err := captureScreenWith(ctx, hooks)
 	if err != nil {
 		return true, 0, err
 	}
@@ -66,10 +83,22 @@ func RunScreenshot(ctx context.Context, command string, out io.Writer) (handled 
 	return true, 0, err
 }
 
-// captureScreen returns the PNG bytes of the whole desktop.
+// captureScreen returns the PNG bytes of the whole desktop using default hooks.
 func captureScreen(ctx context.Context) ([]byte, error) {
-	return captureScreenUsing(ctx, desktop.SessionZero, desktop.RunHelper, func(ctx context.Context) ([]byte, error) {
-		return captureScreenChecked(ctx, desktop.CheckCaptureSession, captureScreenLocal)
+	return captureScreenWith(ctx, CaptureHooks{})
+}
+
+func captureScreenWith(ctx context.Context, hooks CaptureHooks) ([]byte, error) {
+	sessionZero := hooks.SessionZero
+	if sessionZero == nil {
+		sessionZero = func() (bool, error) { return false, nil }
+	}
+	checkSession := hooks.CheckCaptureSession
+	if checkSession == nil {
+		checkSession = func() error { return nil }
+	}
+	return captureScreenUsing(ctx, sessionZero, hooks.RunHelper, func(ctx context.Context) ([]byte, error) {
+		return captureScreenChecked(ctx, checkSession, captureScreenLocal)
 	})
 }
 
@@ -87,7 +116,7 @@ func captureScreenChecked(ctx context.Context, check func() error, capture func(
 	return data, nil
 }
 
-func captureScreenUsing(ctx context.Context, sessionZero func() (bool, error), run desktop.Runner, local func(context.Context) ([]byte, error)) ([]byte, error) {
+func captureScreenUsing(ctx context.Context, sessionZero func() (bool, error), run CaptureRunner, local func(context.Context) ([]byte, error)) ([]byte, error) {
 	zero, err := sessionZero()
 	if err != nil {
 		return nil, err
@@ -95,13 +124,16 @@ func captureScreenUsing(ctx context.Context, sessionZero func() (bool, error), r
 	if !zero {
 		return local(ctx)
 	}
-	res, data, err := run(ctx, desktop.Job{Action: "screenshot", Request: protocol.DesktopRequest{}})
+	if run == nil {
+		return nil, fmt.Errorf("desktop screenshot helper unavailable")
+	}
+	res, data, err := run(ctx, "screenshot", protocol.DesktopRequest{})
 	if err != nil {
 		return nil, fmt.Errorf("desktop screenshot helper failed")
 	}
 	if res.Status != "completed" {
-		if res.Error == desktop.ErrLocked.Error() {
-			return nil, desktop.ErrLocked
+		if res.Error == protocol.ErrDesktopLocked.Error() {
+			return nil, protocol.ErrDesktopLocked
 		}
 		return nil, fmt.Errorf("desktop screenshot: %s", res.Error)
 	}

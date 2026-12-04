@@ -11,7 +11,6 @@ import (
 
 	mcpapi "github.com/mark3labs/mcp-go/mcp"
 	"wanctl/internal/client"
-	"wanctl/internal/opencu"
 	"wanctl/internal/protocol"
 )
 
@@ -147,7 +146,7 @@ func openCUToolResponse(header protocol.DesktopResult) *mcpapi.CallToolResult {
 		if len(raw.Structured) > 0 {
 			result.StructuredContent = raw.Structured
 		}
-		if opencu.ErrorCode(r.Result) == "PERSON_ACTIVE" {
+		if protocol.OpenCUErrorCode(r.Result) == "PERSON_ACTIVE" {
 			result.Content = append(result.Content, mcpapi.TextContent{Type: "text", Text: "Stop and ask your user; never retry automatically."})
 		}
 		return result

@@ -1,12 +1,13 @@
 package desktop
 
 import (
-	"errors"
 	"unsafe"
+
+	"wanctl/internal/protocol"
 )
 
 // ErrLocked is shared by helper results and the legacy capture path.
-var ErrLocked = errors.New("desktop unavailable: screen locked or secure desktop active")
+var ErrLocked = protocol.ErrDesktopLocked
 
 const (
 	wtsSessionUnknown  int32 = -1

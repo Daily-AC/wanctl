@@ -9,7 +9,18 @@ import (
 	"wanctl/internal/eventlog"
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
+	"wanctl/internal/server"
 )
+
+func desktopCaptureHooks() server.CaptureHooks {
+	return server.CaptureHooks{
+		SessionZero: desktop.SessionZero,
+		RunHelper: func(ctx context.Context, action string, req protocol.DesktopRequest) (protocol.DesktopResult, []byte, error) {
+			return desktop.RunHelper(ctx, desktop.Job{Action: action, Request: req})
+		},
+		CheckCaptureSession: desktop.CheckCaptureSession,
+	}
+}
 
 func (a *Agent) doDesktop(conn *tls.Conn, fp, peerName string, m protocol.Message, audit sessionAudit, checks ...func() bool) <-chan peerRead {
 	return a.doDesktopUsing(conn, fp, peerName, m, audit, desktop.Supported, desktop.RunHelper, checks...)

@@ -1063,7 +1063,7 @@ func (a *Agent) doExecAuthorized(conn *tls.Conn, fp, peerName string, m protocol
 		// elevation channel to run it through — there is none on a laptop, and
 		// none is needed. Checked before the Android verbs so that a device
 		// which is not Android never reaches the elevator at all.
-		if handled, sCode, sErr := server.RunScreenshot(ctx, m.Command, out); handled {
+		if handled, sCode, sErr := server.RunScreenshotWith(ctx, m.Command, out, desktopCaptureHooks()); handled {
 			code, err = sCode, sErr
 			break
 		}
