@@ -1,31 +1,24 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
-	"flag"
+	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
-
-	"wanctl/internal/config"
 )
 
-// cmdAdmin manages admission invites against the relay's admin API. It is an
-// operator tool: it authenticates with WANCTL_ADMIN_SECRET, the same secret
-// the portal holds, so it works before any user exists — which is exactly when
-// invites are needed.
+// cmdAdmin manages admission invites via the relay's WANCTL_ADMIN_SECRET API.
 func cmdAdmin(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: wanctl admin invite --github LOGIN | invites | invite-revoke ID")
 	}
 	switch args[0] {
 	case "invite":
-		fs := withHelp(flag.NewFlagSet("admin invite", flag.ExitOnError))
+		fs := exitFlagSet("admin invite")
 		github := fs.String("github", "", "the GitHub login to admit on its first sign-in (required)")
 		fs.Parse(args[1:])
 		if strings.TrimSpace(*github) == "" {
@@ -35,7 +28,7 @@ func cmdAdmin(args []string) error {
 			ID          int    `json:"id"`
 			GitHubLogin string `json:"github_login"`
 		}
-		if err := adminCall("POST", "/admin/invites", map[string]string{"github_login": *github}, &out); err != nil {
+		if err := adminCall(http.MethodPost, "/admin/invites", map[string]string{"github_login": *github}, &out); err != nil {
 			return err
 		}
 		fmt.Printf("invite #%d created — GitHub user %q is admitted on sign-in\n", out.ID, out.GitHubLogin)
@@ -49,7 +42,7 @@ func cmdAdmin(args []string) error {
 			UsedByNamespace string     `json:"used_by_namespace"`
 			HasCode         bool       `json:"has_code"`
 		}
-		if err := adminCall("GET", "/admin/invites", nil, &invites); err != nil {
+		if err := adminCall(http.MethodGet, "/admin/invites", nil, &invites); err != nil {
 			return err
 		}
 		if len(invites) == 0 {
@@ -76,7 +69,7 @@ func cmdAdmin(args []string) error {
 		if err != nil {
 			return fmt.Errorf("invite id must be a number, got %q", args[1])
 		}
-		if err := adminCall("POST", "/admin/invites/revoke", map[string]int{"id": id}, nil); err != nil {
+		if err := adminCall(http.MethodPost, "/admin/invites/revoke", map[string]int{"id": id}, nil); err != nil {
 			return err
 		}
 		fmt.Printf("invite #%d revoked\n", id)
@@ -87,38 +80,20 @@ func cmdAdmin(args []string) error {
 }
 
 func adminCall(method, path string, body, out any) error {
-	relay, err := config.Relay()
-	if err != nil {
-		return err
-	}
 	secret := os.Getenv("WANCTL_ADMIN_SECRET")
 	if secret == "" {
 		return fmt.Errorf("WANCTL_ADMIN_SECRET is not set (the relay's admin secret)")
 	}
-	var rdr io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		rdr = bytes.NewReader(b)
+	err := relayJSON(context.Background(), method, path, func(r *http.Request) {
+		r.Header.Set("X-Admin-Secret", secret)
+	}, 15*time.Second, body, out)
+	var he *relayHTTPError
+	if errors.As(err, &he) {
+		b := he.Body
+		if len(b) > 4096 {
+			b = strings.TrimSpace(b[:4096])
+		}
+		return fmt.Errorf("relay admin %s %s: status %d: %s", method, path, he.StatusCode, b)
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(relay, "/")+path, rdr)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-Admin-Secret", secret)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("relay admin %s %s: status %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(b)))
-	}
-	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
-	}
-	return nil
+	return err
 }

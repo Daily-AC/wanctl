@@ -24,17 +24,11 @@ func (c *Client) PullBytes(ctx context.Context, target, path string, maxBytes in
 	if err = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindFileGet, Path: path}); err != nil {
 		return nil, err
 	}
-	meta, err := protocol.ReadMessage(conn)
+	meta, err := readReply(conn, protocol.KindFileMeta, "remote refused download")
 	if err != nil {
 		return nil, err
 	}
-	if meta.Kind == protocol.KindReject {
-		return nil, rejectError(meta)
-	}
-	if meta.Kind == protocol.KindError {
-		return nil, fmt.Errorf("remote refused download: %s", meta.Reason)
-	}
-	if meta.Kind != protocol.KindFileMeta || meta.Size < 0 || meta.Size > maxBytes {
+	if meta.Size < 0 || meta.Size > maxBytes {
 		return nil, fmt.Errorf("remote file exceeds read limit or returned invalid metadata")
 	}
 	var out bytes.Buffer

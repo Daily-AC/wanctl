@@ -7,17 +7,11 @@ import (
 	"strings"
 )
 
-// The owner-side surface of scoped command tokens
-// (docs/adr/0021-scoped-command-token.md). Authenticated with a full token via
-// requireUserStore, which resolves through the namespace-only path and so
-// refuses scoped and delegated credentials: a scoped token cannot mint another.
+// Owner endpoints for scoped command tokens (ADR 0021). Authenticated via
+// requireUserStore so delegated/scoped tokens cannot mint further tokens.
 
 func (r *Relay) scopedStore(w http.ResponseWriter) (ScopedTokenStore, bool) {
-	store, ok := r.admin.(ScopedTokenStore)
-	if !ok {
-		http.Error(w, "scoped tokens need the Postgres store", http.StatusServiceUnavailable)
-	}
-	return store, ok
+	return requireStore[ScopedTokenStore](w, r.admin, "scoped tokens need the Postgres store")
 }
 
 func (r *Relay) userScopedTokens(w http.ResponseWriter, req *http.Request) {
@@ -32,11 +26,7 @@ func (r *Relay) userScopedTokens(w http.ResponseWriter, req *http.Request) {
 	switch req.Method {
 	case http.MethodGet:
 		tokens, err := store.ListScopedTokens(namespace)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, map[string]any{"tokens": tokens})
+		writeJSONOrError(w, map[string]any{"tokens": tokens}, err)
 	case http.MethodPost:
 		var body struct {
 			Device  string `json:"device"`
@@ -44,8 +34,7 @@ func (r *Relay) userScopedTokens(w http.ResponseWriter, req *http.Request) {
 			Label   string `json:"label"`
 			Days    int    `json:"days"`
 		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		if !decodeJSON(w, req, &body) {
 			return
 		}
 		body.Device, body.Label = strings.TrimSpace(body.Device), strings.TrimSpace(body.Label)
@@ -64,12 +53,10 @@ func (r *Relay) userScopedTokens(w http.ResponseWriter, req *http.Request) {
 		case err != nil:
 			http.Error(w, err.Error(), http.StatusConflict)
 		default:
-			w.Header().Set("Cache-Control", "no-store")
-			writeJSON(w, map[string]any{"token": raw, "info": info})
+			writeJSONNoStore(w, map[string]any{"token": raw, "info": info})
 		}
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
 }
 

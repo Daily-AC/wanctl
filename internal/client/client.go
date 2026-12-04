@@ -225,19 +225,37 @@ type peerInfo struct {
 	Shared    []SharedDevice    `json:"shared"`
 }
 
+func (c *Client) relayGet(ctx context.Context, path string) (*http.Response, error) {
+	base, err := config.RelayHTTPOrigin(c.relayURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	admission.SetBearer(req, c.token)
+	return c.httpc.Do(req)
+}
+
+func dialRelayError(resp *http.Response, target string) error {
+	if detail := relayExplanation(resp); detail != "" {
+		return fmt.Errorf("dial relay (%d): %s", resp.StatusCode, detail)
+	}
+	return fmt.Errorf("dial relay (%d): is %q online?", resp.StatusCode, target)
+}
+
+func splitOwnerDevice(s string) (owner, device string, ok bool) {
+	owner, device, ok = strings.Cut(s, "/")
+	return owner, device, ok && owner != "" && device != "" && !strings.Contains(device, "/")
+}
+
 func (c *Client) peerInfo(ctx context.Context) (peerInfo, error) {
 	path := "/peers"
 	if c.transport == "http" {
 		path = "/h/peers"
 	}
-	base, err := config.RelayHTTPOrigin(c.relayURL)
-	if err != nil {
-		return peerInfo{}, err
-	}
-	httpURL := base + path
-	req, _ := http.NewRequestWithContext(ctx, "GET", httpURL, nil)
-	admission.SetBearer(req, c.token)
-	resp, err := c.httpc.Do(req)
+	resp, err := c.relayGet(ctx, path)
 	if err != nil {
 		return peerInfo{}, err
 	}
@@ -261,8 +279,7 @@ func pinName(target string) string { return strings.TrimSpace(target) }
 func (c *Client) resolveLegacy(ctx context.Context, target string) (string, error) {
 	target = strings.TrimSpace(target)
 	if strings.Contains(target, "/") {
-		parts := strings.Split(target, "/")
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		if _, _, ok := splitOwnerDevice(target); !ok {
 			return "", fmt.Errorf("invalid target %q: expected owner/device", target)
 		}
 		return target, nil
@@ -283,33 +300,21 @@ func (c *Client) resolveLegacy(ctx context.Context, target string) (string, erro
 	return "", fmt.Errorf("multiple devices online; pass --target: %s", strings.Join(info.Devices, ", "))
 }
 
-// resolve canonicalizes both qualified and unqualified names before pinning.
-// Only a 404 (older relay) permits the old peers-based resolution path.
+// resolve canonicalizes targets before pinning; only a 404 falls back to peers-based resolution.
 func (c *Client) resolve(ctx context.Context, target string) (string, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		var err error
-		target, err = c.resolveLegacy(ctx, target)
-		if err != nil {
+		if target, err = c.resolveLegacy(ctx, target); err != nil {
 			return "", err
 		}
 	}
 	if strings.Contains(target, "/") {
-		parts := strings.Split(target, "/")
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		if _, _, ok := splitOwnerDevice(target); !ok {
 			return "", fmt.Errorf("invalid target %q: expected owner/device", target)
 		}
 	}
-	base, err := config.RelayHTTPOrigin(c.relayURL)
-	if err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", base+"/resolve?"+url.Values{"target": {target}}.Encode(), nil)
-	if err != nil {
-		return "", err
-	}
-	admission.SetBearer(req, c.token)
-	resp, err := c.httpc.Do(req)
+	resp, err := c.relayGet(ctx, "/resolve?"+url.Values{"target": {target}}.Encode())
 	if err != nil {
 		return "", err
 	}
@@ -330,19 +335,18 @@ func (c *Client) resolve(ctx context.Context, target string) (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", err
 	}
-	parts := strings.Split(out.Target, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	owner, _, ok := splitOwnerDevice(out.Target)
+	if !ok {
 		return "", fmt.Errorf("relay returned invalid device target")
 	}
 	if out.LegacyTarget != "" && c.known != nil {
-		legacyParts := strings.Split(out.LegacyTarget, "/")
-		if len(legacyParts) != 2 || legacyParts[0] != parts[0] || legacyParts[1] == "" {
+		legacyOwner, _, ok := splitOwnerDevice(out.LegacyTarget)
+		if !ok || legacyOwner != owner {
 			return "", fmt.Errorf("relay returned invalid legacy device target")
 		}
 		if _, exists := c.known.GetByName(out.Target); !exists {
 			if old, exists := c.known.GetByName(out.LegacyTarget); exists {
-				// Copy the stored pin, never the relay's offered fingerprint. A mismatch
-				// still fails PinServer or the subsequent TLS handshake.
+				// Copy the stored pin, never a relay-offered fingerprint.
 				if err := c.known.Pin(out.Target, old.Fingerprint, false); err != nil {
 					return "", err
 				}
@@ -352,14 +356,7 @@ func (c *Client) resolve(ctx context.Context, target string) (string, error) {
 	return out.Target, nil
 }
 
-// canonicalDevice maps an owner-assigned alias back to the device's real name,
-// the way the relay resolves it: a real name always wins over an alias.
-//
-// Without this the pin store, which is keyed by the target string as typed,
-// holds "ns/客厅" and "ns/bench-02" as two separate identities — so the first
-// dial by alias asks the operator to confirm a fingerprint they already
-// confirmed for the same machine. Aliases only exist inside the caller's own
-// namespace, which is exactly what /peers reports, so this needs no extra call.
+// canonicalDevice maps an alias back to the device's real name (exact name wins).
 func canonicalDevice(info peerInfo, target string) string {
 	for _, device := range info.Devices {
 		if device == target {
@@ -374,9 +371,7 @@ func canonicalDevice(info peerInfo, target string) string {
 	return target
 }
 
-// Pinned reports the identity this controller has already pinned for a
-// canonical "namespace/device" name. Purely local: it reads the known-servers
-// store and never dials the relay or the device.
+// Pinned reports the locally pinned identity for a canonical "namespace/device" name.
 func (c *Client) Pinned(name string) (transport.Peer, bool) {
 	if c.known == nil {
 		return transport.Peer{}, false
@@ -408,32 +403,22 @@ func (c *Client) connectKind(ctx context.Context, target, helloKind string) (*tl
 	if err != nil {
 		return nil, err
 	}
-	// TLS handshaking observes ctx itself, but the following application hello
-	// reads from a connection that intentionally outlives its dial context.
 	defer wsconn.CloseOnCancel(ctx, nc)()
 	return c.finishHandshake(ctx, nc, target, helloKind)
 }
 
-// dialTarget opens a relayed connection to target and returns it with the
-// canonical name whose pin the handshake must match.
 func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, string, error) {
 	var (
 		nc  net.Conn
 		err error
 	)
 	if strings.TrimSpace(target) == "" {
-		// Only /resolve can pick the single online device, so it has to
-		// answer before there is anything to dial.
 		if target, err = c.resolve(ctx, target); err != nil {
 			return nil, "", err
 		}
 		nc, err = c.dial(ctx, target)
 	} else {
-		// The relay resolves a dial target the same way /resolve does, so the
-		// two requests run side by side and the command saves a round trip.
-		// The resolved name only selects the pinned fingerprint: if the two
-		// ever disagreed, the device that answers would not match the pin and
-		// the handshake below would refuse it.
+		// Dial and /resolve in parallel to save a round trip; handshake still enforces the resolved pin.
 		type resolved struct {
 			target string
 			err    error
@@ -454,8 +439,6 @@ func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, strin
 		}
 		target = r.target
 		if err != nil && target != raw {
-			// A relay from before dial-side resolution only knows the
-			// canonical name, so the saved round trip is given back.
 			nc, err = c.dial(ctx, target)
 		}
 	}
@@ -477,10 +460,7 @@ func (c *Client) dialWS(ctx context.Context, target string) (net.Conn, error) {
 	nc, resp, err := wsconn.Dial(ctx, dialURL, admission.Header(c.token))
 	if err != nil {
 		if resp != nil {
-			if detail := relayExplanation(resp); detail != "" {
-				return nil, fmt.Errorf("dial relay (%d): %s", resp.StatusCode, detail)
-			}
-			return nil, fmt.Errorf("dial relay (%d): is %q online?", resp.StatusCode, target)
+			return nil, dialRelayError(resp, target)
 		}
 		return nil, err
 	}
@@ -492,19 +472,13 @@ func (c *Client) dialHTTP(ctx context.Context, target string) (net.Conn, error) 
 	if err != nil {
 		return nil, err
 	}
-	dialURL := base + "/h/dial?" + url.Values{"target": {target}}.Encode()
-	req, _ := http.NewRequestWithContext(ctx, "GET", dialURL, nil)
-	admission.SetBearer(req, c.token)
-	resp, err := c.httpc.Do(req)
+	resp, err := c.relayGet(ctx, "/h/dial?"+url.Values{"target": {target}}.Encode())
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		if detail := relayExplanation(resp); detail != "" {
-			return nil, fmt.Errorf("dial relay (%d): %s", resp.StatusCode, detail)
-		}
-		return nil, fmt.Errorf("dial relay (%d): is %q online?", resp.StatusCode, target)
+		return nil, dialRelayError(resp, target)
 	}
 	var out struct{ Session string }
 	json.NewDecoder(resp.Body).Decode(&out)
@@ -533,16 +507,8 @@ func (c *Client) finishHandshake(ctx context.Context, nc net.Conn, target, hello
 	return conn, nil
 }
 
-// deviceHandshakeTimeout bounds the TLS handshake with the device. A relay
-// can hand a session to a device whose agent has just exited — an update or
-// restart, before the relay notices — and nothing then ever answers: the
-// controller re-polled an empty session for as long as anyone let it run.
-// A shaped link needs a few seconds for the handshake's round trips, so this
-// only has to be far past that.
 var deviceHandshakeTimeout = 60 * time.Second
 
-// sendHello completes the TLS handshake and writes the hello, without waiting
-// for the device to answer it.
 func (c *Client) sendHello(ctx context.Context, nc net.Conn, target, helloKind string) (*tls.Conn, error) {
 	hctx, cancel := context.WithTimeout(ctx, deviceHandshakeTimeout)
 	defer cancel()
@@ -568,7 +534,6 @@ func (c *Client) sendHello(ctx context.Context, nc net.Conn, target, helloKind s
 	return dr.Conn, nil
 }
 
-// checkHelloReply reads the device's answer to a hello.
 func checkHelloReply(conn io.Reader, helloKind string) error {
 	reply, err := protocol.ReadMessage(conn)
 	if err != nil {
@@ -586,13 +551,7 @@ func checkHelloReply(conn io.Reader, helloKind string) error {
 	return nil
 }
 
-// helloConn is a session whose hello is on the wire but unanswered. The
-// request that follows goes out behind the hello instead of a round trip
-// later, and the first read collects the device's answer to the hello before
-// anything else. A device reads its connection in order, so an agent of any
-// version sees hello then request exactly as if the client had waited; one
-// that refuses the hello answers with a reject and hangs up, and that reject
-// is what the first read returns, unwrapped, so errors.As still finds it.
+// helloConn pipelines the first request behind hello and checks the hello reply on first Read.
 type helloConn struct {
 	*tls.Conn
 	checked bool
@@ -610,10 +569,7 @@ func (h *helloConn) Read(p []byte) (int, error) {
 	return h.Conn.Read(p)
 }
 
-// connectPipelined is connect for an operation whose caller returns the first
-// read error as it is. Callers that interpret a failed read — fileOp turns
-// one into "result unknown" — must use connect, or a refused hello would be
-// reported as a lost result.
+// connectPipelined must only be used when the caller surfaces the first read error verbatim.
 func (c *Client) connectPipelined(ctx context.Context, target string) (net.Conn, error) {
 	nc, target, err := c.dialTarget(ctx, target)
 	if err != nil {
@@ -627,31 +583,71 @@ func (c *Client) connectPipelined(ctx context.Context, target string) (net.Conn,
 	return &helloConn{Conn: conn}, nil
 }
 
-// rejectError wraps a device-side reject message as a typed *RejectError so
-// callers (MCP, portal, tests) can extract PairingURL programmatically with
-// errors.As, while the CLI still prints the same friendly text via Error().
 func rejectError(m protocol.Message) error {
 	return &RejectError{Reason: m.Reason, PairingURL: m.PairingURL}
 }
 
-// OpenConsole dials target and requests a control-plane (console) session,
-// returning the authenticated TLS conn when this client's fingerprint matches
-// the device's enrolled console administrator. The caller drives the console
-// RPC / notification protocol over it (see internal/portal/deviceconn.go).
+func readReply(r io.Reader, wantKind, errPrefix string) (protocol.Message, error) {
+	m, err := protocol.ReadMessage(r)
+	if err != nil {
+		return protocol.Message{}, err
+	}
+	switch m.Kind {
+	case wantKind:
+		return m, nil
+	case protocol.KindReject:
+		return protocol.Message{}, rejectError(m)
+	case protocol.KindError:
+		return protocol.Message{}, fmt.Errorf("%s: %s", errPrefix, m.Reason)
+	default:
+		return protocol.Message{}, fmt.Errorf("unexpected reply: %s", m.Kind)
+	}
+}
+
+func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Message) (protocol.Message, error) {
+	conn, err := c.connect(ctx, target)
+	if err != nil {
+		return protocol.Message{}, err
+	}
+	defer conn.Close()
+	if err := protocol.WriteMessage(conn, req); err != nil {
+		return protocol.Message{}, err
+	}
+	return protocol.ReadMessage(conn)
+}
+
+func readStdoutStream(r io.Reader, out io.Writer) (protocol.Message, error) {
+	for {
+		ft, payload, err := protocol.ReadFrame(r)
+		if err != nil {
+			return protocol.Message{}, err
+		}
+		switch ft {
+		case protocol.FrameStdout:
+			out.Write(payload)
+		case protocol.FrameJSON:
+			m, err := protocol.DecodeMessage(payload)
+			if err != nil {
+				return protocol.Message{}, err
+			}
+			switch m.Kind {
+			case protocol.KindExit:
+				return m, nil
+			case protocol.KindError:
+				return protocol.Message{}, fmt.Errorf("remote error: %s", m.Reason)
+			case protocol.KindReject:
+				return protocol.Message{}, rejectError(m)
+			}
+		}
+	}
+}
+
+// OpenConsole opens an authenticated control-plane console session to target.
 func (c *Client) OpenConsole(ctx context.Context, target string) (*tls.Conn, error) {
 	return c.connectKind(ctx, target, protocol.KindConsoleHello)
 }
 
-// Pair performs a control-plane handshake against target with no follow-on data
-// operation, purely to surface whether this controller is already trusted by
-// the device. On success (trusted=true) the connection is closed immediately.
-// When the device rejects the controller because it has not paired this
-// fingerprint yet, Pair swallows the *RejectError and returns the device-side
-// pairing URL via pairingURL with err=nil — callers (CLI / MCP / portal) can
-// show that URL to the user without parsing an error.
-//
-// Any other dial / handshake failure (target offline, token bad, relay error,
-// reject with no PairingURL) propagates as err.
+// Pair checks whether target trusts this controller, returning a pairing URL when unpaired.
 func (c *Client) Pair(ctx context.Context, target string) (trusted bool, pairingURL string, err error) {
 	conn, err := c.connect(ctx, target)
 	if err != nil {
@@ -665,14 +661,12 @@ func (c *Client) Pair(ctx context.Context, target string) (trusted bool, pairing
 	return true, "", nil
 }
 
-// Logs streams matching event-log JSON lines to stdout. Filters: type, grep,
-// since (RFC3339), limit (0 = all).
+// Logs streams matching event-log JSON lines to stdout.
 func (c *Client) Logs(ctx context.Context, target, logType, grep, since string, limit int) error {
 	return c.LogsTo(ctx, target, logType, grep, since, limit, os.Stdout)
 }
 
-// LogsTo is the same as Logs but writes the event lines to out instead of
-// os.Stdout — used by the MCP server to capture them.
+// LogsTo streams matching event-log JSON lines to out.
 func (c *Client) LogsTo(ctx context.Context, target, logType, grep, since string, limit int, out io.Writer) error {
 	conn, err := c.connectPipelined(ctx, target)
 	if err != nil {
@@ -684,93 +678,33 @@ func (c *Client) LogsTo(ctx context.Context, target, logType, grep, since string
 	}); err != nil {
 		return err
 	}
-	for {
-		ft, payload, err := protocol.ReadFrame(conn)
-		if err != nil {
-			return err
-		}
-		switch ft {
-		case protocol.FrameStdout:
-			out.Write(payload)
-		case protocol.FrameJSON:
-			m, _ := protocol.DecodeMessage(payload)
-			switch m.Kind {
-			case protocol.KindExit:
-				return nil
-			case protocol.KindError:
-				return fmt.Errorf("remote error: %s", m.Reason)
-			case protocol.KindReject:
-				return rejectError(m)
-			}
-		}
-	}
+	_, err = readStdoutStream(conn, out)
+	return err
 }
 
-// cancelGrace is how long a cancelled Exec waits for the device to answer its
-// cancel frame before closing the connection anyway. The device normally
-// replies at once (the command is killed and an error frame comes back); the
-// close is only there so a device that cannot answer never hangs the caller.
 const cancelGrace = 2 * time.Second
 
-// ExecRequest is one command to run on a device. It replaced a five-argument
-// signature when elevation added two more; the fields are named at every call
-// site, which is worth more here than brevity.
+// ExecRequest describes a command to run on a target device.
 type ExecRequest struct {
-	Target  string
-	Command string
-	OneShot bool
-	Cwd     string
-	// Elevate asks the device to run this through an elevation channel
-	// (Android: root, or its own adbd). Via optionally pins one.
-	Elevate bool
-	Via     string
-	// ElevateOptional says the command is one the device may legitimately run
-	// without an elevation channel, so a reply that names none is not the
-	// silent failure elevationHonoured otherwise catches. Exactly one command
-	// is like this: a screenshot, which needs root on Android and needs nothing
-	// on a laptop. It is asked for elevated either way so that both get the
-	// same policy class, and only the device knows which it is.
-	ElevateOptional bool
-	// SpillAfter asks the device to keep the whole output in a file of its own
-	// once it grows past this many bytes, and to name that file on exit. A
-	// caller that will have to truncate what it shows sets it to the size it
-	// can show; zero asks for nothing and leaves no file.
-	SpillAfter int64
+	Target          string
+	Command         string
+	OneShot         bool
+	Cwd             string
+	Elevate         bool
+	Via             string
+	ElevateOptional bool // allows non-elevated execution (used for desktop screenshot)
+	SpillAfter      int64
 }
 
-// ExecOutcome is everything one exec reports beyond its output bytes.
+// ExecOutcome reports exit status and optional device-side spill metadata.
 type ExecOutcome struct {
-	Code int
-	// SpillPath is where the device kept the whole output, empty when nothing
-	// was spilled — either because the output was small, because the caller
-	// asked for no spill, or because the device is running an agent from before
-	// spilling existed.
-	SpillPath string
-	// SpillBytes is the output's true length in bytes, which is what the tail a
-	// caller shows is a tail of. It is reported even when SpillPath is empty,
-	// and that is how a device that tried and could not keep the output is told
-	// apart from an agent too old to have been asked: the first counted, the
-	// second reports nothing at all.
+	Code       int
+	SpillPath  string
 	SpillBytes int64
-	// SpillKept is how much of the output the device's copy actually holds. Less
-	// than SpillBytes means the file is a prefix and the middle is gone.
-	SpillKept int64
+	SpillKept  int64
 }
 
-// elevationHonoured checks that a device which reported an exit actually ran
-// the command elevated, when that is what was asked.
-//
-// The hazard is specific and silent. An agent built before elevation existed
-// decodes the request's `elevate` field into nothing — encoding/json discards
-// unknown fields — runs the command with the app sandbox's own privileges, and
-// answers with an ordinary exit. Every visible signal says success. The only
-// evidence available is negative: such an agent cannot echo back the channel
-// that ran, because it has no concept of one.
-//
-// The command has already run by the time this is detectable, so the message
-// says so. Reporting "elevation not supported" alone would suggest nothing
-// happened, and a caller who then re-ran the command elsewhere would be acting
-// on a false belief about what this device just did.
+// elevationHonoured detects pre-elevation agents that ignored Elevate and ran unprivileged.
 func elevationHonoured(req ExecRequest, m protocol.Message) error {
 	if !req.Elevate || req.ElevateOptional || m.ElevatedVia != "" {
 		return nil
@@ -785,21 +719,18 @@ func elevationHonoured(req ExecRequest, m protocol.Message) error {
 			"  wanctl status --target %s", m.Code, target)
 }
 
-// Exec runs a command on target, streaming output to os.Stdout/Stderr and
-// returning the remote exit code. Convenience wrapper around ExecTo.
+// Exec runs a command on target, streaming output to os.Stdout/Stderr.
 func (c *Client) Exec(ctx context.Context, req ExecRequest) (int, error) {
 	return c.ExecTo(ctx, req, os.Stdout, os.Stderr)
 }
 
-// ExecTo is the same as Exec but lets callers (the MCP server) supply their own
-// writers to capture stdout/stderr into buffers.
+// ExecTo runs a command on target, writing output to stdout and stderr.
 func (c *Client) ExecTo(ctx context.Context, req ExecRequest, stdout, stderr io.Writer) (int, error) {
 	out, err := c.ExecOut(ctx, req, stdout, stderr)
 	return out.Code, err
 }
 
-// ExecOut is ExecTo with the rest of what the device reports: where it kept the
-// whole output when the caller asked for a spill, and how long that output was.
+// ExecOut runs a command on target and returns exit status plus spill metadata.
 func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io.Writer) (ExecOutcome, error) {
 	failed := ExecOutcome{Code: -1}
 	conn, err := c.connectPipelined(ctx, req.Target)
@@ -814,17 +745,6 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 	if err := protocol.WriteMessage(conn, msg); err != nil {
 		return failed, err
 	}
-	// A cancelled context (Ctrl-C at the terminal, an MCP host abandoning the
-	// call) has to reach the device, or the command runs to completion there
-	// with nobody left to read it (#37). Say so on the wire first, then drop
-	// the connection so the device also notices if the frame never lands.
-	//
-	// Neither reaches an agent from before this fix, and nothing here can: such
-	// an agent reads the connection only between commands, so both the frame
-	// and the close are seen after the command has already finished. It then
-	// answers the frame with "unknown request" and ends the session — harmless,
-	// but the command ran to completion. Cancellation needs a device running
-	// this version.
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindCancel})
 		time.AfterFunc(cancelGrace, func() { conn.Close() })
@@ -833,15 +753,6 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 	return execOver(ctx, conn, req, stdout, stderr)
 }
 
-// execOver reads one command's frames to their end on an already-open session.
-// It is separate from the dial for the same reason fileOpOver is: the wire
-// behaviour — including what a session that ends mid-command looks like — can
-// then be tested against a stand-in device.
-//
-// Note what it does NOT do with a connection that ends after the request was
-// sent: claim the device could not run the command. That inference is only
-// sound when the device says so, and a command that was already running when
-// the link dropped is the commoner case.
 func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, stderr io.Writer) (ExecOutcome, error) {
 	failed := ExecOutcome{Code: -1}
 	for {
@@ -868,15 +779,7 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 					Code: m.Code, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept,
 				}, elevationHonoured(req, m)
 			case protocol.KindError:
-				// The spill rides on the error frame too, and is carried out
-				// with it: a command that failed after emitting megabytes is
-				// exactly when the caller most needs to know where the rest of
-				// the output is, and dropping the path here would have thrown
-				// that away at the last step.
 				lost := ExecOutcome{Code: -1, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept}
-				// A device that honoured our cancel reports the killed command
-				// as an error. The caller asked for that, so it reads as
-				// cancellation rather than as a device-side failure.
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return lost, ctxErr
 				}
@@ -888,14 +791,7 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 	}
 }
 
-// relayExplanation returns the relay's own account of a rejected request. The
-// relay answers a refused dial with a short plain-text line ("no device %q in
-// namespace ..."), and printing only the status code threw that away: users saw
-// a bare 403 and had no way to tell a missing grant from a mistyped target.
-//
-// Anything that does not look like that line - an HTML error page from a proxy
-// in front of the relay, a long body, control characters - is discarded and the
-// caller falls back to its own wording.
+// relayExplanation extracts a short plain-text error line from a relay HTTP response.
 func relayExplanation(resp *http.Response) string {
 	if resp == nil || resp.Body == nil {
 		return ""

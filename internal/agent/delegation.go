@@ -39,12 +39,8 @@ func scopedRequestAllowed(m protocol.Message, command string) bool {
 	return reflect.DeepEqual(m, protocol.Message{Kind: protocol.KindExec, Command: command, OneShot: true, SpillAfter: m.SpillAfter})
 }
 
-func (a *Agent) workspaceSessionActive(ctx context.Context, auth sessionauth.Open, fp string) bool {
-	if ctx.Err() != nil || auth.GrantID != "" || !auth.ValidFor(a.DeviceID()) || !a.known.Has(fp) {
-		return false
-	}
-	query := url.Values{"device": {a.DeviceID()}, "inst": {a.inst}, "session": {auth.Session}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase(a.opts.RelayURL)+"/agent/workspace-check?"+query.Encode(), nil)
+func (a *Agent) relayCheckNoContent(ctx context.Context, path string, query url.Values) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase(a.opts.RelayURL)+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return false
 	}
@@ -55,6 +51,15 @@ func (a *Agent) workspaceSessionActive(ctx context.Context, auth sessionauth.Ope
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode == http.StatusNoContent
+}
+
+func (a *Agent) workspaceSessionActive(ctx context.Context, auth sessionauth.Open, fp string) bool {
+	if ctx.Err() != nil || auth.GrantID != "" || !auth.ValidFor(a.DeviceID()) || !a.known.Has(fp) {
+		return false
+	}
+	return a.relayCheckNoContent(ctx, "/agent/workspace-check", url.Values{
+		"device": {a.DeviceID()}, "inst": {a.inst}, "session": {auth.Session},
+	})
 }
 
 func auditSession(auth sessionauth.Open) sessionAudit {
@@ -81,30 +86,22 @@ func firstAudit(scopes []sessionAudit) sessionAudit {
 
 func rejectedRequestEvent(fp, name string, m protocol.Message, reason string) eventlog.Event {
 	e := eventlog.Event{Type: "request", PeerFP: fp, PeerName: name, Detail: m.Kind, Decision: "denied: " + reason}
+	if spec, ok := fileOpSpecs[m.Kind]; ok {
+		e.Type, e.Detail = "file", spec.verb+" "+m.Path
+		return e
+	}
 	switch m.Kind {
 	case protocol.KindDesktop:
 		e.Type, e.Detail = "exec", desktop.Summary(m.Action, m.Desktop, true)
 	case protocol.KindExec, protocol.KindExecAsync, protocol.KindExecPoll:
 		e.Type, e.Detail, e.Cwd = "exec", m.Command, m.Cwd
-	case protocol.KindFilePut:
-		e.Type, e.Detail = "file", "PUT "+m.Path
-	case protocol.KindFileGet:
-		e.Type, e.Detail = "file", "GET "+m.Path
-	case protocol.KindFileRead:
-		e.Type, e.Detail = "file", "READ "+m.Path
-	case protocol.KindFileEdit:
-		e.Type, e.Detail = "file", "EDIT "+m.Path
-	case protocol.KindFileWrite:
-		e.Type, e.Detail = "file", "WRITE "+m.Path
 	case protocol.KindLogs:
 		e.Type, e.Detail = "logs", "read event log"
 	}
 	return e
 }
 
-// Check a grant through the authenticated device channel, never through a
-// controller-supplied statement of its own permissions. The relay resolves its
-// session credential again, so a late approval cannot revive a revoked grant.
+// delegationActive re-verifies a delegated grant via the authenticated device channel.
 func (a *Agent) delegationActive(ctx context.Context, auth sessionauth.Open, fp string) bool {
 	if auth.GrantID == "" {
 		return true
@@ -112,21 +109,10 @@ func (a *Agent) delegationActive(ctx context.Context, auth sessionauth.Open, fp 
 	if ctx.Err() != nil || !auth.ValidFor(a.DeviceID()) || !auth.ControllerOK(fp) {
 		return false
 	}
-	query := url.Values{
+	return a.relayCheckNoContent(ctx, "/agent/delegation-check", url.Values{
 		"device": {a.DeviceID()}, "inst": {a.inst}, "session": {auth.Session},
 		"grant": {auth.GrantID}, "controller_fp": {fp},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase(a.opts.RelayURL)+"/agent/delegation-check?"+query.Encode(), nil)
-	if err != nil {
-		return false
-	}
-	admission.SetBearer(req, a.opts.Token)
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusNoContent && ctx.Err() == nil && time.Now().Before(auth.ExpiresAt)
+	}) && ctx.Err() == nil && time.Now().Before(auth.ExpiresAt)
 }
 
 func checksPass(checks []func() bool) bool {

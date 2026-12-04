@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,24 +15,15 @@ import (
 	"wanctl/internal/config"
 )
 
-// cmdService installs, removes, or reports an OS-native autostart unit for the
-// agent so it survives the terminal closing and returns with the user's OS
-// session (or at boot when the selected OS service manager supports that)
-// instead of the bare `wanctl start` detach (which on Windows dies with its
-// console, and on macOS/Linux dies with the login session). The unit just runs
-// `<wanctl> agent`, which reads its token from the config dir, so no secrets are
-// baked into it.
+// cmdService installs, removes, or inspects the OS-native autostart unit for `wanctl agent`.
 func cmdService(ctx context.Context, args []string) error {
 	action := "status"
 	if len(args) > 0 {
 		action = args[0]
 	}
-	self, err := selfPath()
+	self, err := resolvedSelfPath()
 	if err != nil {
 		return fmt.Errorf("locate wanctl binary: %w", err)
-	}
-	if self, err = filepath.EvalSymlinks(self); err != nil {
-		self, _ = selfPath()
 	}
 
 	switch action {
@@ -41,7 +31,7 @@ func cmdService(ctx context.Context, args []string) error {
 		if config.EnvOr("WANCTL_TOKEN", config.StoredToken()) == "" {
 			return fmt.Errorf("not logged in yet — run `wanctl start` (device) or `wanctl login` first so the service has a token")
 		}
-		fs := withHelp(flag.NewFlagSet("service install", flag.ContinueOnError))
+		fs := contFlagSet("service install")
 		name := fs.String("name", "", "device name to bake into the unit (default: hostname, resolved at every start)")
 		portalFPs := fs.String("portal-fps", "", "comma-separated portal admin fingerprints the agent must trust")
 		mode := fs.String("mode", "", "policy mode to bake in; omit so the persisted mode (and portal switches) win")
@@ -52,16 +42,11 @@ func cmdService(ctx context.Context, args []string) error {
 		}
 		relayURL := *relay
 		if relayURL == "" {
-			var err error
 			if relayURL, err = config.Relay(); err != nil {
 				return fmt.Errorf("the unit needs a relay URL baked in (service managers don't read your shell profile): %w", err)
 			}
 		}
-		transport := *tr
-		if transport == "" {
-			transport = config.Transport()
-		}
-		extra, err := serviceAgentArgs(*name, *portalFPs, *mode, relayURL, transport)
+		extra, err := serviceAgentArgs(*name, *portalFPs, *mode, relayURL, orDefault(*tr, config.Transport()))
 		if err != nil {
 			return err
 		}
@@ -79,18 +64,8 @@ func cmdService(ctx context.Context, args []string) error {
 	}
 }
 
-// serviceAgentArgs turns the install-time options into the `wanctl agent`
-// arguments the unit will carry. They are baked in because a unit is what runs
-// after a reboot, when nobody is at a terminal to re-supply them: a name left
-// out silently degrades to the hostname, portal fingerprints left out leave
-// the device unable to accept portal-side decisions at all, and a relay left
-// out kills the agent outright on binaries built without a deployment default
-// — service managers don't read the shell profile the user exported
-// WANCTL_RELAY into (issue #2).
-//
-// --mode is deliberately available but not defaulted: baking a mode in makes the
-// unit outrank the persisted mode, so a portal-side switch is undone by the next
-// restart.
+// serviceAgentArgs validates and formats `wanctl agent` flags baked into the OS
+// unit (omitting --mode by default so persisted/portal mode switches survive restarts).
 func serviceAgentArgs(name, portalFPs, mode, relay, transport string) ([]string, error) {
 	if relay == "" {
 		return nil, fmt.Errorf("--relay: the unit needs a relay URL baked in")
@@ -127,14 +102,8 @@ func serviceAgentArgs(name, portalFPs, mode, relay, transport string) ([]string,
 	return extra, nil
 }
 
-func hasControlChar(s string) bool {
-	return strings.IndexFunc(s, unicode.IsControl) >= 0
-}
+func hasControlChar(s string) bool { return strings.IndexFunc(s, unicode.IsControl) >= 0 }
 
-// warnMissingPortalTrust reports the one misconfiguration whose only symptom is
-// a bare 502 in someone else's browser: with no portal admin fingerprint the
-// agent refuses the portal's console session, so clicking "trust" (or any
-// approval) on the portal fails without ever reaching this device.
 func warnMissingPortalTrust(portalFPs string) {
 	if portalFPs != "" {
 		return
@@ -151,17 +120,12 @@ func warnMissingPortalTrust(portalFPs string) {
 	fmt.Fprintln(os.Stderr, "  portal_admins.json on any already-working device.")
 }
 
-// run executes a command, returning combined output for diagnostics.
 func run(name string, args ...string) (string, error) {
 	out, err := exec.Command(name, args...).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 
-// launchctlRun is kept behind a variable so lifecycle tests can inspect the
-// exact launchctl transaction without touching the host's launchd.
-var launchctlRun = func(args ...string) (string, error) {
-	return run("launchctl", args...)
-}
+var launchctlRun = func(args ...string) (string, error) { return run("launchctl", args...) }
 
 // --- Linux: systemd user unit ---
 
@@ -226,12 +190,9 @@ WantedBy=default.target
 	if out, err := run("systemctl", "--user", "enable", "--now", "wanctl.service"); err != nil {
 		return fmt.Errorf("enable wanctl.service: %v\n%s", err, out)
 	}
-	// Best-effort: keep the service up after logout / across reboot without an
-	// interactive login. Needs polkit/root, so don't fail the install if denied.
 	if u, e := user.Current(); e == nil {
-		if out, err := run("loginctl", "enable-linger", u.Username); err != nil {
+		if _, err := run("loginctl", "enable-linger", u.Username); err != nil {
 			fmt.Fprintf(os.Stderr, "note: `loginctl enable-linger %s` failed (%v); the service still runs while you're logged in. Run it as root for boot-without-login: sudo loginctl enable-linger %s\n", u.Username, err, u.Username)
-			_ = out
 		}
 	}
 	fmt.Printf("✓ installed systemd user service → %s\n  status: systemctl --user status wanctl\n  logs:   journalctl --user -u wanctl -f\n", unit)
@@ -240,8 +201,7 @@ WantedBy=default.target
 
 func linuxUninstall() error {
 	run("systemctl", "--user", "disable", "--now", "wanctl.service")
-	unit, err := linuxUnitPath()
-	if err == nil {
+	if unit, err := linuxUnitPath(); err == nil {
 		os.Remove(unit)
 		run("systemctl", "--user", "daemon-reload")
 	}
@@ -306,7 +266,6 @@ func macInstall(self string, extra []string) error {
 	if err := os.WriteFile(plist, []byte(body), 0o644); err != nil {
 		return err
 	}
-	// Reload: unload an old copy first (ignore error), then load enabled.
 	launchctlRun("unload", plist)
 	if out, err := launchctlRun("load", "-w", plist); err != nil {
 		return fmt.Errorf("launchctl load: %v\n%s", err, out)
@@ -316,8 +275,7 @@ func macInstall(self string, extra []string) error {
 }
 
 func macUninstall() error {
-	plist, err := macPlistPath()
-	if err == nil {
+	if plist, err := macPlistPath(); err == nil {
 		launchctlRun("unload", "-w", plist)
 		os.Remove(plist)
 	}
@@ -344,36 +302,14 @@ func macStatus() error {
 
 const winTaskName = "WanctlAgent"
 
-// xmlEscape keeps an argument from breaking the plist or task XML it is
-// embedded in.
 func xmlEscape(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
 }
 
-// winTaskXML renders the logon task that runs the agent. It is registered from
-// XML because the settings that keep an agent alive have no schtasks flag, and
-// the defaults `schtasks /create /sc onlogon` leaves behind each stop it:
-//
-//   - The action is a console program, so every logon opened a console window,
-//     and closing that stray window killed the agent (this took a real device
-//     offline). conhost --headless gives the supervisor a console nobody can
-//     see or close, while keeping it in the interactive session (a "run whether
-//     logged on or not" task would move it to session 0, away from the user's
-//     desktop).
-//   - DisallowStartIfOnBatteries and StopIfGoingOnBatteries default to true, so
-//     a laptop that logs in on battery never starts the agent, and unplugging
-//     one stops it.
-//   - ExecutionTimeLimit defaults to 72 hours, after which the scheduler ends
-//     the task.
-//
-// The logon trigger names the installing user. /sc onlogon registers an
-// any-user trigger, which an unelevated prompt is refused ("Access is denied"),
-// so the install used to need an elevated prompt; the agent only ever runs as
-// this user anyway. Task Scheduler has no restart-on-exit policy; the
-// __supervise loop keeps the agent alive and picks up updated binaries.
+// winTaskXML renders an unelevated per-user logon task using conhost --headless
+// (keeps desktop session without a visible console window), no battery/time caps,
+// and __supervise for restart-on-exit.
 func winTaskXML(user, conhost, self string, extra []string) string {
-	// The arguments reach wanctl as one command line, so each one that could
-	// contain a space needs its own quotes.
 	args := fmt.Sprintf(`--headless "%s" __supervise`, self)
 	for _, a := range extra {
 		args += ` "` + strings.ReplaceAll(a, `"`, `\"`) + `"`
@@ -414,8 +350,7 @@ func winTaskXML(user, conhost, self string, extra []string) string {
 `, xmlEscape(user), xmlEscape(conhost), xmlEscape(args))
 }
 
-// utf16File encodes s as UTF-16LE with a byte-order mark, the encoding the
-// task XML declares and schtasks /xml reads.
+// utf16File encodes s as UTF-16LE with BOM for schtasks /xml.
 func utf16File(s string) []byte {
 	units := utf16.Encode([]rune(s))
 	b := make([]byte, 2, 2+2*len(units))
@@ -431,11 +366,7 @@ func winInstall(self string, extra []string) error {
 	if err != nil {
 		return fmt.Errorf("current user: %w", err)
 	}
-	sysRoot := os.Getenv("SystemRoot")
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
-	}
-	conhost := filepath.Join(sysRoot, "System32", "conhost.exe")
+	conhost := filepath.Join(orDefault(os.Getenv("SystemRoot"), `C:\Windows`), "System32", "conhost.exe")
 	f, err := os.CreateTemp("", "wanctl-task-*.xml")
 	if err != nil {
 		return err
@@ -448,12 +379,9 @@ func winInstall(self string, extra []string) error {
 	if err != nil {
 		return fmt.Errorf("write task definition: %w", err)
 	}
-	// Recreated (/f) if it exists. A task an elevated prompt created earlier
-	// can only be replaced from an elevated prompt.
 	if out, err := run("schtasks", "/create", "/tn", winTaskName, "/xml", f.Name(), "/f"); err != nil {
 		return fmt.Errorf("schtasks create: %v\n%s\n(if an existing %s task was installed from an elevated prompt, run this from one too)", err, out, winTaskName)
 	}
-	// Start it now so the user doesn't have to log out/in.
 	run("schtasks", "/run", "/tn", winTaskName)
 	fmt.Printf("✓ installed scheduled task %q (runs at logon + started now)\n  status: schtasks /query /tn %s\n", winTaskName, winTaskName)
 	return nil

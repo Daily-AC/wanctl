@@ -29,8 +29,7 @@ func (r *Relay) authAccess(w http.ResponseWriter, req *http.Request) (delegation
 func (r *Relay) dialAccessAllowed(a delegation.Access, target string) (string, sessionauth.Open, string, bool) {
 	key, auth, reason, ok := r.dialAllowedReason(a.Namespace, target)
 	if !ok {
-		// Account-level resolution diagnostics can enumerate shared devices
-		// outside this grant. A delegated caller receives only a generic denial.
+		// Suppress resolution diagnostics for delegated callers so they cannot enumerate devices.
 		if a.Delegated {
 			return "", sessionauth.Open{}, "", false
 		}
@@ -42,10 +41,6 @@ func (r *Relay) dialAccessAllowed(a delegation.Access, target string) (string, s
 		}
 		auth.Capabilities = sessionauth.UseCapabilities
 		if a.ExecOnly != "" {
-			// A scoped command token runs one command and nothing else. The
-			// agent enforces the exact command; the relay's part is to admit
-			// it to its one device and to stamp the scope where the controller
-			// cannot reach it.
 			auth.Capabilities = sessionauth.Exec
 			auth.ExecOnly = a.ExecOnly
 		}
@@ -57,10 +52,7 @@ func (r *Relay) dialAccessAllowed(a delegation.Access, target string) (string, s
 	return key, auth, "", true
 }
 
-// agentServes reports whether a device's agent may be handed this credential.
-// A delegated credential needs an agent that revalidates grants; a scoped
-// command token additionally needs one that enforces ExecOnly, because an agent
-// that does not know the field would ignore it and run whatever it was asked.
+// agentServes reports whether an agent version supports enforcing this credential.
 func agentServes(access delegation.Access, delegationOK, scopedOK bool) bool {
 	if !access.Delegated {
 		return true
@@ -95,10 +87,8 @@ func (r *Relay) accessPeers(a delegation.Access) map[string]any {
 	return peersBody(a.Namespace, devices, aliases, shared)
 }
 
-// accessLease ties all carrier legs to the exact controller credential. Raw
-// credentials live only in relay memory and are never forwarded to the agent.
-// caps is what the session was opened with, so a share that later allows less
-// can tell which of its sessions hold more (see closeRevokedShares).
+// accessLease ties all carrier legs to the controller credential (kept in relay
+// memory only) and records initial caps so downgraded shares close active console sessions.
 type accessLease struct {
 	r                  *Relay
 	sid, target, token string
@@ -126,7 +116,7 @@ func (r *Relay) beginAccessLease(sid, target string, access delegation.Access, t
 	if !access.Delegated {
 		return l
 	}
-	// Expiry must not wait for a slow database or upstream revalidation.
+	// Expiry must not wait on slow DB or upstream revalidation.
 	deadline := time.AfterFunc(time.Until(access.ExpiresAt), l.close)
 	go func() {
 		defer deadline.Stop()
@@ -147,31 +137,21 @@ func (r *Relay) beginAccessLease(sid, target string, access delegation.Access, t
 	return l
 }
 
-func (l *accessLease) valid() bool {
+func (l *accessLease) closed() bool {
 	select {
 	case <-l.done:
-		return false
-	default:
-	}
-	if !l.credentialValid() {
-		return false
-	}
-	select {
-	case <-l.done:
-		return false
-	default:
 		return true
+	default:
+		return false
 	}
 }
 
-// closeRevokedShares ends the sessions a share opened into devices of owners
-// that the share no longer allows: every one once the share is gone, and those
-// holding the device's control plane once management is off. The device
-// serves whatever arrives on a session it has accepted, so the relay's check
-// at dial time is the only one an ordinary session gets; every change that
-// takes a share away calls this, so a grantee's open session does not outlive
-// the permission it was opened under. Sessions an owner opened on their own
-// devices, and the portal's, rest on no share and are left alone.
+func (l *accessLease) valid() bool {
+	return !l.closed() && l.credentialValid() && !l.closed()
+}
+
+// closeRevokedShares terminates grantee sessions whose ACL grant was revoked
+// (or downgraded from Manage while holding Console capabilities).
 func (r *Relay) closeRevokedShares(owners ...string) {
 	if r.acl == nil {
 		return
@@ -195,8 +175,8 @@ func (r *Relay) closeRevokedShares(owners ...string) {
 	}
 }
 
-// A normal EOF may still leave final output in the HTTP queue. Revalidate its
-// credential without discarding those bytes merely because the peer closed.
+// credentialValid revalidates the credential even after normal peer EOF so
+// buffered HTTP queue bytes can still drain if the credential remains valid.
 func (l *accessLease) credentialValid() bool {
 	owner, _, _ := strings.Cut(l.target, "/")
 	if !l.r.accountsEnabled(l.access.Namespace, owner) {
@@ -212,14 +192,13 @@ func (l *accessLease) credentialValid() bool {
 
 func (l *accessLease) addCloser(f func()) {
 	l.mu.Lock()
-	select {
-	case <-l.done:
+	if l.closed() {
 		l.mu.Unlock()
 		f()
-	default:
-		l.closers = append(l.closers, f)
-		l.mu.Unlock()
+		return
 	}
+	l.closers = append(l.closers, f)
+	l.mu.Unlock()
 }
 
 func (l *accessLease) close() {
@@ -240,9 +219,14 @@ func (l *accessLease) close() {
 	})
 }
 
-// Reused channels revalidate the original relay credential AND current device
-// sharing rights. The agent authenticates through its instance channel; no
-// controller-supplied permission assertion or raw token reaches the device.
+func (r *Relay) lookupLease(sid string) *accessLease {
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	return r.leases[sid]
+}
+
+// handleAgentWorkspaceCheck revalidates both the relay credential and current
+// device sharing rights for reused channels.
 func (r *Relay) handleAgentWorkspaceCheck(w http.ResponseWriter, req *http.Request) {
 	if !requireMethod(w, req, http.MethodGet) {
 		return
@@ -251,18 +235,10 @@ func (r *Relay) handleAgentWorkspaceCheck(w http.ResponseWriter, req *http.Reque
 	if !ok {
 		return
 	}
-	r.leaseMu.Lock()
-	l := r.leases[req.URL.Query().Get("session")]
-	r.leaseMu.Unlock()
-	if l == nil || l.target != ns+"/"+device || l.access.Delegated {
+	l := r.lookupLease(req.URL.Query().Get("session"))
+	if l == nil || l.target != ns+"/"+device || l.access.Delegated || l.closed() {
 		http.Error(w, "workspace access inactive", http.StatusForbidden)
 		return
-	}
-	select {
-	case <-l.done:
-		http.Error(w, "workspace access inactive", http.StatusForbidden)
-		return
-	default:
 	}
 	a, ok := ResolveAccess(r.ts, l.token)
 	if !ok || a.Delegated || a.Namespace != l.access.Namespace {
@@ -278,8 +254,8 @@ func (r *Relay) handleAgentWorkspaceCheck(w http.ResponseWriter, req *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// An agent revalidates after a potentially long policy approval. Merely closing
-// a socket is insufficient: approval UIs can resolve after the caller left.
+// handleAgentDelegationCheck lets an agent revalidate a delegated grant after a
+// potentially long policy approval.
 func (r *Relay) handleAgentDelegationCheck(w http.ResponseWriter, req *http.Request) {
 	if !requireMethod(w, req, http.MethodGet) {
 		return
@@ -288,11 +264,10 @@ func (r *Relay) handleAgentDelegationCheck(w http.ResponseWriter, req *http.Requ
 	if !ok {
 		return
 	}
-	r.leaseMu.Lock()
-	l := r.leases[req.URL.Query().Get("session")]
-	r.leaseMu.Unlock()
-	if l == nil || !l.access.Delegated || l.target != ns+"/"+device || l.access.GrantID != req.URL.Query().Get("grant") ||
-		l.access.ControllerFingerprint != req.URL.Query().Get("controller_fp") && l.access.ExecOnly == "" || !l.valid() {
+	q := req.URL.Query()
+	l := r.lookupLease(q.Get("session"))
+	if l == nil || !l.access.Delegated || l.target != ns+"/"+device || l.access.GrantID != q.Get("grant") ||
+		l.access.ControllerFingerprint != q.Get("controller_fp") && l.access.ExecOnly == "" || !l.valid() {
 		http.Error(w, "delegation inactive", http.StatusForbidden)
 		return
 	}

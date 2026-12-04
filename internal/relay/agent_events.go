@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,27 +179,11 @@ func (r *Relay) notifyEventDuplicate(namespace, device, id string, now time.Time
 }
 
 func (r *Relay) emitReportedDeviceEvent(namespace, device string, report agentEventReport) {
-	if r.notifyStore == nil || r.notifySend == nil {
-		return
-	}
-	go func() {
-		deviceCfg, found, err := r.notifyStore.GetDeviceNotify(namespace, device)
-		if err != nil || !found || !deviceCfg.Enabled {
-			return
-		}
-		cfg, configured, err := r.notifyStore.GetNotifyWebhook(namespace)
-		if err != nil || !configured {
-			return
-		}
+	r.dispatchDeviceEvent(namespace, device, func(cfg NotifyWebhook) (notify.Event, bool) {
 		event := reportedEvent(device, report, cfg.IncludeDetail)
 		event.Namespace = namespace
-		if !notifyEventEnabled(cfg, event) {
-			return
-		}
-		if _, err := r.deliver(context.Background(), cfg, device, event); err != nil {
-			logDeliveryFailure(cfg, event, namespace, device, err)
-		}
-	}()
+		return event, notifyEventEnabled(cfg, event)
+	})
 }
 
 func reportedEvent(device string, report agentEventReport, includeDetail bool) notify.Event {

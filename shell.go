@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -23,35 +22,19 @@ import (
 	"wanctl/internal/protocol"
 )
 
-// `wanctl shell DEVICE` is exec for a person at a keyboard: a prompt that
-// sends each line to one remote shell, so cd and variables carry from line to
-// line the way they do over ssh. It is line mode, not a terminal: the device
-// runs every line without one, so full-screen programs and password prompts
-// do not work.
-//
-// The shell is a workspace (docs/adr/0012), not the legacy per-controller
-// session: that one is shared with every other exec from this identity,
-// including an AI driving the same device, and a Ctrl-C here would reset it
-// under them. A workspace also answers over one reused connection, which is
-// what makes a prompt feel like a prompt — measured 2026-10-13 against
-// devices on the public relay, 0.25–0.6 s a line against 1.1–1.7 s for a
-// legacy exec that dials each time.
-
-// shellRoots are tried in order as the directory the shell is opened on; it
-// moves home straight after. A Windows device refuses "/" as not absolute.
+// shellRoots are tried in order when opening a workspace (Windows rejects "/").
 var shellRoots = []string{"/", `C:\`}
 
-// The device's per-workspace limits (internal/agent/workspace.go). A shell
-// about to cross one is replaced before the next line instead of failing it.
-// Output is replaced at half its cap so a single command still has room.
+// Per-workspace limits (internal/agent/workspace.go); replace shell before hitting them.
 const (
 	shellMaxCommands = 128
 	shellMaxInput    = 1 << 20
 	shellMaxOutput   = 8 << 20
 )
 
+// cmdShell opens an interactive line-mode prompt backed by a dedicated workspace.
 func cmdShell(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("shell", flag.ExitOnError))
+	fs := exitFlagSet("shell")
 	target := fs.String("target", "", "device ID or unique name (NS/DEV or DEV)")
 	rest := parseAroundPositionals(fs, args)
 	if *target == "" && len(rest) == 1 {
@@ -63,61 +46,51 @@ func cmdShell(ctx context.Context, args []string) error {
 	if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
 		return fmt.Errorf("wanctl shell needs a terminal; to run commands from a script, use wanctl exec")
 	}
-	c, err := client.New()
-	if err != nil {
-		return err
-	}
-	link := client.NewWorkspaceLink()
-	c.UseWorkspaceLink(link)
-	// The mode check and the workspace connection's handshake are separate
-	// trips through the relay, each a fresh dial, so they run side by side.
-	// Nothing that could ask the owner for anything goes out before the check
-	// passes: warming the link sends only its hello, and the workspace is
-	// opened afterwards.
-	var (
-		st          client.AgentStatus
-		stErr, rErr error
-		ref         client.WorkspaceRef
-		wg          sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		st, stErr = c.Status(ctx, *target)
-	}()
-	go func() {
-		defer wg.Done()
-		if ref, rErr = c.PrepareWorkspace(ctx, *target); rErr == nil {
-			link.Warm(ctx, c, ref) // a failure resurfaces on open
+	return withClient(func(c *client.Client) error {
+		link := client.NewWorkspaceLink()
+		c.UseWorkspaceLink(link)
+		// Run status check and workspace link warm-up concurrently (warm sends only hello).
+		var (
+			st          client.AgentStatus
+			stErr, rErr error
+			ref         client.WorkspaceRef
+			wg          sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			st, stErr = c.Status(ctx, *target)
+		}()
+		go func() {
+			defer wg.Done()
+			if ref, rErr = c.PrepareWorkspace(ctx, *target); rErr == nil {
+				link.Warm(ctx, c, ref)
+			}
+		}()
+		wg.Wait()
+		if stErr != nil {
+			link.Close()
+			return fmt.Errorf("remote device %q: %w", *target, stErr)
 		}
-	}()
-	wg.Wait()
-	if stErr != nil {
-		link.Close()
-		return fmt.Errorf("remote device %q: %w", *target, stErr)
-	}
-	if err := shellNeedsBypass(*target, st, settingValue("portal")); err != nil {
-		link.Close()
-		return err
-	}
-	if rErr != nil {
-		return rErr
-	}
-	s := &remoteShell{c: c, target: *target, name: shellName(*target, st.Name), color: shellColor()}
-	if err := s.start(ctx, ref, ""); err != nil {
-		return err
-	}
-	return s.loop(ctx)
+		if err := shellNeedsBypass(*target, st, settingValue("portal")); err != nil {
+			link.Close()
+			return err
+		}
+		if rErr != nil {
+			return rErr
+		}
+		s := &remoteShell{c: c, target: *target, name: shellName(*target, st.Name), color: shellColor()}
+		if err := s.start(ctx, ref, ""); err != nil {
+			return err
+		}
+		return s.loop(ctx)
+	})
 }
 
-// shellColor is whether the prompt is colored the way a default ssh login's
-// is. NO_COLOR (no-color.org) and a dumb terminal turn it off.
 func shellColor() bool {
 	return os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 }
 
-// shellName is what the prompt calls the device: the name the user typed,
-// unless that was a bare device ID, which says less than the device's own name.
 func shellName(target, deviceName string) string {
 	short := target[strings.LastIndex(target, "/")+1:]
 	if _, err := uuid.Parse(short); err == nil && deviceName != "" {
@@ -126,9 +99,6 @@ func shellName(target, deviceName string) string {
 	return short
 }
 
-// shellNeedsBypass refuses a device that would stop at every line. In normal
-// mode a command no rule covers waits for its owner's approval, and a prompt
-// that hangs on each ls is worse than none.
 func shellNeedsBypass(target string, st client.AgentStatus, portal string) error {
 	if !st.Detailed {
 		return fmt.Errorf("%s runs an agent too old to report its policy mode; update it, then retry", target)
@@ -148,12 +118,12 @@ func shellNeedsBypass(target string, st client.AgentStatus, portal string) error
 
 type remoteShell struct {
 	c      *client.Client
-	target string // as the user named it
-	name   string // what the prompt calls the device (shellName)
+	target string
+	name   string
 	ref    client.WorkspaceRef
-	cwd    string // where the device last said the shell is; "" if it never said
+	cwd    string
 	home   string
-	stale  bool // the workspace is gone and the next line needs a new one
+	stale  bool
 	color  bool
 
 	commands int
@@ -161,11 +131,9 @@ type remoteShell struct {
 	output   int64
 
 	mu        sync.Mutex
-	interrupt context.CancelFunc // stops waiting for the running line; nil at the prompt
+	interrupt context.CancelFunc
 }
 
-// start opens ref in dir, or when that is empty or gone, on a root and then
-// home.
 func (s *remoteShell) start(ctx context.Context, ref client.WorkspaceRef, dir string) error {
 	roots := shellRoots
 	if dir != "" {
@@ -198,7 +166,6 @@ func (s *remoteShell) goHome(ctx context.Context) error {
 	return nil
 }
 
-// exec runs one line in the workspace and records what the device reports.
 func (s *remoteShell) exec(ctx context.Context, rid, line string, out io.Writer) (*protocol.WorkspaceResult, error) {
 	s.commands++
 	s.input += len(line)
@@ -217,18 +184,11 @@ func (s *remoteShell) exec(ctx context.Context, rid, line string, out io.Writer)
 }
 
 func (s *remoteShell) loop(ctx context.Context) error {
-	// readline holds the terminal in raw mode only while it reads a line, so
-	// between prompts the terminal is as the user's shell left it: it echoes
-	// what is typed ahead and keeps it for the next prompt.
 	line, err := readline.NewFromConfig(&readline.Config{Prompt: s.prompt(), EOFPrompt: "\n"})
 	if err != nil {
 		return err
 	}
 	defer line.Close()
-	// At the prompt Ctrl-C is a key readline reads. While a line runs the
-	// terminal turns it into SIGINT, which cancels that line. A terminal that
-	// closes sends SIGHUP; that and SIGTERM end the session, closing the
-	// device's shell rather than leaving it open until the device restarts.
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
@@ -274,7 +234,6 @@ func (s *remoteShell) loop(ctx context.Context) error {
 	}
 }
 
-// run sends one line, replacing the shell first if it is gone or full.
 func (s *remoteShell) run(ctx context.Context, line string) error {
 	if why := s.replaceReason(line); why != "" {
 		if err := s.restart(ctx, why); err != nil {
@@ -334,12 +293,7 @@ func (s *remoteShell) interruptLine() {
 	}
 }
 
-// cancelLine stops the line on the device. Stopping a command reliably takes
-// its shell down with it (docs/adr/0011), so a new one replaces it unless the
-// line had already finished.
 func (s *remoteShell) cancelLine(ctx context.Context, requestID string) error {
-	// Between prompts the terminal is in its usual mode and echoes the ^C
-	// itself; Windows' console does not.
 	if runtime.GOOS == "windows" {
 		fmt.Fprint(os.Stderr, "^C")
 	}
@@ -352,8 +306,6 @@ func (s *remoteShell) cancelLine(ctx context.Context, requestID string) error {
 	return s.restart(ctx, "stopping a command ends the device's shell")
 }
 
-// checkAlive reports a failed line, and marks the shell for replacement when
-// the failure took the device's shell with it.
 func (s *remoteShell) checkAlive(ctx context.Context, lineErr error) error {
 	if st, err := s.c.Workspace(ctx, s.ref, "status", protocol.Message{}); err == nil && st.State != "open" {
 		s.stale = true
@@ -371,12 +323,7 @@ func (s *remoteShell) restart(ctx context.Context, why string) error {
 		s.stale = true
 		return err
 	}
-	where := promptSafe(s.displayDir())
-	if where == "" {
-		// An older agent does not say where its shell is, so the
-		// new one could only be opened at home.
-		where = "the home directory"
-	}
+	where := orDefault(promptSafe(s.displayDir()), "the home directory")
 	fmt.Fprintf(os.Stderr, "wanctl: %s; opened a new one in %s (variables and functions set before are gone)\n", why, where)
 	return nil
 }
@@ -387,12 +334,8 @@ func (s *remoteShell) closeWorkspace(ctx context.Context) {
 	s.c.Workspace(ctx, s.ref, "close", protocol.Message{})
 }
 
-// close ends the session's shell on the device. Close and cancel travel on a
-// connection of their own, so this works while a line is still waiting.
 func (s *remoteShell) close() { s.closeWorkspace(context.Background()) }
 
-// prompt reads like a default ssh login's: the device where user@host goes,
-// in bold green, and the directory in bold blue.
 func (s *remoteShell) prompt() string {
 	name, dir := promptSafe(s.name), promptSafe(s.displayDir())
 	if s.color {
@@ -407,10 +350,8 @@ func (s *remoteShell) prompt() string {
 	return name + "$ "
 }
 
-// displayDir is the shell's directory with the home prefix shortened to ~.
 func (s *remoteShell) displayDir() string {
 	dir, home := s.cwd, s.home
-	// A home that is a filesystem root ("/", `C:\`) would turn every path into ~.
 	if len(strings.Trim(home, `/\:`)) <= 1 {
 		return dir
 	}
@@ -423,9 +364,7 @@ func (s *remoteShell) displayDir() string {
 	return dir
 }
 
-// promptSafe keeps text the device chose (its name, a directory name) from
-// carrying control characters into the prompt, an escape sequence above all:
-// a device must not be able to restyle or rewrite this terminal.
+// promptSafe strips Unicode control characters so remote device names/paths cannot inject terminal escapes.
 func promptSafe(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.C, r) {
@@ -435,20 +374,18 @@ func promptSafe(s string) string {
 	}, s)
 }
 
+// isShellExit reports whether line is a bare exit/logout (safe on empty/whitespace input).
 func isShellExit(line string) bool {
 	f := strings.Fields(line)
 	return len(f) >= 1 && len(f) <= 2 && (f[0] == "exit" || f[0] == "logout")
 }
 
-// shellOutput drops the one newline the device adds to every command. Its
-// POSIX shell ends a command by printing a marker on a line of its own, and
-// the newline before that marker was never the command's; left in, each
-// command would be followed by a blank line. PowerShell's marker adds none,
-// and its lines end in \r\n, which is how the two are told apart.
+// shellOutput strips the single trailing '\n' emitted before the POSIX command
+// sentinel (leaving PowerShell '\r\n' lines intact).
 type shellOutput struct {
 	w    io.Writer
-	held bool // a trailing \n not yet known to be the last byte
-	last byte // the last byte written through; 0 before any
+	held bool
+	last byte
 }
 
 func (o *shellOutput) Write(p []byte) (int, error) {
@@ -480,8 +417,6 @@ func (o *shellOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// end discards the held newline and leaves the cursor at the start of a line,
-// where the prompt goes.
 func (o *shellOutput) end() {
 	if o.last != 0 && o.last != '\n' {
 		o.w.Write([]byte{'\n'})

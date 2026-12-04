@@ -12,36 +12,29 @@ import (
 	"wanctl/internal/admission"
 )
 
-// Disabling an account (security review S-05) is one flag on the user row,
-// checked where credentials are resolved instead of revoking them one by one.
-// A disabled namespace's tokens, OAuth grants and WebFetch grants stop
-// resolving (PGStore.Resolve, ResolveAccess, ExtendRelayTokenHash), and so do
-// its portal session and a fresh GitHub login (ResolveIdentity, which the
-// portal asks on every request). Clearing the flag brings all of it back
-// unchanged: devices reconnect with the tokens they already hold.
+// Disabling an account (S-05) sets users.disabled_at and blocks credential
+// resolution without revoking individual tokens, so re-enabling restores access.
 
 // ErrAccountDisabled is ResolveIdentity's answer for a disabled account.
 var ErrAccountDisabled = errors.New(accountDisabledBody)
 
 // accountDisabledBody is the exact 403 body /admin/resolve-user returns for a
-// disabled account. Contract with internal/portal.
+// disabled account (contract with internal/portal).
 const accountDisabledBody = "account-disabled"
 
-// AccountDisabler reads and sets the flag. PGStore implements it.
+// AccountDisabler reads and sets the disabled flag.
 type AccountDisabler interface {
 	AccountDisabled(namespace string) (at *time.Time, found bool, err error)
 	SetAccountDisabled(namespace string, disabled bool) (at *time.Time, found bool, err error)
 }
 
-// namespaceEnabled is the predicate every credential lookup ANDs in. col names
-// the namespace column of the row being resolved. A namespace with no user row
-// (the portal's own, a static token) is never disabled.
+// namespaceEnabled is ANDed into credential lookups; namespaces without a user
+// row (portal, static tokens) are never disabled.
 func namespaceEnabled(col string) string {
 	return `NOT EXISTS (SELECT 1 FROM users du WHERE du.namespace = ` + col + ` AND du.disabled_at IS NOT NULL)`
 }
 
-// TokenAccountDisabled reports that token is a live token of a disabled
-// account, which Resolve refuses like any other.
+// TokenAccountDisabled reports whether token is a live token of a disabled account.
 func (p *PGStore) TokenAccountDisabled(token string) bool {
 	var disabled bool
 	err := p.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens t JOIN users u ON u.namespace = t.namespace
@@ -50,11 +43,8 @@ func (p *PGStore) TokenAccountDisabled(token string) bool {
 	return err == nil && disabled
 }
 
-// refuseAgent answers an agent whose token did not resolve. A disabled
-// account's device gets 403 account-disabled rather than 401: an agent stops
-// for good on 401, while on any other refusal it keeps polling every couple of
-// seconds, so it comes back by itself once the account is enabled again, with
-// no one having to restart it on the device.
+// refuseAgent returns 403 account-disabled (so the agent keeps polling and
+// reconnects when re-enabled) instead of 401 (which makes agents stop).
 func (r *Relay) refuseAgent(w http.ResponseWriter, req *http.Request) {
 	if store, ok := r.ts.(interface{ TokenAccountDisabled(string) bool }); ok {
 		if token, ok := admission.Token(req); ok && store.TokenAccountDisabled(token) {
@@ -74,7 +64,7 @@ func (p *PGStore) AccountDisabled(namespace string) (*time.Time, bool, error) {
 func (p *PGStore) SetAccountDisabled(namespace string, disabled bool) (*time.Time, bool, error) {
 	q := `UPDATE users SET disabled_at = NULL WHERE namespace = $1 RETURNING disabled_at`
 	if disabled {
-		// Disabling twice keeps the first time: that is when it happened.
+		// Disabling twice preserves the original timestamp.
 		q = `UPDATE users SET disabled_at = COALESCE(disabled_at, now()) WHERE namespace = $1 RETURNING disabled_at`
 	}
 	var at sql.NullTime
@@ -83,28 +73,19 @@ func (p *PGStore) SetAccountDisabled(namespace string, disabled bool) (*time.Tim
 }
 
 func disabledResult(at sql.NullTime, err error) (*time.Time, bool, error) {
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
+	found, err := optionalRow(err)
+	if !found || err != nil {
 		return nil, false, err
 	}
-	if !at.Valid {
-		return nil, true, nil
-	}
-	return &at.Time, true, nil
+	return nullTimePtr(at), true, nil
 }
 
-// adminAccountDisable is the operator's switch. GET ?namespace= reports the
-// flag; POST {"namespace","disabled"} sets or clears it, and setting it also
-// ends everything the account has open right now.
 func (r *Relay) adminAccountDisable(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) {
 		return
 	}
-	store, ok := r.admin.(AccountDisabler)
+	store, ok := requireStore[AccountDisabler](w, r.admin, "this admin store cannot disable accounts")
 	if !ok {
-		http.Error(w, "this admin store cannot disable accounts", http.StatusServiceUnavailable)
 		return
 	}
 	var ns string
@@ -123,8 +104,7 @@ func (r *Relay) adminAccountDisable(w http.ResponseWriter, req *http.Request) {
 		}
 		ns, set = body.Namespace, body.Disabled
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 		return
 	}
 	ns = strings.TrimSpace(ns)
@@ -167,10 +147,8 @@ func (r *Relay) adminAccountDisable(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, out)
 }
 
-// disconnectNamespace ends everything live that belongs to ns: the sessions it
-// dialed, the sessions into its devices (from any account, the portal's
-// included), and its devices' control channels. Its credentials are refused
-// before this runs, so nothing it ends can reconnect.
+// disconnectNamespace closes all active sessions involving ns and drops its
+// registered device control channels.
 func (r *Relay) disconnectNamespace(ns string) (sessions, devices int) {
 	var held []*accessLease
 	r.leaseMu.Lock()
@@ -205,7 +183,6 @@ func (r *Relay) disconnectNamespace(ns string) (sessions, devices int) {
 	r.hmu.Lock()
 	for key, a := range r.hagents {
 		if a.ns == ns {
-			// Its parked poll wakes and ends; the next one is refused.
 			delete(r.hagents, key)
 			offline = append(offline, a)
 			close(a.changed)
@@ -224,9 +201,8 @@ func (r *Relay) disconnectNamespace(ns string) (sessions, devices int) {
 	return len(held), devices + len(kick)
 }
 
-// Namespaces without user rows (static tokens and the portal) remain enabled.
-// Storage errors fail closed. Called after publication so a disable either sees
-// the published object in its snapshot or this check sees the disabled flag.
+// accountsEnabled fails closed on storage errors. Called after publication so
+// disable either sees the published object or this check sees disabled_at.
 func (r *Relay) accountsEnabled(namespaces ...string) bool {
 	store, ok := r.admin.(AccountDisabler)
 	if !ok {

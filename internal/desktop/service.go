@@ -30,47 +30,41 @@ type Service struct {
 
 func (s *Service) Do(ctx context.Context, peer, label, action, requestID string, req *protocol.DesktopRequest, run Runner) (protocol.DesktopResult, []byte) {
 	res := protocol.DesktopResult{RequestID: requestID, Status: "rejected", FailedIndex: -1}
+	fail := func(msg string) (protocol.DesktopResult, []byte) { res.Error = msg; return res, nil }
 	if err := ctx.Err(); err != nil {
-		res.Error = "desktop request cancelled before execution"
-		return res, nil
+		return fail("desktop request cancelled before execution")
 	}
 	if err := Validate(action, req); err != nil {
-		res.Error = err.Error()
-		return res, nil
+		return fail(err.Error())
 	}
 	if action == "act" && (len(requestID) != 32 || !validID(requestID)) {
-		res.Error = "act needs a random 32-digit hexadecimal request_id"
-		return res, nil
+		return fail("act needs a random 32-digit hexadecimal request_id")
 	}
 	if !s.busy.TryLock() {
-		res.Error = "desktop busy; another call is in progress"
 		if action == "act" {
 			res.Status = "unknown"
-			res.Error = "state unknown: desktop busy; an earlier call may be partially completed; this request was not queued or replayed"
+			return fail("state unknown: desktop busy; an earlier call may be partially completed; this request was not queued or replayed")
 		}
-		return res, nil
+		return fail("desktop busy; another call is in progress")
 	}
 	defer s.busy.Unlock()
 	job := Job{Action: action, Request: *req, Controller: label}
 	if req.ScreenshotID != "" {
 		snap, err := s.Store.Get(peer, req.ScreenshotID, action == "act", time.Now())
 		if err != nil {
-			res.Error = err.Error()
-			if strings.HasPrefix(res.Error, "state unknown") {
+			if strings.HasPrefix(err.Error(), "state unknown") {
 				res.Status = "unknown"
 			}
-			return res, nil
+			return fail(err.Error())
 		}
 		job.Reference = &snap
 		if req.Region != nil {
 			// Region is always relative to the full-desktop image, never nested crops.
 			if snap.Source.X != snap.Origin.X || snap.Source.Y != snap.Origin.Y || !isFullSnapshot(snap) {
-				res.Error = "region needs a full-desktop screenshot_id"
-				return res, nil
+				return fail("region needs a full-desktop screenshot_id")
 			}
 			if _, err := CropSource(snap, *req.Region); err != nil {
-				res.Error = err.Error()
-				return res, nil
+				return fail(err.Error())
 			}
 		}
 	}

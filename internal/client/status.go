@@ -18,19 +18,10 @@ type AgentStatus struct {
 	Detailed bool
 }
 
-// Status connects to target, proving that it is online, then requests the
-// details supported by current agents. Older agents reject the unknown verb;
-// that response is a successful online check rather than a command failure.
+// Status connects to target and requests detailed agent status; older agents
+// rejecting the verb still count as online (Detailed=false).
 func (c *Client) Status(ctx context.Context, target string) (AgentStatus, error) {
-	conn, err := c.connect(ctx, target)
-	if err != nil {
-		return AgentStatus{}, err
-	}
-	defer conn.Close()
-	if err := protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindStatus}); err != nil {
-		return AgentStatus{}, err
-	}
-	reply, err := protocol.ReadMessage(conn)
+	reply, err := c.unaryRPC(ctx, target, protocol.Message{Kind: protocol.KindStatus})
 	if err != nil {
 		return AgentStatus{}, err
 	}

@@ -1,17 +1,9 @@
 package portal
 
-import (
-	"encoding/json"
-)
+import "encoding/json"
 
-// mergeConnectRuns folds each run of consecutive connect events from one
-// source into its newest event, with "count" and "first_ts" added. The portal
-// itself dials every device it watches and logs two connects each time, so
-// without this the 200 lines the activity table shows were mostly the
-// portal's own reconnects. Every other event stays a line of its own.
-//
-// raw is the device's JSON array of eventlog.Event, oldest first. Fields are
-// passed through as the device wrote them.
+// mergeConnectRuns folds consecutive connect events from the same authenticated
+// source and decision into the newest event, adding "count" and "first_ts".
 func mergeConnectRuns(raw json.RawMessage) (json.RawMessage, error) {
 	var events []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &events); err != nil {
@@ -22,31 +14,24 @@ func mergeConnectRuns(raw json.RawMessage) (json.RawMessage, error) {
 		json.Unmarshal(e[k], &s)
 		return s
 	}
-	// A source is the controller as the device authenticated it, and the
-	// outcome: an accepted connect never absorbs a refused one.
-	source := func(e map[string]json.RawMessage) []string {
-		return []string{str(e, "peer_fp"), str(e, "peer_name"), str(e, "decision"), str(e, "grant_id"), str(e, "credential_id")}
-	}
-	same := func(a, b []string) bool {
-		for i := range a {
-			if a[i] != b[i] {
-				return false
-			}
-		}
-		return true
+	source := func(e map[string]json.RawMessage) [5]string {
+		return [5]string{str(e, "peer_fp"), str(e, "peer_name"), str(e, "decision"), str(e, "grant_id"), str(e, "credential_id")}
 	}
 	out := make([]map[string]json.RawMessage, 0, len(events))
-	var runSource []string
-	var runCount int
-	var runFirst json.RawMessage
+	var (
+		hasRun    bool
+		runSource [5]string
+		runCount  int
+		runFirst  json.RawMessage
+	)
 	for _, e := range events {
 		if str(e, "type") != "connect" {
 			out = append(out, e)
-			runSource = nil
+			hasRun = false
 			continue
 		}
 		src := source(e)
-		if runSource != nil && same(src, runSource) {
+		if hasRun && src == runSource {
 			runCount++
 			count, _ := json.Marshal(runCount)
 			e["count"], e["first_ts"] = count, runFirst
@@ -54,7 +39,7 @@ func mergeConnectRuns(raw json.RawMessage) (json.RawMessage, error) {
 			continue
 		}
 		out = append(out, e)
-		runSource, runCount, runFirst = src, 1, e["ts"]
+		hasRun, runSource, runCount, runFirst = true, src, 1, e["ts"]
 	}
 	return json.Marshal(out)
 }

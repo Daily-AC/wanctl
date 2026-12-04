@@ -14,38 +14,24 @@ import (
 	"time"
 )
 
-// GitHub OAuth for self-hosted deployments. The portal historically trusted an
-// SSO-injected identity header behind a corporate proxy; a public deployment
-// has no such proxy, so this file gives the portal its own login: the standard
-// authorization-code flow against github.com (or a GitHub Enterprise host),
-// with the signed-in identity carried in an HMAC-signed cookie. Header mode
-// remains available and the two are mutually exclusive — when OAuth is
-// configured, request headers are never consulted for identity, so a client
-// cannot smuggle one past a misconfigured proxy.
-
+// GitHub OAuth and SSO-header authentication. The two modes are mutually
+// exclusive: when OAuth is enabled, identity headers are never consulted.
 const (
-	sessionCookieName = "wanctl_session"
-	stateCookieName   = "wanctl_oauth_state"
-	sessionTTL        = 14 * 24 * time.Hour
-	stateTTL          = 10 * time.Minute
-	providerGitHub    = "github"
-	providerHeader    = "header"
-	// pendingInviteBody is the exact 403 body the relay's resolve endpoint
-	// returns when admission requires an invite. Contract with internal/relay.
-	pendingInviteBody = "pending-invite"
-	// accountDisabledBody is the relay's 403 body for a disabled account, and
-	// what the portal's API answers such a session with. Contract with
-	// internal/relay.
-	accountDisabledBody = "account-disabled"
-	// accountDisabledPage is what a page load shows that session.
+	sessionCookieName   = "wanctl_session"
+	stateCookieName     = "wanctl_oauth_state"
+	sessionTTL          = 14 * 24 * time.Hour
+	stateTTL            = 10 * time.Minute
+	providerGitHub      = "github"
+	providerHeader      = "header"
+	pendingInviteBody   = "pending-invite"   // 403 contract with internal/relay
+	accountDisabledBody = "account-disabled" // 403 contract with internal/relay
 	accountDisabledPage = "This account has been disabled. Contact the operator of this wanctl instance.\n此账号已停用，请联系这台 wanctl 的运营方。"
 )
 
-// principal is an authenticated identity before namespace resolution.
 type principal struct {
 	Provider string `json:"provider"`
-	Subject  string `json:"sub"`   // header value, or the GitHub numeric id
-	Login    string `json:"login"` // display identity; namespace is derived from it
+	Subject  string `json:"sub"`
+	Login    string `json:"login"`
 	Name     string `json:"name"`
 	Expires  int64  `json:"exp"`
 	Issued   int64  `json:"iat"`
@@ -53,8 +39,6 @@ type principal struct {
 
 func (s *Server) oauthEnabled() bool { return s.ghClientID != "" }
 
-// principal returns the authenticated identity for this request, or nil. In
-// OAuth mode only the session cookie counts; in header mode only the header.
 func (s *Server) principalFrom(r *http.Request) *principal {
 	if s.oauthEnabled() {
 		p, err := s.decodeSession(cookieValue(r, sessionCookieName))
@@ -63,14 +47,13 @@ func (s *Server) principalFrom(r *http.Request) *principal {
 		}
 		return p
 	}
-	id := strings.TrimSpace(r.Header.Get(s.userHeader))
-	if id == "" {
-		return nil
+	if id := strings.TrimSpace(r.Header.Get(s.userHeader)); id != "" {
+		return &principal{Provider: providerHeader, Subject: id, Login: id}
 	}
-	return &principal{Provider: providerHeader, Subject: id, Login: id}
+	return nil
 }
 
-// --- signed session cookie ---
+// --- signed cookies ---
 
 func (s *Server) sign(payload []byte) []byte {
 	mac := hmac.New(sha256.New, s.sessionKey)
@@ -78,40 +61,51 @@ func (s *Server) sign(payload []byte) []byte {
 	return mac.Sum(nil)
 }
 
-func (s *Server) encodeSession(p *principal) (string, error) {
-	if len(s.sessionKey) == 0 {
-		return "", errors.New("session secret not configured")
-	}
-	raw, err := json.Marshal(p)
+func (s *Server) signToken(payload any, prefix string) (string, error) {
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 	b64 := base64.RawURLEncoding
-	return "v1." + b64.EncodeToString(raw) + "." + b64.EncodeToString(s.sign(raw)), nil
+	return prefix + b64.EncodeToString(raw) + "." + b64.EncodeToString(s.sign(raw)), nil
+}
+
+func (s *Server) verifyToken(value, prefix string, out any) error {
+	if prefix != "" {
+		var ok bool
+		if value, ok = strings.CutPrefix(value, prefix); !ok {
+			return errors.New("malformed token")
+		}
+	}
+	payloadPart, sigPart, ok := strings.Cut(value, ".")
+	if !ok || strings.Contains(sigPart, ".") {
+		return errors.New("malformed token")
+	}
+	b64 := base64.RawURLEncoding
+	raw, err := b64.DecodeString(payloadPart)
+	if err != nil {
+		return errors.New("malformed token payload")
+	}
+	sig, err := b64.DecodeString(sigPart)
+	if err != nil || !hmac.Equal(sig, s.sign(raw)) {
+		return errors.New("token signature mismatch")
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func (s *Server) encodeSession(p *principal) (string, error) {
+	if len(s.sessionKey) == 0 {
+		return "", errors.New("session secret not configured")
+	}
+	return s.signToken(p, "v1.")
 }
 
 func (s *Server) decodeSession(value string) (*principal, error) {
 	if len(s.sessionKey) == 0 || value == "" {
 		return nil, errors.New("no session")
 	}
-	parts := strings.Split(value, ".")
-	if len(parts) != 3 || parts[0] != "v1" {
-		return nil, errors.New("malformed session")
-	}
-	b64 := base64.RawURLEncoding
-	raw, err := b64.DecodeString(parts[1])
-	if err != nil {
-		return nil, errors.New("malformed session payload")
-	}
-	sig, err := b64.DecodeString(parts[2])
-	if err != nil {
-		return nil, errors.New("malformed session signature")
-	}
-	if !hmac.Equal(sig, s.sign(raw)) {
-		return nil, errors.New("session signature mismatch")
-	}
 	var p principal
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := s.verifyToken(value, "v1.", &p); err != nil {
 		return nil, err
 	}
 	if p.Expires <= time.Now().Unix() {
@@ -130,8 +124,6 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, value 
 	})
 }
 
-// cookieSecure mirrors the CSRF cookie's rule: secure everywhere except plain
-// HTTP to a loopback host (local development).
 func (s *Server) cookieSecure(r *http.Request) bool {
 	if s.publicOrigin != "" || r.TLS != nil || r.URL.Scheme == "https" {
 		return true
@@ -148,15 +140,12 @@ type oauthState struct {
 	Expires int64  `json:"exp"`
 }
 
-// safeNext accepts only a local absolute path, so the login flow cannot be
-// turned into an open redirect.
+// safeNext accepts only a local absolute path without control chars or
+// backslashes (prevents open redirects, SEC-C-05).
 func safeNext(next string) string {
 	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
 		return "/"
 	}
-	// Any control character (including TAB, which a browser strips before
-	// resolving "/\t/evil.example" as protocol-relative) makes this unsafe
-	// as a redirect target (audit 2026-08-28, SEC-C-05).
 	for _, c := range next {
 		if c < 0x20 || c == 0x7f || c == '\\' {
 			return "/"
@@ -165,21 +154,12 @@ func safeNext(next string) string {
 	return next
 }
 
-// handleAuthLogin renders the sign-in page. Until 2026-09-04 this path *was*
-// the redirect: an anonymous visitor to / got a 303 here and this handler
-// bounced them straight to github.com without rendering anything, so they were
-// asked to authorize an OAuth application for a product they had never been
-// shown — and only learned the instance was invite-only on the next page,
-// after granting it. The page names the instance, says invite-only before the
-// button rather than after it, and states what GitHub is asked for.
-// /auth/github is the leg that actually starts the flow.
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.oauthEnabled() {
 		http.NotFound(w, r)
 		return
 	}
 	next := safeNext(r.URL.Query().Get("next"))
-	// Already signed in: the page would offer to do what is already done.
 	if s.principalFrom(r) != nil {
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
@@ -191,10 +171,6 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleAuthStart mints the CSRF state and hands the visitor to GitHub. It is
-// a separate path from the page so the state cookie is minted when the button
-// is pressed: state lives ten minutes, and a login page left open longer than
-// that would otherwise fail on a click that looks perfectly ordinary.
 func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	if !s.oauthEnabled() {
 		http.NotFound(w, r)
@@ -202,43 +178,23 @@ func (s *Server) handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 	nonce := newCSRFToken()
 	st := oauthState{Nonce: nonce, Next: safeNext(r.URL.Query().Get("next")), Expires: time.Now().Add(stateTTL).Unix()}
-	raw, _ := json.Marshal(st)
-	b64 := base64.RawURLEncoding
-	// The state cookie must survive the cross-site top-level redirect back from
-	// GitHub, which SameSite=Strict would block — Lax is load-bearing here.
+	val, _ := s.signToken(st, "")
+	// SameSite=Lax is required so the cookie survives the cross-site redirect from GitHub.
 	http.SetCookie(w, &http.Cookie{
-		Name: stateCookieName, Value: b64.EncodeToString(raw) + "." + b64.EncodeToString(s.sign(raw)),
-		Path: "/", MaxAge: int(stateTTL.Seconds()),
+		Name: stateCookieName, Value: val, Path: "/", MaxAge: int(stateTTL.Seconds()),
 		Secure: s.cookieSecure(r), HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})
-	q := url.Values{}
-	q.Set("client_id", s.ghClientID)
-	q.Set("redirect_uri", s.requestOrigin(r)+"/auth/callback")
-	q.Set("state", nonce)
-	// No scope: the public profile is all the portal reads. Until v0.18.0 a
-	// mail-enabled instance asked for user:email to learn the primary
-	// address; every address is now confirmed by a link instead, which left
-	// GitHub's answer good only for prefilling a field the browser's own
-	// autofill already fills (owner's call, 2026-09-29).
+	q := url.Values{
+		"client_id":    {s.ghClientID},
+		"redirect_uri": {s.requestOrigin(r) + "/auth/callback"},
+		"state":        {nonce},
+	}
 	http.Redirect(w, r, s.ghAuthBase+"/login/oauth/authorize?"+q.Encode(), http.StatusFound)
 }
 
 func (s *Server) readStateCookie(r *http.Request) (*oauthState, error) {
-	parts := strings.Split(cookieValue(r, stateCookieName), ".")
-	if len(parts) != 2 {
-		return nil, errors.New("missing state cookie")
-	}
-	b64 := base64.RawURLEncoding
-	raw, err := b64.DecodeString(parts[0])
-	if err != nil {
-		return nil, errors.New("malformed state cookie")
-	}
-	sig, err := b64.DecodeString(parts[1])
-	if err != nil || !hmac.Equal(sig, s.sign(raw)) {
-		return nil, errors.New("state cookie signature mismatch")
-	}
 	var st oauthState
-	if err := json.Unmarshal(raw, &st); err != nil {
+	if err := s.verifyToken(cookieValue(r, stateCookieName), "", &st); err != nil {
 		return nil, err
 	}
 	if st.Expires <= time.Now().Unix() {
@@ -253,7 +209,6 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, err := s.readStateCookie(r)
-	// Single-use either way: a replayed callback must not find a live state.
 	http.SetCookie(w, &http.Cookie{Name: stateCookieName, Value: "", Path: "/", MaxAge: -1})
 	if err != nil {
 		http.Error(w, "login state invalid; start again at /auth/login", http.StatusBadRequest)
@@ -284,9 +239,6 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, r, sess, int(sessionTTL.Seconds()))
-	// Resolve once now so a not-yet-invited user lands on the pending page
-	// instead of a wall of failing API calls. The email door sits in front of
-	// both, and each of them sends a visitor through it on arrival.
 	switch _, _, status, _ := s.resolveNamespace(p); status {
 	case resolvePending:
 		http.Redirect(w, r, pendingNext(st.Next), http.StatusSeeOther)
@@ -308,12 +260,13 @@ type githubUser struct {
 }
 
 func (s *Server) githubUserForCode(r *http.Request, code string) (*githubUser, error) {
-	form := url.Values{}
-	form.Set("client_id", s.ghClientID)
-	form.Set("client_secret", s.ghClientSecret)
-	form.Set("code", code)
-	form.Set("redirect_uri", s.requestOrigin(r)+"/auth/callback")
-	req, _ := http.NewRequestWithContext(r.Context(), "POST",
+	form := url.Values{
+		"client_id":     {s.ghClientID},
+		"client_secret": {s.ghClientSecret},
+		"code":          {code},
+		"redirect_uri":  {s.requestOrigin(r) + "/auth/callback"},
+	}
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost,
 		s.ghAuthBase+"/login/oauth/access_token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -330,12 +283,9 @@ func (s *Server) githubUserForCode(r *http.Request, code string) (*githubUser, e
 		return nil, fmt.Errorf("token exchange: %w", err)
 	}
 	if tok.AccessToken == "" {
-		if tok.Error == "" {
-			tok.Error = "no access token in response"
-		}
-		return nil, errors.New("token exchange: " + tok.Error)
+		return nil, errors.New("token exchange: " + orDefault(tok.Error, "no access token in response"))
 	}
-	req, _ = http.NewRequestWithContext(r.Context(), "GET", s.ghAPIBase+"/user", nil)
+	req, _ = http.NewRequestWithContext(r.Context(), http.MethodGet, s.ghAPIBase+"/user", nil)
 	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err = s.githubHTTP().Do(req)
@@ -360,8 +310,6 @@ func (s *Server) githubUserForCode(r *http.Request, code string) (*githubUser, e
 	return &githubUser{subject: u.ID.String(), login: u.Login, name: u.Name}, nil
 }
 
-// requestOrigin is the externally visible origin for redirect URIs. An
-// explicit PORTAL_PUBLIC_ORIGIN wins; otherwise derive from the request.
 func (s *Server) requestOrigin(r *http.Request) string {
 	if s.publicOrigin != "" {
 		return s.publicOrigin
@@ -382,26 +330,19 @@ func hostOnly(hostport string) string {
 	return strings.Trim(hostport, "[]")
 }
 
-// --- namespace resolution against the relay ---
+// --- namespace resolution ---
 
 type resolveStatus int
 
 const (
 	resolveOK resolveStatus = iota
-	// resolveNeedsEmail is an admitted identity without a confirmed contact
-	// address, on an instance where the email door is up.
 	resolveNeedsEmail
 	resolvePending
 	resolveConflict
-	// resolveDisabled is an account the operator disabled: its session and
-	// every fresh login are refused until the flag is cleared.
 	resolveDisabled
 	resolveError
 )
 
-// resolveNamespace asks the relay to map the principal to a namespace. An
-// invite bound to the principal's GitHub login admits it here; there is no
-// code to type.
 func (s *Server) resolveNamespace(p *principal) (ns, role string, status resolveStatus, detail string) {
 	var body any
 	if p.Provider == providerHeader {
@@ -409,7 +350,7 @@ func (s *Server) resolveNamespace(p *principal) (ns, role string, status resolve
 	} else {
 		body = map[string]string{"provider": p.Provider, "subject": p.Subject, "login": p.Login, "name": p.Name}
 	}
-	resp, err := s.adminReq("POST", "/admin/resolve-user", nil, body)
+	resp, err := s.adminReq(http.MethodPost, "/admin/resolve-user", nil, body)
 	if err != nil {
 		return "", "", resolveError, "relay unreachable: " + err.Error()
 	}
@@ -439,21 +380,15 @@ func (s *Server) resolveNamespace(p *principal) (ns, role string, status resolve
 		return "", "", resolveError, "relay admin error"
 	case http.StatusConflict:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		reason := strings.TrimSpace(string(b))
-		if reason == "" {
-			reason = "identity maps to an existing namespace"
-		}
-		return "", "", resolveConflict, reason
+		return "", "", resolveConflict, orDefault(strings.TrimSpace(string(b)), "identity maps to an existing namespace")
 	default:
 		return "", "", resolveError, fmt.Sprintf("relay admin error (status %d)", resp.StatusCode)
 	}
 }
 
-// pageAuth authenticates a browser page load, redirecting through the login
-// and pending pages as needed. ok=false means a response was already written.
+// pageAuth authenticates a browser page load, redirecting to login/email/pending as needed.
 func (s *Server) pageAuth(w http.ResponseWriter, r *http.Request, next string) (string, bool) {
-	if s.relayURL == "" || s.adminSecret == "" {
-		http.Error(w, "portal not wired yet (set RELAY_ADMIN_URL and WANCTL_ADMIN_SECRET)", http.StatusServiceUnavailable)
+	if !s.requireWired(w) {
 		return "", false
 	}
 	p := s.principalFrom(r)
@@ -483,7 +418,7 @@ func (s *Server) pageAuth(w http.ResponseWriter, r *http.Request, next string) (
 	return "", false
 }
 
-// --- pending / invite redemption ---
+// --- pending / invite page ---
 
 func pendingNext(next string) string {
 	next = safeNext(next)
@@ -504,7 +439,6 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(pendingNext(next)), http.StatusSeeOther)
 		return
 	}
-	// Already admitted? Resume enrollment if this login started on a device.
 	switch _, _, status, _ := s.resolveNamespace(p); status {
 	case resolveOK, resolveNeedsEmail:
 		http.Redirect(w, r, next, http.StatusSeeOther)
@@ -513,33 +447,19 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, accountDisabledPage, http.StatusForbidden)
 		return
 	}
-	// An applicant passes the same door as everyone else: an approval nobody
-	// can be told about is the problem the door exists for.
 	if s.atDoor(p) {
 		http.Redirect(w, r, emailNext(pendingNext(next)), http.StatusSeeOther)
 		return
 	}
-	// The page renders one of four states, and which one is a server-side
-	// fact: an applicant must not be shown a form whose submit would be
-	// refused. A relay that cannot answer leaves the request form on the page
-	// — the relay being down is not a reason to tell someone their
-	// application does not exist.
 	state, retryDays, notify := "none", 0, ""
 	if status, err := s.accessStatusFor(p); err == nil {
-		// Mail goes out on approval only, to the applicant's confirmed
-		// address; the page says where, masked, so the applicant knows
-		// whether to expect it.
 		if s.mailEnabled() && status.Status == "pending" {
 			notify = status.EmailHint
 		}
-		if status.CanApply {
-			state = "none"
-		} else {
+		if !status.CanApply {
 			state = status.Status
 		}
 		if status.RetryAt != nil {
-			// Whole days, rounded up: a date would need a timezone to be
-			// true, and "in 6 days" is true everywhere.
 			if d := time.Until(*status.RetryAt); d > 0 {
 				retryDays = int((d + 24*time.Hour - time.Second) / (24 * time.Hour))
 			}
@@ -552,8 +472,6 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// loginInitial is the letter that stands in for the avatar until (or unless)
-// GitHub's image loads.
 func loginInitial(login string) string {
 	for _, r := range login {
 		return string(r)

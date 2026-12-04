@@ -16,20 +16,10 @@ import (
 type Enrollment struct {
 	Token     string
 	Namespace string
-	// PortalFP is the portal's own controller fingerprint, declared by the
-	// portal when it minted the code. A device seeds it as a console
-	// administrator so the team portal can reach it without anyone having to
-	// pass --portal-fps by hand. It travels through the relay, so it is echoed
-	// to the human alongside the code for comparison rather than trusted
-	// silently: the relay could otherwise nominate itself as console admin on
-	// devices enrolling from now on.
-	PortalFP string
+	PortalFP  string // portal admin fingerprint echoed for user verification, never trusted silently
 }
 
-// ExchangeCode trades a one-time enrollment code (minted by the portal /enroll
-// page after Feishu SSO) for a namespace token at the relay's public exchange
-// endpoint. Shared by the CLI `wanctl login`, the MCP `wanctl_login` tool, and
-// anything else that needs to drive the OAuth-style device-code flow.
+// ExchangeCode trades a one-time enrollment code for a namespace token at relay.
 func ExchangeCode(ctx context.Context, relay, code string) (Enrollment, error) {
 	body, _ := json.Marshal(map[string]string{"code": code})
 	req, err := http.NewRequestWithContext(ctx, "POST", relay+"/enroll/exchange", bytes.NewReader(body))

@@ -15,39 +15,21 @@ import (
 	"unicode"
 )
 
-// Contact email: one confirmed address per signed-in identity, so the
-// instance can reach the people it serves (owner's call, 2026-09-29).
-//
-// The address belongs to the identity (provider, subject), not to the user
-// row or to an access request: an applicant has no user row yet and still
-// has to be told when they are let in. Only a confirmed address is ever
-// mailed. Every address takes the same road, including one GitHub reports as
-// verified — the person may not read that mailbox — so the portal no longer
-// asks GitHub for addresses at all: it asks here for a link, mails it, and
-// the address takes effect when the page behind the link is submitted.
-//
-// The link's GET changes nothing. Corporate mail scanners fetch every link in
-// a message before a person sees it; a confirmation that happened on GET
-// would be performed by the scanner.
-//
-// The portal is the only caller and fills provider and subject from the
-// session, so these endpoints trust them the way the access-request ones do.
+// Contact email: one confirmed address per (provider, subject) identity.
+// Confirmation happens only on POST (GET /peek mutates nothing so corporate
+// mail scanners cannot confirm links). Portal supplies provider/subject from session.
 
 const (
-	emailTokenTTL = 24 * time.Hour
-	// emailSendsPerDay links per identity in any emailSendWindow.
+	emailTokenTTL        = 24 * time.Hour
 	emailSendsPerDay     = 5
 	emailSendWindow      = 24 * time.Hour
 	emailAddressInterval = 10 * time.Minute
 )
 
-// ContactEmail is one identity's address as the portal needs to show it.
+// ContactEmail is one identity's address as shown by the portal.
 type ContactEmail struct {
-	// Address is the confirmed address, or an address carried over from
-	// before confirmation existed when ConfirmedAt is nil.
-	Address     string     `json:"address"`
-	ConfirmedAt *time.Time `json:"confirmed_at"`
-	// Pending is the address the newest live link would confirm.
+	Address       string     `json:"address"`
+	ConfirmedAt   *time.Time `json:"confirmed_at"`
 	Pending       string     `json:"pending,omitempty"`
 	PendingSentAt *time.Time `json:"pending_sent_at,omitempty"`
 }
@@ -60,7 +42,7 @@ func (c ContactEmail) Confirmed() string {
 	return c.Address
 }
 
-// EmailConfirmation is one link that was sent.
+// EmailConfirmation is one confirmation link.
 type EmailConfirmation struct {
 	ID        int        `json:"id"`
 	Provider  string     `json:"provider"`
@@ -73,19 +55,15 @@ type EmailConfirmation struct {
 	UsedAt    *time.Time `json:"used_at,omitempty"`
 }
 
-// Error tokens: exact bodies the portal matches on.
+// Error tokens matched verbatim by the portal.
 var (
-	ErrEmailInvalid   = errors.New("email-invalid")
-	ErrEmailUnchanged = errors.New("email-unchanged")
-	// ErrEmailRateIdentity is the daily cap on links per identity.
+	ErrEmailInvalid      = errors.New("email-invalid")
+	ErrEmailUnchanged    = errors.New("email-unchanged")
 	ErrEmailRateIdentity = errors.New("rate-identity")
-	// ErrEmailRateAddress is the one-link-per-interval cap per mailbox. It
-	// counts across identities: it protects the mailbox, not the sender.
-	ErrEmailRateAddress = errors.New("rate-address")
-	ErrTokenUnknown     = errors.New("token-unknown")
-	ErrTokenUsed        = errors.New("token-used")
-	// ErrTokenExpired also covers a link superseded by a newer one.
-	ErrTokenExpired = errors.New("token-expired")
+	ErrEmailRateAddress  = errors.New("rate-address")
+	ErrTokenUnknown      = errors.New("token-unknown")
+	ErrTokenUsed         = errors.New("token-used")
+	ErrTokenExpired      = errors.New("token-expired")
 )
 
 // EmailRateError is a rate-limit refusal with the moment it lifts.
@@ -97,9 +75,6 @@ type EmailRateError struct {
 func (e *EmailRateError) Error() string { return e.Kind.Error() }
 func (e *EmailRateError) Unwrap() error { return e.Kind }
 
-// contactAddress validates an address someone typed. It is deliberately
-// plain: one bare address, no display name, a dotted domain, and not
-// GitHub's noreply relay, which accepts nothing.
 func contactAddress(input string) (string, error) {
 	// Reject controls before trimming so CR/LF cannot disappear into whitespace.
 	for _, c := range input {
@@ -122,9 +97,6 @@ func contactAddress(input string) (string, error) {
 	return email, nil
 }
 
-// emailTokenHash is what is stored for a link's token. A 256-bit random token
-// needs no salt or stretching; the hash only keeps a database copy from being
-// a set of working links.
 func emailTokenHash(token string) []byte {
 	sum := sha256.Sum256([]byte(token))
 	return sum[:]
@@ -179,14 +151,21 @@ func identityParams(provider, subject string) (string, string, bool) {
 	return provider, subject, provider != "" && subject != ""
 }
 
-// adminContactEmail answers for exactly one identity.
+func requireIdentityParams(w http.ResponseWriter, provider, subject string) (string, string, bool) {
+	p, s, ok := identityParams(provider, subject)
+	if !ok {
+		http.Error(w, "provider and subject required", http.StatusBadRequest)
+		return "", "", false
+	}
+	return p, s, true
+}
+
 func (r *Relay) adminContactEmail(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodGet) {
 		return
 	}
-	provider, subject, ok := identityParams(req.URL.Query().Get("provider"), req.URL.Query().Get("subject"))
+	provider, subject, ok := requireIdentityParams(w, req.URL.Query().Get("provider"), req.URL.Query().Get("subject"))
 	if !ok {
-		http.Error(w, "provider and subject required", http.StatusBadRequest)
 		return
 	}
 	out, err := r.admin.ContactEmail(provider, subject)
@@ -197,9 +176,6 @@ func (r *Relay) adminContactEmail(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, out)
 }
 
-// adminContactEmailSend mints a link for an address. The response carries the
-// raw token, once, for the portal to put in the mail; nothing else ever sees
-// it again.
 func (r *Relay) adminContactEmailSend(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -211,13 +187,11 @@ func (r *Relay) adminContactEmailSend(w http.ResponseWriter, req *http.Request) 
 		Address  string `json:"address"`
 		Next     string `json:"next"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if !decodeJSON(w, req, &body) {
 		return
 	}
-	provider, subject, ok := identityParams(body.Provider, body.Subject)
+	provider, subject, ok := requireIdentityParams(w, body.Provider, body.Subject)
 	if !ok {
-		http.Error(w, "provider and subject required", http.StatusBadRequest)
 		return
 	}
 	address, err := contactAddress(body.Address)
@@ -248,9 +222,6 @@ func linkID(w http.ResponseWriter, req *http.Request) (int, bool) {
 	return body.ID, true
 }
 
-// adminContactEmailSent records that a link's mail was accepted by the SMTP
-// server. Only now does it supersede the identity's older live link: a send
-// that fails must not kill a link already sitting in the person's inbox.
 func (r *Relay) adminContactEmailSent(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -259,14 +230,9 @@ func (r *Relay) adminContactEmailSent(w http.ResponseWriter, req *http.Request) 
 	if !ok {
 		return
 	}
-	if err := r.admin.MarkEmailConfirmationSent(id); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	writeStatusOrError(w, http.StatusNoContent, r.admin.MarkEmailConfirmationSent(id))
 }
 
-// adminContactEmailFailed kills a link whose mail the SMTP server refused.
 func (r *Relay) adminContactEmailFailed(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -275,15 +241,9 @@ func (r *Relay) adminContactEmailFailed(w http.ResponseWriter, req *http.Request
 	if !ok {
 		return
 	}
-	if err := r.admin.FailEmailConfirmation(id); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	writeStatusOrError(w, http.StatusNoContent, r.admin.FailEmailConfirmation(id))
 }
 
-// adminContactEmailCancel withdraws an address change: every live link for
-// the identity dies, and the confirmed address stays what it was.
 func (r *Relay) adminContactEmailCancel(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -292,13 +252,11 @@ func (r *Relay) adminContactEmailCancel(w http.ResponseWriter, req *http.Request
 		Provider string `json:"provider"`
 		Subject  string `json:"subject"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if !decodeJSON(w, req, &body) {
 		return
 	}
-	provider, subject, ok := identityParams(body.Provider, body.Subject)
+	provider, subject, ok := requireIdentityParams(w, body.Provider, body.Subject)
 	if !ok {
-		http.Error(w, "provider and subject required", http.StatusBadRequest)
 		return
 	}
 	if err := r.admin.CancelEmailConfirmations(provider, subject); err != nil {
@@ -319,9 +277,7 @@ func tokenBody(w http.ResponseWriter, req *http.Request) (string, bool) {
 	return strings.TrimSpace(body.Token), true
 }
 
-// adminContactEmailPeek describes a link without spending it: what the
-// confirmation page shows before anyone presses the button. The token travels
-// in a POST body so it stays out of URLs and their logs on this leg.
+// adminContactEmailPeek inspects a link without spending it (POST keeps the token out of URLs).
 func (r *Relay) adminContactEmailPeek(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -344,8 +300,6 @@ func (r *Relay) adminContactEmailPeek(w http.ResponseWriter, req *http.Request) 
 	writeJSON(w, map[string]any{"state": state, "login": link.Login, "address": link.Address})
 }
 
-// adminContactEmailConfirm spends a link: the address becomes the identity's
-// contact address.
 func (r *Relay) adminContactEmailConfirm(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -367,8 +321,6 @@ func (r *Relay) adminContactEmailConfirm(w http.ResponseWriter, req *http.Reques
 
 // --- PGStore ---
 
-// ContactEmail checks the account state, then reads the identity's address
-// and its newest live link. The portal's pages ask on every load.
 func (p *PGStore) ContactEmail(provider, subject string) (ContactEmail, error) {
 	if err := contactAccountEnabled(p.db, provider, subject, false); err != nil {
 		return ContactEmail{}, err
@@ -391,14 +343,10 @@ func (p *PGStore) ContactEmail(provider, subject string) (ContactEmail, error) {
 		return out, err
 	}
 	out.Address = address.String
-	if confirmedAt.Valid {
-		at := confirmedAt.Time
-		out.ConfirmedAt = &at
-	}
+	out.ConfirmedAt = nullTimePtr(confirmedAt)
 	if pending.Valid {
 		out.Pending = pending.String
-		at := sentAt.Time
-		out.PendingSentAt = &at
+		out.PendingSentAt = nullTimePtr(sentAt)
 	}
 	return out, nil
 }
@@ -410,89 +358,75 @@ func scanEmailConfirmation(row rowScanner) (EmailConfirmation, error) {
 	var usedAt sql.NullTime
 	err := row.Scan(&out.ID, &out.Provider, &out.Subject, &out.Login, &out.Address, &out.Next,
 		&out.CreatedAt, &out.ExpiresAt, &usedAt)
-	if usedAt.Valid {
-		at := usedAt.Time
-		out.UsedAt = &at
-	}
+	out.UsedAt = nullTimePtr(usedAt)
 	return out, err
 }
 
-// IssueEmailConfirmation records a new link and returns its raw token. The
-// checks and the insert share one transaction under one advisory lock, so two
-// clicks on "send" cannot both slip under a limit. Every link minted counts
-// against the identity's daily allowance, whether or not its mail went out:
-// each is an SMTP session the instance's account pays for, and a refused
-// recipient must not be a free way to make the portal dial again. The
-// mailbox interval counts only mail that was not refused.
+// IssueEmailConfirmation mints a link under an advisory lock so concurrent
+// sends cannot race past the daily identity cap or per-mailbox cooldown.
 func (p *PGStore) IssueEmailConfirmation(provider, subject, login, address, next string) (EmailConfirmation, string, error) {
-	tx, err := p.db.Begin()
+	var out EmailConfirmation
+	var token string
+	err := p.withTx(func(tx *sql.Tx) error {
+		if err := contactAccountEnabled(tx, provider, subject, true); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('wanctl_contact_email'))`); err != nil {
+			return err
+		}
+		var current string
+		err := tx.QueryRow(
+			`SELECT address FROM contact_emails
+			  WHERE provider = $1 AND subject = $2 AND confirmed_at IS NOT NULL`, provider, subject,
+		).Scan(&current)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if current != "" && strings.EqualFold(current, address) {
+			return ErrEmailUnchanged
+		}
+
+		var sends int
+		var oldest sql.NullTime
+		if err := tx.QueryRow(
+			`SELECT count(*), min(created_at) FROM email_confirmations
+			  WHERE provider = $1 AND subject = $2 AND created_at > now() - make_interval(secs => $3)`,
+			provider, subject, emailSendWindow.Seconds(),
+		).Scan(&sends, &oldest); err != nil {
+			return err
+		}
+		if sends >= emailSendsPerDay {
+			return &EmailRateError{Kind: ErrEmailRateIdentity, RetryAt: oldest.Time.Add(emailSendWindow)}
+		}
+		var last sql.NullTime
+		if err := tx.QueryRow(
+			`SELECT max(created_at) FROM email_confirmations
+			  WHERE lower(address) = lower($1) AND failed_at IS NULL
+			    AND created_at > now() - make_interval(secs => $2)`,
+			address, emailAddressInterval.Seconds(),
+		).Scan(&last); err != nil {
+			return err
+		}
+		if last.Valid {
+			return &EmailRateError{Kind: ErrEmailRateAddress, RetryAt: last.Time.Add(emailAddressInterval)}
+		}
+
+		token = newEmailToken()
+		out, err = scanEmailConfirmation(tx.QueryRow(
+			`INSERT INTO email_confirmations (token_hash, provider, subject, login, address, next, expires_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
+			 RETURNING `+emailConfirmationColumns,
+			emailTokenHash(token), provider, subject, login, address, next, emailTokenTTL.Seconds(),
+		))
+		return err
+	})
 	if err != nil {
-		return EmailConfirmation{}, "", err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := contactAccountEnabled(tx, provider, subject, true); err != nil {
-		return EmailConfirmation{}, "", err
-	}
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('wanctl_contact_email'))`); err != nil {
-		return EmailConfirmation{}, "", err
-	}
-
-	var current string
-	err = tx.QueryRow(
-		`SELECT address FROM contact_emails
-		  WHERE provider = $1 AND subject = $2 AND confirmed_at IS NOT NULL`, provider, subject,
-	).Scan(&current)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return EmailConfirmation{}, "", err
-	}
-	if current != "" && strings.EqualFold(current, address) {
-		return EmailConfirmation{}, "", ErrEmailUnchanged
-	}
-
-	var sends int
-	var oldest sql.NullTime
-	if err := tx.QueryRow(
-		`SELECT count(*), min(created_at) FROM email_confirmations
-		  WHERE provider = $1 AND subject = $2 AND created_at > now() - make_interval(secs => $3)`,
-		provider, subject, emailSendWindow.Seconds(),
-	).Scan(&sends, &oldest); err != nil {
-		return EmailConfirmation{}, "", err
-	}
-	if sends >= emailSendsPerDay {
-		return EmailConfirmation{}, "", &EmailRateError{Kind: ErrEmailRateIdentity, RetryAt: oldest.Time.Add(emailSendWindow)}
-	}
-	var last sql.NullTime
-	if err := tx.QueryRow(
-		`SELECT max(created_at) FROM email_confirmations
-		  WHERE lower(address) = lower($1) AND failed_at IS NULL
-		    AND created_at > now() - make_interval(secs => $2)`,
-		address, emailAddressInterval.Seconds(),
-	).Scan(&last); err != nil {
-		return EmailConfirmation{}, "", err
-	}
-	if last.Valid {
-		return EmailConfirmation{}, "", &EmailRateError{Kind: ErrEmailRateAddress, RetryAt: last.Time.Add(emailAddressInterval)}
-	}
-
-	token := newEmailToken()
-	out, err := scanEmailConfirmation(tx.QueryRow(
-		`INSERT INTO email_confirmations (token_hash, provider, subject, login, address, next, expires_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
-		 RETURNING `+emailConfirmationColumns,
-		emailTokenHash(token), provider, subject, login, address, next, emailTokenTTL.Seconds(),
-	))
-	if err != nil {
-		return EmailConfirmation{}, "", err
-	}
-	if err := tx.Commit(); err != nil {
 		return EmailConfirmation{}, "", err
 	}
 	return out, token, nil
 }
 
-// MarkEmailConfirmationSent makes a delivered link the only live one for its
-// identity: only the newest mail works, which is what a person who pressed
-// "resend" or corrected a typo expects.
+// MarkEmailConfirmationSent supersedes older live links only after SMTP accepts delivery.
 func (p *PGStore) MarkEmailConfirmationSent(id int) error {
 	_, err := p.db.Exec(
 		`UPDATE email_confirmations o SET expires_at = now()
@@ -502,8 +436,7 @@ func (p *PGStore) MarkEmailConfirmationSent(id int) error {
 	return err
 }
 
-// FailEmailConfirmation kills a link whose mail was refused. The row stays:
-// it is one of the identity's sends for the day.
+// FailEmailConfirmation expires a failed send while retaining the row for daily rate accounting.
 func (p *PGStore) FailEmailConfirmation(id int) error {
 	_, err := p.db.Exec(
 		`UPDATE email_confirmations SET failed_at = now(), expires_at = LEAST(expires_at, now())
@@ -511,28 +444,18 @@ func (p *PGStore) FailEmailConfirmation(id int) error {
 	return err
 }
 
-// CancelEmailConfirmations kills every live link for one identity. The rows
-// stay: they were sends, and the daily allowance counts them.
 func (p *PGStore) CancelEmailConfirmations(provider, subject string) error {
-	tx, err := p.db.Begin()
-	if err != nil {
+	return p.withTx(func(tx *sql.Tx) error {
+		if err := contactAccountEnabled(tx, provider, subject, true); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE email_confirmations SET expires_at = now()
+ WHERE provider = $1 AND subject = $2 AND used_at IS NULL AND expires_at > now()`, provider, subject)
 		return err
-	}
-	defer tx.Rollback()
-	if err := contactAccountEnabled(tx, provider, subject, true); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE email_confirmations SET expires_at = now()
- WHERE provider = $1 AND subject = $2 AND used_at IS NULL AND expires_at > now()`, provider, subject); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
-// emailConfirmationState reads a link by token and says whether it can still
-// be spent. Expiry is judged by the database clock, the same one that wrote
-// expires_at.
-func emailConfirmationState(q accessQuerier, token string, lock bool) (EmailConfirmation, error) {
+func emailConfirmationState(q sqlQuerier, token string, lock bool) (EmailConfirmation, error) {
 	query := `SELECT ` + emailConfirmationColumns + `, expires_at <= now()
 	            FROM email_confirmations WHERE token_hash = $1`
 	if lock {
@@ -550,8 +473,7 @@ func emailConfirmationState(q accessQuerier, token string, lock bool) (EmailConf
 		return EmailConfirmation{}, err
 	}
 	if usedAt.Valid {
-		at := usedAt.Time
-		out.UsedAt = &at
+		out.UsedAt = nullTimePtr(usedAt)
 		return out, ErrTokenUsed
 	}
 	if expired {
@@ -560,52 +482,44 @@ func emailConfirmationState(q accessQuerier, token string, lock bool) (EmailConf
 	return out, nil
 }
 
-// PeekEmailConfirmation describes a link without spending it.
 func (p *PGStore) PeekEmailConfirmation(token string) (EmailConfirmation, error) {
 	return emailConfirmationState(p.db, token, false)
 }
 
-// ConfirmEmail spends a link and makes its address the identity's contact
-// address. Any other live link for the identity dies with it: a second mail
-// still sitting in an inbox must not quietly switch the address back.
+// ConfirmEmail spends a link, updates the identity's confirmed address, and
+// expires any other live links for that identity.
 func (p *PGStore) ConfirmEmail(token string) (EmailConfirmation, error) {
-	tx, err := p.db.Begin()
-	if err != nil {
-		return EmailConfirmation{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	link, err := emailConfirmationState(tx, token, true)
-	if err != nil {
-		return EmailConfirmation{}, err
-	}
-	if _, err := tx.Exec(`UPDATE email_confirmations SET used_at = now() WHERE id = $1`, link.ID); err != nil {
-		return EmailConfirmation{}, err
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO contact_emails (provider, subject, address, confirmed_at)
-		 VALUES ($1, $2, $3, now())
-		 ON CONFLICT (provider, subject) DO UPDATE
-		   SET address = EXCLUDED.address, confirmed_at = EXCLUDED.confirmed_at`,
-		link.Provider, link.Subject, link.Address,
-	); err != nil {
-		return EmailConfirmation{}, err
-	}
-	if _, err := tx.Exec(
-		`UPDATE email_confirmations SET expires_at = now()
-		  WHERE provider = $1 AND subject = $2 AND used_at IS NULL AND expires_at > now()`,
-		link.Provider, link.Subject,
-	); err != nil {
-		return EmailConfirmation{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return EmailConfirmation{}, err
-	}
-	return link, nil
+	return withTxValue(p, func(tx *sql.Tx) (EmailConfirmation, error) {
+		link, err := emailConfirmationState(tx, token, true)
+		if err != nil {
+			return EmailConfirmation{}, err
+		}
+		if _, err := tx.Exec(`UPDATE email_confirmations SET used_at = now() WHERE id = $1`, link.ID); err != nil {
+			return EmailConfirmation{}, err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO contact_emails (provider, subject, address, confirmed_at)
+			 VALUES ($1, $2, $3, now())
+			 ON CONFLICT (provider, subject) DO UPDATE
+			   SET address = EXCLUDED.address, confirmed_at = EXCLUDED.confirmed_at`,
+			link.Provider, link.Subject, link.Address,
+		); err != nil {
+			return EmailConfirmation{}, err
+		}
+		if _, err := tx.Exec(
+			`UPDATE email_confirmations SET expires_at = now()
+			  WHERE provider = $1 AND subject = $2 AND used_at IS NULL AND expires_at > now()`,
+			link.Provider, link.Subject,
+		); err != nil {
+			return EmailConfirmation{}, err
+		}
+		return link, nil
+	})
 }
 
-// Lock admitted users through mutations so disabling the user cannot finish
-// before a previously checked mutation commits. Missing users are applicants.
-func contactAccountEnabled(q accessQuerier, provider, subject string, lock bool) error {
+// Lock admitted users through mutations so disabling cannot finish before a
+// previously checked mutation commits. Missing users are applicants.
+func contactAccountEnabled(q sqlQuerier, provider, subject string, lock bool) error {
 	query := `SELECT disabled_at FROM users WHERE provider=$1 AND provider_subject=$2`
 	if lock {
 		query += " FOR SHARE"

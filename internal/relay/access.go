@@ -2,7 +2,6 @@ package relay
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -13,27 +12,11 @@ import (
 	"wanctl/internal/notify"
 )
 
-// Access requests are how a stranger asks for a place on an invite-only
-// deployment. Until now the only door was an administrator who already knew
-// your GitHub login, so someone arriving from the product site had nowhere to
-// knock.
-//
-// The queue is private: the relay hands the whole list only to the admin
-// endpoints (portal-side gated on role), and hands an applicant nothing but
-// the state of their own application. That was the owner's call on 2026-09-05,
-// and it is what keeps this from becoming a public list of who wanted in and
-// was turned down.
-//
-// Approval is not a second admission mechanism: it writes an ordinary invite
-// bound to the applicant's login, the same row POST /admin/invites writes, so
-// everything downstream of admission stays exactly as it was.
+// Access requests let uninvited users request admission; approval writes a
+// standard login-bound invite in the same transaction.
 
 const (
-	// accessNoteMax bounds the one free-text field an applicant controls.
-	accessNoteMax = 200
-	// accessRetryAfter is how long a declined account waits before asking
-	// again. It is a cooling-off period, not a punishment: the point is that
-	// "no" does not have to be repeated every day.
+	accessNoteMax    = 200
 	accessRetryAfter = 7 * 24 * time.Hour
 
 	accessPending  = "pending"
@@ -41,8 +24,8 @@ const (
 	accessDeclined = "declined"
 )
 
-// AccessRequest is one application. Subject is the immutable provider id (the
-// GitHub numeric account id); Login is what an invite binds to.
+// AccessRequest is one admission application. Subject is the immutable provider
+// ID; Login is what an approved invite binds to.
 type AccessRequest struct {
 	ID        int        `json:"id"`
 	Provider  string     `json:"provider"`
@@ -56,22 +39,15 @@ type AccessRequest struct {
 	DecidedBy string     `json:"decided_by"`
 }
 
-// Error tokens, in the style of the friends endpoints: an exact body the
-// portal matches on, never a sentence it has to parse.
+// Error tokens matched verbatim by the portal.
 var (
-	// ErrAccessRequestOpen means one application is already waiting.
-	ErrAccessRequestOpen = errors.New("request-open")
-	// ErrAccessRequestCooldown means the last application was declined and
-	// the waiting period has not elapsed.
+	ErrAccessRequestOpen     = errors.New("request-open")
 	ErrAccessRequestCooldown = errors.New("request-cooldown")
-	// ErrAccessRequestSettled means this account was already approved.
-	ErrAccessRequestSettled = errors.New("request-approved")
+	ErrAccessRequestSettled  = errors.New("request-approved")
 )
 
-// accessRequestGate decides whether an account may file a new application,
-// given the last one it filed. It is the single rule for both the write path
-// (CreateAccessRequest) and the read path (the status endpoint's can_apply),
-// so the form cannot offer something the submit would refuse.
+// accessRequestGate is the shared admission rule for both write (CreateAccessRequest)
+// and read (status can_apply) paths.
 func accessRequestGate(latest AccessRequest, found bool, now time.Time) error {
 	if !found {
 		return nil
@@ -85,19 +61,15 @@ func accessRequestGate(latest AccessRequest, found bool, now time.Time) error {
 		if latest.DecidedAt != nil && now.Before(latest.DecidedAt.Add(accessRetryAfter)) {
 			return ErrAccessRequestCooldown
 		}
-		return nil
 	}
 	return nil
 }
 
-// accessRetryAt is when a declined account may ask again, or the zero time if
-// it may ask now.
 func accessRetryAt(latest AccessRequest, found bool, now time.Time) time.Time {
 	if !found || latest.Status != accessDeclined || latest.DecidedAt == nil {
 		return time.Time{}
 	}
-	at := latest.DecidedAt.Add(accessRetryAfter)
-	if now.Before(at) {
+	if at := latest.DecidedAt.Add(accessRetryAfter); now.Before(at) {
 		return at
 	}
 	return time.Time{}
@@ -105,9 +77,6 @@ func accessRetryAt(latest AccessRequest, found bool, now time.Time) time.Time {
 
 func normalizeAccessNote(note string) string {
 	note = strings.TrimSpace(note)
-	// Plain text: newlines and control characters would reach a Feishu card
-	// and an HTML table, and nothing about "one sentence saying who you are"
-	// needs them.
 	note = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
@@ -115,8 +84,8 @@ func normalizeAccessNote(note string) string {
 		return r
 	}, note)
 	note = strings.Join(strings.Fields(note), " ")
-	if len([]rune(note)) > accessNoteMax {
-		note = string([]rune(note)[:accessNoteMax])
+	if runes := []rune(note); len(runes) > accessNoteMax {
+		note = string(runes[:accessNoteMax])
 	}
 	return note
 }
@@ -140,10 +109,6 @@ func accessError(w http.ResponseWriter, err error) {
 	}
 }
 
-// adminAccessRequests lists the queue (GET) and files an application (POST).
-// Both legs sit behind the admin secret because the portal is the only caller;
-// the portal is what distinguishes an administrator reading the queue from an
-// applicant filing one, and it never lets a client choose the subject.
 func (r *Relay) adminAccessRequests(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) {
 		return
@@ -151,11 +116,7 @@ func (r *Relay) adminAccessRequests(w http.ResponseWriter, req *http.Request) {
 	switch req.Method {
 	case http.MethodGet:
 		list, err := r.admin.ListAccessRequests()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, map[string]any{"requests": list})
+		writeJSONOrError(w, map[string]any{"requests": list}, err)
 	case http.MethodPost:
 		var body struct {
 			Provider string `json:"provider"`
@@ -163,19 +124,16 @@ func (r *Relay) adminAccessRequests(w http.ResponseWriter, req *http.Request) {
 			Login    string `json:"login"`
 			Note     string `json:"note"`
 		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		if !decodeJSON(w, req, &body) {
 			return
 		}
-		body.Provider = strings.ToLower(strings.TrimSpace(body.Provider))
-		body.Subject = strings.TrimSpace(body.Subject)
-		body.Login = strings.ToLower(strings.TrimSpace(body.Login))
-		if body.Provider == "" || body.Subject == "" || body.Login == "" {
+		provider, subject, ok := identityParams(body.Provider, body.Subject)
+		login := strings.ToLower(strings.TrimSpace(body.Login))
+		if !ok || login == "" {
 			http.Error(w, "provider, subject and login required", http.StatusBadRequest)
 			return
 		}
-		out, err := r.admin.CreateAccessRequest(
-			body.Provider, body.Subject, body.Login, normalizeAccessNote(body.Note))
+		out, err := r.admin.CreateAccessRequest(provider, subject, login, normalizeAccessNote(body.Note))
 		if err != nil {
 			accessError(w, err)
 			return
@@ -183,22 +141,16 @@ func (r *Relay) adminAccessRequests(w http.ResponseWriter, req *http.Request) {
 		r.emitAccessRequested(out)
 		writeJSON(w, out)
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
 }
 
-// adminAccessRequestStatus answers for exactly one account. The portal fills
-// provider and subject from the session, so an applicant can only ever ask
-// about themselves.
 func (r *Relay) adminAccessRequestStatus(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodGet) {
 		return
 	}
-	provider := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("provider")))
-	subject := strings.TrimSpace(req.URL.Query().Get("subject"))
-	if provider == "" || subject == "" {
-		http.Error(w, "provider and subject required", http.StatusBadRequest)
+	provider, subject, ok := requireIdentityParams(w, req.URL.Query().Get("provider"), req.URL.Query().Get("subject"))
+	if !ok {
 		return
 	}
 	latest, found, err := r.admin.LatestAccessRequest(provider, subject)
@@ -215,9 +167,6 @@ func (r *Relay) adminAccessRequestStatus(w http.ResponseWriter, req *http.Reques
 		out["status"] = latest.Status
 		out["id"] = latest.ID
 		out["note"] = latest.Note
-		// The address is the identity's confirmed contact address. The
-		// applicant's own page only needs enough of it to recognise where an
-		// approval will be mailed.
 		if hint := maskEmail(latest.Email); hint != "" {
 			out["email_hint"] = hint
 		}
@@ -232,9 +181,6 @@ func (r *Relay) adminAccessRequestStatus(w http.ResponseWriter, req *http.Reques
 	writeJSON(w, out)
 }
 
-// adminAccessRequestDecide approves or declines one application. Approving
-// writes an invite bound to the applicant's login in the same transaction, so
-// the two can never disagree about who was let in.
 func (r *Relay) adminAccessRequestDecide(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
@@ -244,8 +190,7 @@ func (r *Relay) adminAccessRequestDecide(w http.ResponseWriter, req *http.Reques
 		Decision  string `json:"decision"`
 		DecidedBy string `json:"decided_by"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if !decodeJSON(w, req, &body) {
 		return
 	}
 	body.Decision = strings.ToLower(strings.TrimSpace(body.Decision))
@@ -265,11 +210,6 @@ func (r *Relay) adminAccessRequestDecide(w http.ResponseWriter, req *http.Reques
 	writeJSON(w, out)
 }
 
-// emitAccessRequested tells the administrators someone is at the door, over
-// the webhook path that already exists (#7). It is an account-level event:
-// no device is involved, the same shape as a friend request. Every admin
-// namespace with a webhook configured gets it — a deployment with no admin
-// webhook simply gets nothing, which is what it asked for.
 func (r *Relay) emitAccessRequested(request AccessRequest) {
 	if r.notifyStore == nil || r.notifySend == nil || r.admin == nil {
 		return
@@ -290,67 +230,40 @@ func (r *Relay) emitAccessRequested(request AccessRequest) {
 
 // --- PGStore ---
 
-// email is not the column of that name, which v0.18.0 stopped writing: it is
-// the applicant's confirmed contact address, read at the moment of asking, so
-// an approval mail goes to wherever they confirmed last.
 const accessRequestColumns = `id, provider, subject, login, note,
 	COALESCE((SELECT c.address FROM contact_emails c
 	           WHERE c.provider = access_requests.provider AND c.subject = access_requests.subject
 	             AND c.confirmed_at IS NOT NULL), ''),
 	status, created_at, decided_at, COALESCE(decided_by, '')`
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
 func scanAccessRequest(row rowScanner) (AccessRequest, error) {
 	var out AccessRequest
 	var decidedAt sql.NullTime
 	err := row.Scan(&out.ID, &out.Provider, &out.Subject, &out.Login, &out.Note, &out.Email,
 		&out.Status, &out.CreatedAt, &decidedAt, &out.DecidedBy)
-	if decidedAt.Valid {
-		at := decidedAt.Time
-		out.DecidedAt = &at
-	}
+	out.DecidedAt = nullTimePtr(decidedAt)
 	return out, err
 }
 
-// CreateAccessRequest files one application, refusing when the account
-// already has one open, was approved, or was declined too recently. The whole
-// decision happens inside one transaction with the row locked, so two clicks
-// on submit cannot both win.
+// CreateAccessRequest files one application under a row lock so concurrent
+// submits cannot both slip past accessRequestGate.
 func (p *PGStore) CreateAccessRequest(provider, subject, login, note string) (AccessRequest, error) {
-	tx, err := p.db.Begin()
-	if err != nil {
-		return AccessRequest{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	latest, found, err := latestAccessRequest(tx, provider, subject, true)
-	if err != nil {
-		return AccessRequest{}, err
-	}
-	if err := accessRequestGate(latest, found, time.Now().UTC()); err != nil {
-		return AccessRequest{}, err
-	}
-	out, err := scanAccessRequest(tx.QueryRow(
-		`INSERT INTO access_requests (provider, subject, login, note)
-		 VALUES ($1, $2, $3, $4)
-		 RETURNING `+accessRequestColumns, provider, subject, login, note))
-	if err != nil {
-		return AccessRequest{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return AccessRequest{}, err
-	}
-	return out, nil
+	return withTxValue(p, func(tx *sql.Tx) (AccessRequest, error) {
+		latest, found, err := latestAccessRequest(tx, provider, subject, true)
+		if err != nil {
+			return AccessRequest{}, err
+		}
+		if err := accessRequestGate(latest, found, time.Now().UTC()); err != nil {
+			return AccessRequest{}, err
+		}
+		return scanAccessRequest(tx.QueryRow(
+			`INSERT INTO access_requests (provider, subject, login, note)
+			 VALUES ($1, $2, $3, $4)
+			 RETURNING `+accessRequestColumns, provider, subject, login, note))
+	})
 }
 
-type accessQuerier interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
-
-func latestAccessRequest(q accessQuerier, provider, subject string, lock bool) (AccessRequest, bool, error) {
+func latestAccessRequest(q sqlQuerier, provider, subject string, lock bool) (AccessRequest, bool, error) {
 	query := `SELECT ` + accessRequestColumns + `
 		    FROM access_requests
 		   WHERE provider = $1 AND subject = $2
@@ -359,10 +272,8 @@ func latestAccessRequest(q accessQuerier, provider, subject string, lock bool) (
 		query += " FOR UPDATE"
 	}
 	out, err := scanAccessRequest(q.QueryRow(query, provider, subject))
-	if errors.Is(err, sql.ErrNoRows) {
-		return AccessRequest{}, false, nil
-	}
-	if err != nil {
+	found, err := optionalRow(err)
+	if !found || err != nil {
 		return AccessRequest{}, false, err
 	}
 	return out, true, nil
@@ -373,94 +284,53 @@ func (p *PGStore) LatestAccessRequest(provider, subject string) (AccessRequest, 
 	return latestAccessRequest(p.db, provider, subject, false)
 }
 
-// ListAccessRequests returns the whole queue, waiting applications first and
-// newest first within each group: the rows that need a decision are the reason
-// anyone opens this list.
+// ListAccessRequests returns pending applications first, newest first within each group.
 func (p *PGStore) ListAccessRequests() ([]AccessRequest, error) {
-	rows, err := p.db.Query(`SELECT ` + accessRequestColumns + `
+	return scanRows(p.db, scanAccessRequest, `SELECT `+accessRequestColumns+`
 		  FROM access_requests
 		 ORDER BY (status = 'pending') DESC, id DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []AccessRequest{}
-	for rows.Next() {
-		request, err := scanAccessRequest(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, request)
-	}
-	return out, rows.Err()
 }
 
-// DecideAccessRequest records a verdict on a waiting application, and on
-// approval writes the invite that admits the applicant, in one transaction.
-//
-// The invite insert tolerates a conflict: invites already carry a partial
-// unique index over the pending logins, so a login that an administrator had
-// separately pre-registered would otherwise make approval fail with a
-// duplicate key — and refusing to approve someone *because they are already
-// invited* is not a defensible answer.
+// DecideAccessRequest records a verdict on a waiting application and, on
+// approval, atomically inserts a login-bound invite (tolerating pre-existing ones).
 func (p *PGStore) DecideAccessRequest(id int, status, decidedBy string) (AccessRequest, bool, error) {
 	if status != accessApproved && status != accessDeclined {
 		return AccessRequest{}, false, errors.New("invalid decision")
 	}
-	tx, err := p.db.Begin()
-	if err != nil {
-		return AccessRequest{}, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	out, err := scanAccessRequest(tx.QueryRow(
-		`UPDATE access_requests
-		    SET status = $2, decided_at = now(), decided_by = $3
-		  WHERE id = $1 AND status = 'pending'
-		  RETURNING `+accessRequestColumns, id, status, decidedBy))
-	if errors.Is(err, sql.ErrNoRows) {
-		return AccessRequest{}, false, nil
-	}
-	if err != nil {
-		return AccessRequest{}, false, err
-	}
-	if status == accessApproved {
-		if _, err := tx.Exec(
-			`INSERT INTO invites (github_login, invited_by) VALUES ($1, NULLIF($2, ''))
-			 ON CONFLICT (github_login) WHERE used_at IS NULL DO NOTHING`,
-			out.Login, decidedBy,
-		); err != nil {
-			return AccessRequest{}, false, err
+	var out AccessRequest
+	var found bool
+	err := p.withTx(func(tx *sql.Tx) error {
+		var err error
+		out, err = scanAccessRequest(tx.QueryRow(
+			`UPDATE access_requests
+			    SET status = $2, decided_at = now(), decided_by = $3
+			  WHERE id = $1 AND status = 'pending'
+			  RETURNING `+accessRequestColumns, id, status, decidedBy))
+		found, err = optionalRow(err)
+		if !found || err != nil {
+			return err
 		}
-	}
-	if err := tx.Commit(); err != nil {
+		if status == accessApproved {
+			_, err = tx.Exec(
+				`INSERT INTO invites (github_login, invited_by) VALUES ($1, NULLIF($2, ''))
+				 ON CONFLICT (github_login) WHERE used_at IS NULL DO NOTHING`,
+				out.Login, decidedBy,
+			)
+		}
+		return err
+	})
+	if err != nil || !found {
 		return AccessRequest{}, false, err
 	}
 	return out, true, nil
 }
 
-// ListAdminNamespaces is who gets told that someone is asking to join.
+// ListAdminNamespaces returns namespaces with admin role for access notifications.
 func (p *PGStore) ListAdminNamespaces() ([]string, error) {
-	rows, err := p.db.Query(
+	return scanRows(p.db, scanString,
 		`SELECT namespace FROM users WHERE role = 'admin' AND namespace <> '' ORDER BY namespace`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var ns string
-		if err := rows.Scan(&ns); err != nil {
-			return nil, err
-		}
-		out = append(out, ns)
-	}
-	return out, rows.Err()
 }
 
-// maskEmail keeps the first character of the mailbox and the whole domain:
-// enough for someone to recognise their own address, not enough to read it
-// off a screen over their shoulder.
 func maskEmail(addr string) string {
 	at := strings.LastIndex(addr, "@")
 	if at < 1 || at == len(addr)-1 {

@@ -2,14 +2,11 @@ package portal
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
-	"net/url"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -18,26 +15,20 @@ import (
 	"wanctl/internal/protocol"
 )
 
-// The approval phone (ADR 0015). While a namespace's designated phone is
-// online, the portal keeps a resident watch on every online device the
-// namespace owns, raises their approval wait, and pushes each pending approval
-// and pairing to the phone. The owner's decision comes back over the phone's
-// console session and is forwarded to the device it was for; one that arrives
-// after the wait ran out becomes a one-shot grant on that device.
+// The approval phone workflow (ADR 0015): while a namespace's designated phone
+// is online, watch every owned online device, raise its approval wait, push
+// pending requests to the phone, and forward replies (or turn post-expiry
+// approvals into one-shot grants).
 const (
-	phoneApprovalWait   = 180 * time.Second
-	phonePairingWindow  = 5 * time.Minute // what a device keeps an unanswered pairing for (console.pairTTL)
-	phonePushTimeout    = 8 * time.Second
-	phoneCardRetention  = 24 * time.Hour
-	phoneMaxCards       = 256 // per namespace; the oldest go first
-	phoneReconcileEvery = 30 * time.Second
-	// A request that disappears this close to the end of its wait timed out;
-	// earlier than that, somebody answered it somewhere else.
+	phoneApprovalWait  = approvalWait
+	phonePushTimeout   = 8 * time.Second
+	phoneCardRetention = 24 * time.Hour
+	phoneMaxCards      = 256 // per namespace; oldest evicted first
+	// A request disappearing within this slack of Expires timed out; earlier means handled elsewhere.
 	phoneExpirySlack = 5 * time.Second
 )
 
-// phoneSession is what the approval phone workflow needs from a console
-// session. *deviceConn satisfies it.
+// phoneSession is the console session surface needed by the approval phone.
 type phoneSession interface {
 	deviceSession
 	decideFound(id, verdict, approver string) (bool, error)
@@ -50,8 +41,7 @@ type phoneSession interface {
 
 type phoneSupervisor struct {
 	sessionFor func(ctx context.Context, ns, device string) (phoneSession, error)
-	// linkFor dials a session nobody else uses, for the phone's link; the
-	// func closes it.
+	// linkFor dials a dedicated (unpooled) session for the phone link; the func closes it.
 	linkFor  func(ctx context.Context, ns, device string) (phoneSession, func(), error)
 	dropConn func(ns, device string)
 	adminReq adminRequestFunc
@@ -69,37 +59,32 @@ type phoneSupervisor struct {
 	wake   chan struct{}
 
 	mu     sync.Mutex
-	spaces map[string]*phoneSpace // by namespace
-	cards  map[string]*phoneCard  // by card id
+	spaces map[string]*phoneSpace
+	cards  map[string]*phoneCard
 }
 
-// phoneSpace is one namespace with a designated phone.
 type phoneSpace struct {
 	ns        string
-	phone     string // route name, the key the portal dials it by
-	phoneName string // display name, for approver=phone:<name>
+	phone     string // route name
+	phoneName string // display name for approver=phone:<name>
 	online    bool
-	session   phoneSession // the link's own console session, set while online
-	link      func()       // stops the reply listener and closes session
+	session   phoneSession // dedicated link session while online
+	link      func()       // stops reply listener and closes session
 	targets   map[string]*phoneTarget
-	names     map[string]string // route name -> display name, for the cards
+	names     map[string]string // route name -> display name
 }
 
-type phoneTarget struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-}
+type phoneTarget = watchHandle
 
-// phoneCard is the portal's record of one card: what it was for, which phone
-// it went to, and how it ended. The card id is the only thing the phone can
-// name in a decision, so this record is what makes a decision valid.
+// phoneCard binds a pushed card ID to its target request and phone so replies
+// can only decide cards this portal issued to that namespace's current phone.
 type phoneCard struct {
-	card                 protocol.ApprovalCard // card.Device is the display name
+	card                 protocol.ApprovalCard
 	ns                   string
-	device               string // route name of the target device
-	phone                string // the phone it was pushed to; a decision must come from it
-	pendingID            string // approval on the target device, or
-	pairFP               string // pairing on the target device
+	device               string
+	phone                string
+	pendingID            string
+	pairFP               string
 	seenAt               time.Time
 	answered             bool
 	disappearedAt        time.Time
@@ -123,9 +108,9 @@ func newPhoneSupervisor(s *Server) *phoneSupervisor {
 		adminReq:       s.adminReq,
 		logf:           log.Printf,
 		now:            time.Now,
-		reconcileEvery: phoneReconcileEvery,
-		retryMin:       larkRetryMin,
-		retryMax:       larkRetryMax,
+		reconcileEvery: approvalReconcileInterval,
+		retryMin:       approvalRetryMin,
+		retryMax:       approvalRetryMax,
 		waitRetryFn:    waitContext,
 		wake:           make(chan struct{}, 1),
 		spaces:         make(map[string]*phoneSpace),
@@ -138,20 +123,8 @@ func (p *phoneSupervisor) start(parent context.Context) {
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		ticker := time.NewTicker(p.reconcileEvery)
-		defer ticker.Stop()
-		for {
-			if err := p.reconcile(); err != nil {
-				p.logf("approval phone reconcile: %v", err)
-			}
-			select {
-			case <-p.ctx.Done():
-				p.stopAll()
-				return
-			case <-ticker.C:
-			case <-p.wake:
-			}
-		}
+		runReconcileLoop(p.ctx, p.reconcileEvery, p.wake, p.reconcile,
+			func(err error) { p.logf("approval phone reconcile: %v", err) }, p.stopAll)
 	}()
 }
 
@@ -162,12 +135,7 @@ func (p *phoneSupervisor) stop() {
 	p.wg.Wait()
 }
 
-func (p *phoneSupervisor) triggerReconcile() {
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
-}
+func (p *phoneSupervisor) triggerReconcile() { signalWake(p.wake) }
 
 func (p *phoneSupervisor) launch(fn func(context.Context)) {
 	if p.ctx == nil || p.ctx.Err() != nil {
@@ -180,31 +148,17 @@ func (p *phoneSupervisor) launch(fn func(context.Context)) {
 	}()
 }
 
-type phoneDeviceRow struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	Owner       string `json:"owner"`
-	Shared      bool   `json:"shared"`
-	Online      bool   `json:"online"`
-}
+type phoneDeviceRow = relayDevice
 
 func (p *phoneSupervisor) loadPhones() (map[string]string, error) {
-	resp, err := p.adminReq(http.MethodGet, "/admin/approval-phone", nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("list approval phones: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, responseError("list approval phones", resp)
-	}
 	var out struct {
 		Phones []struct {
 			Namespace string `json:"namespace"`
 			Device    string `json:"device"`
 		} `json:"phones"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode approval phones: %w", err)
+	if err := adminDecodeGet(p.adminReq, "list approval phones", "/admin/approval-phone", nil, &out); err != nil {
+		return nil, err
 	}
 	phones := make(map[string]string, len(out.Phones))
 	for _, ph := range out.Phones {
@@ -215,27 +169,15 @@ func (p *phoneSupervisor) loadPhones() (map[string]string, error) {
 	return phones, nil
 }
 
-// ownedDevices lists the devices ns owns, with the relay's live registry view
-// of whether each is online. A device shared with ns belongs to someone else's
-// phone, not this one.
+// ownedDevices lists devices owned by ns (excluding shared devices).
 func (p *phoneSupervisor) ownedDevices(ns string) ([]phoneDeviceRow, error) {
-	resp, err := p.adminReq(http.MethodGet, "/admin/devices", url.Values{"namespace": {ns}}, nil)
+	devices, err := fetchNamespaceDevices(p.adminReq, "list devices for "+ns, ns)
 	if err != nil {
-		return nil, fmt.Errorf("list devices for %q: %w", ns, err)
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, responseError("list devices for "+ns, resp)
-	}
-	var out struct {
-		Devices []phoneDeviceRow `json:"devices"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode devices for %q: %w", ns, err)
-	}
-	owned := out.Devices[:0]
-	for _, d := range out.Devices {
-		if !d.Shared && (d.Owner == "" || d.Owner == ns) && d.Name != "" {
+	owned := devices[:0]
+	for _, d := range devices {
+		if d.ownedBy(ns) && d.Name != "" {
 			owned = append(owned, d)
 		}
 	}
@@ -256,17 +198,10 @@ func (p *phoneSupervisor) reconcile() error {
 	}
 	p.mu.Unlock()
 	for _, ns := range gone {
-		// Withdrawn or replaced: nothing may keep waiting on its behalf, and
-		// the old phone's answers are refused from here on (card.phone).
 		p.teardown(ns, true)
 	}
 
-	namespaces := make([]string, 0, len(phones))
-	for ns := range phones {
-		namespaces = append(namespaces, ns)
-	}
-	sort.Strings(namespaces)
-	for _, ns := range namespaces {
+	for _, ns := range slices.Sorted(maps.Keys(phones)) {
 		if err := p.reconcileSpace(ns, phones[ns]); err != nil {
 			p.logf("approval phone %s: %v", ns, err)
 		}
@@ -333,9 +268,6 @@ func (p *phoneSupervisor) reconcileSpace(ns, phone string) error {
 	}
 	for device, t := range sp.targets {
 		if !online[device] {
-			// Gone from the registry. Its session is already dead or about
-			// to be; the watch would only keep re-dialling a device that is
-			// not there.
 			p.markDisappearanceUnknownLocked(ns, device)
 			t.cancel()
 			delete(sp.targets, device)
@@ -344,13 +276,8 @@ func (p *phoneSupervisor) reconcileSpace(ns, phone string) error {
 	return nil
 }
 
-// bringUp confirms the phone answers on a console session before anything
-// starts waiting on it — the relay registry says online for up to 40 seconds
-// after a phone lost its network — then starts listening for its decisions.
-//
-// The session is the link's own, not the pooled one every portal page shares:
-// a page whose status query times out closes the pooled connection, and on a
-// real phone that tore the watch down every few seconds (S13, 2026-09-30).
+// bringUp probes the phone on a dedicated (unpooled) console session before
+// watching targets, so pooled portal timeouts cannot tear down the phone link.
 func (p *phoneSupervisor) bringUp(ns, phone string) error {
 	ctx, cancel := context.WithTimeout(p.ctx, phonePushTimeout)
 	session, closeSession, err := p.linkFor(ctx, ns, phone)
@@ -399,8 +326,6 @@ func (p *phoneSupervisor) bringUp(ns, phone string) error {
 				return
 			case m, ok := <-replies:
 				if !ok {
-					// The phone's session died. Stop waiting on its behalf
-					// now rather than at the next reconcile, then look again.
 					p.phoneLost(ns, phone, errors.New("console session closed"))
 					return
 				}
@@ -423,8 +348,7 @@ func (p *phoneSupervisor) startTargetLocked(sp *phoneSpace, device string) {
 	t := &phoneTarget{cancel: cancel, done: make(chan struct{})}
 	sp.targets[device] = t
 	ns := sp.ns
-	seenPending := map[string]string{} // pending id -> card id
-	seenPairing := map[string]string{} // controller fp -> card id
+	seenPending, seenPairing := map[string]string{}, map[string]string{}
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -439,7 +363,6 @@ func (p *phoneSupervisor) startTargetLocked(sp *phoneSpace, device string) {
 			waitRetry: p.waitRetryFn,
 			logf:      p.logf,
 			logPrefix: "approval phone",
-			onDial:    func(error) error { return nil },
 			onDisconnect: func() {
 				p.mu.Lock()
 				defer p.mu.Unlock()
@@ -452,7 +375,7 @@ func (p *phoneSupervisor) startTargetLocked(sp *phoneSpace, device string) {
 	}()
 }
 
-// onTargetState pushes what is new and settles what is gone.
+// onTargetState pushes new requests and settles disappeared ones.
 func (p *phoneSupervisor) onTargetState(ns, device string, session deviceSession, state console.State, wait time.Duration, seenPending, seenPairing map[string]string) {
 	var generation <-chan struct{}
 	if source, ok := session.(interface{ approvalGeneration() <-chan struct{} }); ok {
@@ -469,33 +392,23 @@ func (p *phoneSupervisor) onTargetState(ns, device string, session deviceSession
 		if _, ok := seenPending[pend.ID]; ok {
 			continue
 		}
-		pc := p.newCard(ns, device, protocol.ApprovalCard{
+		pc := p.trackCard(ns, device, pend.ID, "", protocol.ApprovalCard{
 			Kind: pend.Kind, Peer: names[pend.Peer], PeerFP: pend.Peer,
 			Cmd: pend.Cmd, Path: pend.Path, Cwd: pend.Cwd, Created: pend.Created,
-		}, wait)
+		}, wait, generation)
 		if pc == nil {
 			continue
 		}
-		p.mu.Lock()
-		pc.pendingID = pend.ID
-		pc.generation = generation
-		p.mu.Unlock()
 		seenPending[pend.ID] = pc.card.ID
 		if err := p.push(ns, pc.phone, pc.card); err != nil {
-			// Nobody will see it: refuse it now, as the device would have
-			// without a watch, instead of letting the controller hang.
+			// Refuse immediately so the controller does not hang for the full wait.
 			if derr := session.decide(pend.ID, "n", "system:approval-phone-unreachable"); derr != nil {
 				p.logf("approval phone %s: refuse %s on %s: %v", ns, pend.ID, device, derr)
 			}
 			p.phoneLost(ns, pc.phone, err)
 		}
 	}
-	for id, cardID := range seenPending {
-		if !current[id] {
-			delete(seenPending, id)
-			p.settle(cardID, generation)
-		}
-	}
+	p.settleMissing(seenPending, current, generation)
 
 	currentPairs := map[string]bool{}
 	for _, pair := range state.PendingPairings {
@@ -507,38 +420,48 @@ func (p *phoneSupervisor) onTargetState(ns, device string, session deviceSession
 		if pair.Label != "" && pair.Label != pair.Name {
 			peer = pair.Name + "（" + pair.Label + "）"
 		}
-		pc := p.newCard(ns, device, protocol.ApprovalCard{
+		pc := p.trackCard(ns, device, "", pair.FP, protocol.ApprovalCard{
 			Kind: "pair", Peer: peer, PeerFP: pair.FP, Created: pair.Created,
-		}, phonePairingWindow)
+		}, approvalPairingWait, generation)
 		if pc == nil {
 			continue
 		}
-		p.mu.Lock()
-		pc.pairFP = pair.FP
-		pc.generation = generation
-		p.mu.Unlock()
 		seenPairing[pair.FP] = pc.card.ID
 		if err := p.push(ns, pc.phone, pc.card); err != nil {
 			p.phoneLost(ns, pc.phone, err)
 		}
 	}
-	for fp, cardID := range seenPairing {
-		if !currentPairs[fp] {
-			delete(seenPairing, fp)
+	p.settleMissing(seenPairing, currentPairs, generation)
+}
+
+func (p *phoneSupervisor) trackCard(ns, device, pendingID, pairFP string, card protocol.ApprovalCard, window time.Duration, gen <-chan struct{}) *phoneCard {
+	pc := p.newCard(ns, device, card, window)
+	if pc == nil {
+		return nil
+	}
+	p.mu.Lock()
+	pc.pendingID, pc.pairFP, pc.generation = pendingID, pairFP, gen
+	p.mu.Unlock()
+	return pc
+}
+
+func (p *phoneSupervisor) settleMissing(seen map[string]string, current map[string]bool, generation <-chan struct{}) {
+	for id, cardID := range seen {
+		if !current[id] {
+			delete(seen, id)
 			p.settle(cardID, generation)
 		}
 	}
 }
 
 // newCard records a pending card addressed to the namespace's current phone.
-// It returns nil when there is no phone to address it to.
 func (p *phoneSupervisor) newCard(ns, device string, card protocol.ApprovalCard, window time.Duration) *phoneCard {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	id, err := randomHexID()
+	if err != nil {
 		return nil
 	}
 	now := p.now()
-	card.ID = hex.EncodeToString(b[:])
+	card.ID = id
 	card.State = protocol.ApprovalPending
 	card.Expires = now.Add(window)
 	if card.Created.IsZero() {
@@ -556,9 +479,8 @@ func (p *phoneSupervisor) newCard(ns, device string, card protocol.ApprovalCard,
 	return pc
 }
 
-// settle runs when a request is no longer on its device. If the owner did not
-// answer it from the phone, either its wait ran out (the card turns into a late
-// approval) or someone answered it elsewhere (the card is done).
+// settle transitions a disappeared pending card to expired (eligible for late
+// grant) or done/handled (answered elsewhere).
 func (p *phoneSupervisor) settle(cardID string, generation <-chan struct{}) {
 	p.mu.Lock()
 	pc := p.cards[cardID]
@@ -581,22 +503,16 @@ func (p *phoneSupervisor) settle(cardID string, generation <-chan struct{}) {
 	card, ns, phone := pc.card, pc.ns, pc.phone
 	p.mu.Unlock()
 	if err := p.push(ns, phone, card); err != nil {
-		// Best effort: the phone keeps the older state, and a decision it
-		// sends later is judged against this record, not against the card.
 		p.logf("approval phone %s: update card: %v", ns, err)
 	}
 }
 
-// answeredElsewhere tells a request that left its device before its wait ran
-// out from one that expired, by the rule settle uses. It also counts a request
-// a restarting device dropped as answered, so the phone's approval lets
-// nothing through: wrong, but in the safe direction (ADR 0015).
+// answeredElsewhere distinguishes a request answered early (or lost across an
+// observation gap) from one that ran out its wait (ADR 0015).
 func (p *phoneSupervisor) answeredElsewhere(pc phoneCard) bool {
 	return pc.disappearanceUnknown || pc.disappearedAt.IsZero() || pc.disappearedAt.Before(pc.card.Expires.Add(-phoneExpirySlack))
 }
 
-// push sends a card to the phone over its link, if it is still that
-// namespace's phone and the link is up.
 func (p *phoneSupervisor) push(ns, phone string, card protocol.ApprovalCard) error {
 	p.mu.Lock()
 	var session phoneSession
@@ -610,31 +526,25 @@ func (p *phoneSupervisor) push(ns, phone string, card protocol.ApprovalCard) err
 	return session.approvalPush(card, phonePushTimeout)
 }
 
-// errPhoneLinkDown: the phone is not linked right now, so a card has nowhere
-// to go.
 var errPhoneLinkDown = errors.New("approval phone not linked")
 
-// handleReply applies a decision the owner made on the phone. It is accepted
-// only for a card this portal pushed to that very phone, which is still the
-// namespace's phone, once, and within the retention window (ADR 0015).
+// handleReply applies a phone decision if the card belongs to this phone and
+// namespace and is within the retention window (ADR 0015).
 func (p *phoneSupervisor) handleReply(ns, phone string, m protocol.Message) {
 	id, verdict := m.ApprovalID, m.Verdict
 	if verdict != "y" && verdict != "n" {
 		return
 	}
 	p.mu.Lock()
-	sp := p.spaces[ns]
-	pc := p.cards[id]
+	sp, pc := p.spaces[ns], p.cards[id]
 	valid := pc != nil && sp != nil && sp.phone == phone && pc.ns == ns && pc.phone == phone &&
 		p.now().Sub(pc.seenAt) < phoneCardRetention
 	if !valid {
 		p.mu.Unlock()
-		// Answer anyway, so the phone stops resending and says so.
 		_ = p.push(ns, phone, protocol.ApprovalCard{ID: id, State: protocol.ApprovalDone, Result: protocol.ResultGone})
 		return
 	}
 	if pc.answered {
-		// A resend after a reconnect: repeat how it ended.
 		card := pc.card
 		p.mu.Unlock()
 		_ = p.push(ns, phone, card)
@@ -648,8 +558,7 @@ func (p *phoneSupervisor) handleReply(ns, phone string, m protocol.Message) {
 	result := p.apply(snap, verdict, approver)
 
 	p.mu.Lock()
-	pc.card.State = protocol.ApprovalDone
-	pc.card.Result = result
+	pc.card.State, pc.card.Result = protocol.ApprovalDone, result
 	card := pc.card
 	p.mu.Unlock()
 	p.logf("approval phone %s: %s %s on %s by %s: %s", ns, snap.card.Kind, verdictWord(verdict), snap.card.Device, approver, result)
@@ -665,7 +574,14 @@ func verdictWord(v string) string {
 	return "deny"
 }
 
-// apply carries a decision to the target device and says how it ended.
+func verdictResult(v string) string {
+	if v == "y" {
+		return protocol.ResultAllowed
+	}
+	return protocol.ResultDenied
+}
+
+// apply delivers a decision to the target device and returns its outcome.
 func (p *phoneSupervisor) apply(pc phoneCard, verdict, approver string) string {
 	ctx, cancel := context.WithTimeout(p.ctx, phonePushTimeout)
 	defer cancel()
@@ -678,8 +594,8 @@ func (p *phoneSupervisor) apply(pc phoneCard, verdict, approver string) string {
 		if pc.card.State != protocol.ApprovalPending {
 			return protocol.ResultGone
 		}
-		switch err := session.pairDecide(pc.pairFP, verdict); {
-		case errors.Is(err, errPairingGone):
+		err := session.pairDecide(pc.pairFP, verdict)
+		if errors.Is(err, errPairingGone) {
 			if pc.disappearedAt.IsZero() {
 				pc.disappearedAt = p.now()
 			}
@@ -687,14 +603,12 @@ func (p *phoneSupervisor) apply(pc phoneCard, verdict, approver string) string {
 				return protocol.ResultHandled
 			}
 			return protocol.ResultGone
-		case err != nil:
+		}
+		if err != nil {
 			p.logf("approval phone %s: pairing on %s: %v", pc.ns, pc.card.Device, err)
 			return protocol.ResultGone
-		case verdict == "y":
-			return protocol.ResultAllowed
-		default:
-			return protocol.ResultDenied
 		}
+		return verdictResult(verdict)
 	}
 	if pc.card.State == protocol.ApprovalPending {
 		found, err := session.decideFound(pc.pendingID, verdict, approver)
@@ -703,10 +617,7 @@ func (p *phoneSupervisor) apply(pc phoneCard, verdict, approver string) string {
 			return protocol.ResultGone
 		}
 		if found {
-			if verdict == "y" {
-				return protocol.ResultAllowed
-			}
-			return protocol.ResultDenied
+			return verdictResult(verdict)
 		}
 		p.mu.Lock()
 		if current := p.cards[pc.card.ID]; current != nil {
@@ -719,19 +630,15 @@ func (p *phoneSupervisor) apply(pc phoneCard, verdict, approver string) string {
 		}
 		p.mu.Unlock()
 		if p.answeredElsewhere(pc) {
-			// Gone before its wait ran out: someone answered it on the
-			// portal or at the device first, and that answer stands. A late
-			// grant here would let the command through a second time.
 			return protocol.ResultHandled
 		}
-		// The wait ran out between the push and the tap: same as expired.
 	}
 	if verdict != "y" {
 		return protocol.ResultDenied
 	}
 	// An expiry established on a live observation remains evidence after a
-	// reconnect. A still-pending card must establish disappearance on its own
-	// observation generation, including when the tap races expiry.
+	// reconnect; a still-pending card must establish disappearance on its own
+	// observation generation.
 	if p.answeredElsewhere(pc) || (pc.card.State != protocol.ApprovalExpired && !pc.observationCurrent(session.approvalGeneration())) {
 		return protocol.ResultHandled
 	}
@@ -746,8 +653,6 @@ func (p *phoneSupervisor) apply(pc phoneCard, verdict, approver string) string {
 	return protocol.ResultGranted
 }
 
-// phoneLost stops waiting on the phone's behalf. It returns at once; the
-// teardown runs on its own goroutine because a target watch may be the caller.
 func (p *phoneSupervisor) phoneLost(ns, phone string, cause error) {
 	p.mu.Lock()
 	sp := p.spaces[ns]
@@ -763,9 +668,8 @@ func (p *phoneSupervisor) phoneLost(ns, phone string, cause error) {
 	})
 }
 
-// teardown stops every watch in ns and closes the sessions they held, so the
-// devices have no front-end and refuse unwatched requests at once again, as
-// they did before the phone was set. forget also drops the namespace record.
+// teardown stops every watch in ns and closes their pooled sessions so devices
+// revert to refusing unwatched requests immediately.
 func (p *phoneSupervisor) teardown(ns string, forget bool) {
 	p.mu.Lock()
 	sp := p.spaces[ns]
@@ -774,12 +678,9 @@ func (p *phoneSupervisor) teardown(ns string, forget bool) {
 		return
 	}
 	p.markDisappearanceUnknownLocked(ns, "")
-	targets := sp.targets
+	targets, link := sp.targets, sp.link
 	sp.targets = map[string]*phoneTarget{}
-	sp.online = false
-	link := sp.link
-	sp.link = nil
-	sp.session = nil
+	sp.online, sp.link, sp.session = false, nil, nil
 	if forget {
 		delete(p.spaces, ns)
 	}
@@ -788,26 +689,20 @@ func (p *phoneSupervisor) teardown(ns string, forget bool) {
 		link()
 	}
 	for device, t := range targets {
-		t.cancel()
-		<-t.done
+		t.stop()
 		p.dropConn(ns, device)
 	}
 }
 
 func (p *phoneSupervisor) stopAll() {
 	p.mu.Lock()
-	namespaces := make([]string, 0, len(p.spaces))
-	for ns := range p.spaces {
-		namespaces = append(namespaces, ns)
-	}
+	namespaces := slices.Collect(maps.Keys(p.spaces))
 	p.mu.Unlock()
 	for _, ns := range namespaces {
 		p.teardown(ns, true)
 	}
 }
 
-// pruneCards drops records past retention and keeps each namespace under its
-// cap, oldest first. A decision naming a dropped card is answered "gone".
 func (p *phoneSupervisor) pruneCards() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -831,8 +726,6 @@ func (p *phoneSupervisor) pruneCards() {
 	}
 }
 
-// status is what the portal shows for a namespace: which device is the phone,
-// and whether approvals are reaching it right now.
 func (p *phoneSupervisor) status(ns string) (device string, online bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -842,14 +735,9 @@ func (p *phoneSupervisor) status(ns string) (device string, online bool) {
 	return "", false
 }
 
-// errPhoneIncapable: the device answered but refused the push, i.e. it is not
-// an agent hosted by the Android app (or that app is too old).
 var errPhoneIncapable = errors.New("device cannot take approvals")
 
-// testPush sends the designation's test card. It doubles as the check that
-// the device can take approvals at all: only an agent hosted by the Android
-// app accepts approval_push. Any error other than errPhoneIncapable means the
-// device could not be reached.
+// testPush sends a test card to verify the device accepts approval_push.
 func (p *phoneSupervisor) testPush(ctx context.Context, ns, device, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, phonePushTimeout)
 	defer cancel()
@@ -857,12 +745,12 @@ func (p *phoneSupervisor) testPush(ctx context.Context, ns, device, name string)
 	if err != nil {
 		return err
 	}
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	id, err := randomHexID()
+	if err != nil {
 		return err
 	}
 	err = session.approvalPush(protocol.ApprovalCard{
-		ID: hex.EncodeToString(b[:]), State: protocol.ApprovalTest, Device: name, Created: p.now(),
+		ID: id, State: protocol.ApprovalTest, Device: name, Created: p.now(),
 	}, phonePushTimeout)
 	var refused *deviceRefusedError
 	if errors.As(err, &refused) {
@@ -871,8 +759,8 @@ func (p *phoneSupervisor) testPush(ctx context.Context, ns, device, name string)
 	return err
 }
 
-// A gap in observation cannot establish when a still-pending request left.
-// Already observed expirations retain their recorded disappearance time.
+// markDisappearanceUnknownLocked invalidates timing for still-pending cards on
+// an observation gap while preserving already-observed expirations.
 func (p *phoneSupervisor) markDisappearanceUnknownLocked(ns, device string) {
 	for _, pc := range p.cards {
 		if pc.ns == ns && (device == "" || pc.device == device) && pc.card.State == protocol.ApprovalPending {
@@ -881,8 +769,7 @@ func (p *phoneSupervisor) markDisappearanceUnknownLocked(ns, device string) {
 	}
 }
 
-// Channel identity binds the observation to one connection, and closure
-// invalidates it synchronously. A replacement cannot report an old expiry.
+// observationCurrent binds an observation to one connection generation.
 func (pc phoneCard) observationCurrent(generation <-chan struct{}) bool {
 	if pc.generation == nil || pc.generation != generation {
 		return false

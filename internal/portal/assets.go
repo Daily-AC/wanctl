@@ -11,21 +11,6 @@ import (
 	"strings"
 )
 
-// The SPA is served from the embedded web/ directory. Two things are worth
-// knowing about the caching here:
-//
-//   - assetVersion is a hash over every embedded asset, computed once at start.
-//     index.html carries it on its own <link>/<script> URLs, so changing the CSS
-//     changes the URL and a returning browser cannot pair new HTML with stale
-//     CSS. Anything reached with the current version is immutable for a year;
-//     anything else revalidates.
-//   - Fonts are immutable regardless. Their names carry the family and the
-//     subset, so a different font is a different file name — we never rewrite
-//     one in place.
-//
-// The portal has no build step and no CDN in front of its own origin, so this
-// is deliberately the whole of it: no build manifest, no fingerprinted file names on
-// disk, nothing a contributor has to run before editing a stylesheet.
 var (
 	assetVersion string
 	indexPage    []byte
@@ -42,14 +27,12 @@ func init() {
 		names = append(names, p)
 		return nil
 	})
-	sort.Strings(names) // WalkDir is already lexical; make the dependency explicit
+	sort.Strings(names)
 	for _, n := range names {
-		b, err := assets.ReadFile(n)
-		if err != nil {
-			continue
+		if b, err := assets.ReadFile(n); err == nil {
+			sum.Write([]byte(n))
+			sum.Write(b)
 		}
-		sum.Write([]byte(n))
-		sum.Write(b)
 	}
 	assetVersion = hex.EncodeToString(sum.Sum(nil))[:10]
 
@@ -59,25 +42,15 @@ func init() {
 	manifestPage = []byte(strings.ReplaceAll(string(b), "__V__", assetVersion))
 }
 
-// The install metadata is public, including before the first sign-in. Revalidate
-// it so updated icons get their current immutable asset URLs.
 func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/manifest+json")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Write(manifestPage)
 }
 
-// handleAsset serves the SPA's stylesheet, script, fonts and favicon. It is
-// deliberately unauthenticated: none of it is secret, and the login and
-// pending-invite pages want the same typography as the app behind them.
+// handleAsset serves unauthenticated static assets under web/ (never HTML or manifest templates).
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimPrefix(r.URL.Path, "/assets/")
-	// path.Clean collapses any ".." before it can leave the directory; the
-	// embedded FS would reject an escape anyway, but failing early is clearer.
-	name = path.Clean("/" + name)[1:]
-	// HTML never comes out of here. web/ also holds index.html and the three
-	// page templates, and handing those out raw would serve a page with its
-	// placeholders still in it — /assets/index.html used to do exactly that.
+	name := path.Clean("/" + strings.TrimPrefix(r.URL.Path, "/assets/"))[1:]
 	if name == "" || strings.HasPrefix(name, "..") || strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".webmanifest") {
 		http.NotFound(w, r)
 		return
@@ -91,8 +64,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	immutable := strings.HasPrefix(name, "fonts/") || r.URL.Query().Get("v") == assetVersion
-	if immutable {
+	if strings.HasPrefix(name, "fonts/") || r.URL.Query().Get("v") == assetVersion {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")

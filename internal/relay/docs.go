@@ -15,8 +15,7 @@ type DocGroup = protocol.DocGroup
 // DocArticle is one document. Body is markdown.
 type DocArticle = protocol.DocArticle
 
-// DocsStore is the persistence surface for the docs site. PGStore implements it
-// against Postgres; tests substitute an in-memory fake.
+// DocsStore is the persistence surface for the docs site.
 type DocsStore interface {
 	Tree() ([]DocGroup, error)
 	Article(slug string) (*DocArticle, error)
@@ -29,46 +28,44 @@ type DocsStore interface {
 // SetDocs installs the docs store.
 func (r *Relay) SetDocs(d DocsStore) { r.docs = d }
 
-// registerDocs wires public-read and namespace-token-write doc endpoints.
-// (Admin-secret-gated mirrors live in admin.go's registerAdmin.)
 func (r *Relay) registerDocs(mux *http.ServeMux) {
 	mux.HandleFunc("/docs/tree.json", r.handleDocsTree)
 	mux.HandleFunc("/docs/", r.handleDocsArticle) // GET /docs/<slug>.json
-	mux.HandleFunc("/docs/groups", r.handleDocsGroupsNS)
-	mux.HandleFunc("/docs/groups/delete", r.handleDocsGroupDeleteNS)
-	mux.HandleFunc("/docs/articles", r.handleDocsArticlesNS)
-	mux.HandleFunc("/docs/articles/delete", r.handleDocsArticleDeleteNS)
+	mux.HandleFunc("/docs/groups", r.docsNSHandler(r.docsUpsertGroup))
+	mux.HandleFunc("/docs/groups/delete", r.docsNSHandler(r.docsDeleteGroup))
+	mux.HandleFunc("/docs/articles", r.docsNSHandler(r.docsUpsertArticle))
+	mux.HandleFunc("/docs/articles/delete", r.docsNSHandler(r.docsDeleteArticle))
+}
+
+func (r *Relay) requireDocs(w http.ResponseWriter) bool {
+	if r.docs == nil {
+		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }
 
 // --- public read ---
 
 func (r *Relay) handleDocsTree(w http.ResponseWriter, req *http.Request) {
-	if r.docs == nil {
-		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+	if !r.requireDocs(w) {
 		return
 	}
 	groups, err := r.docs.Tree()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, map[string]any{"groups": groups})
+	writeJSONOrError(w, map[string]any{"groups": groups}, err)
 }
 
 func (r *Relay) handleDocsArticle(w http.ResponseWriter, req *http.Request) {
-	if r.docs == nil {
-		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+	if !r.requireDocs(w) {
 		return
 	}
-	// /docs/<slug>.json
 	rest := strings.TrimPrefix(req.URL.Path, "/docs/")
 	if rest == "" || rest == "tree.json" {
 		http.NotFound(w, req)
 		return
 	}
-	slug := strings.TrimSuffix(rest, ".json")
-	if slug == rest {
-		// no .json suffix
+	slug, ok := strings.CutSuffix(rest, ".json")
+	if !ok {
 		http.NotFound(w, req)
 		return
 	}
@@ -84,13 +81,8 @@ func (r *Relay) handleDocsArticle(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, a)
 }
 
-// --- namespace-token write. The docs site is one shared surface, not
-// per-namespace data, so on a deployment with user admission only admins may
-// edit it; the durable source of truth is docs/portal/ in git either way.
-// Without an admission store (docs enabled on a relay with no user database)
-// the original internal-team trust model stands: any valid namespace token. ---
-
-// docsWriteAllowed gates the namespace-token docs write endpoints.
+// docsWriteAllowed restricts namespace-token docs edits to admins when an
+// admission store is configured; without one, any valid namespace token may edit.
 func (r *Relay) docsWriteAllowed(ns string) bool {
 	if r.admin == nil {
 		return true
@@ -99,79 +91,29 @@ func (r *Relay) docsWriteAllowed(ns string) bool {
 	return err == nil && role == "admin"
 }
 
-func (r *Relay) handleDocsGroupsNS(w http.ResponseWriter, req *http.Request) {
-	if req.Method != "POST" {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
+func (r *Relay) docsNSHandler(fn func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		ns, ok := r.auth(w, req)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !r.docsWriteAllowed(ns) {
+			http.Error(w, "docs are editable by admins only", http.StatusForbidden)
+			return
+		}
+		fn(w, req, ns)
 	}
-	ns, ok := r.auth(w, req)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if !r.docsWriteAllowed(ns) {
-		http.Error(w, "docs are editable by admins only", http.StatusForbidden)
-		return
-	}
-	r.docsUpsertGroup(w, req, ns)
-}
-
-func (r *Relay) handleDocsGroupDeleteNS(w http.ResponseWriter, req *http.Request) {
-	if req.Method != "POST" {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	ns, ok := r.auth(w, req)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if !r.docsWriteAllowed(ns) {
-		http.Error(w, "docs are editable by admins only", http.StatusForbidden)
-		return
-	}
-	r.docsDeleteGroup(w, req)
-}
-
-func (r *Relay) handleDocsArticlesNS(w http.ResponseWriter, req *http.Request) {
-	if req.Method != "POST" {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	ns, ok := r.auth(w, req)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if !r.docsWriteAllowed(ns) {
-		http.Error(w, "docs are editable by admins only", http.StatusForbidden)
-		return
-	}
-	r.docsUpsertArticle(w, req, ns)
-}
-
-func (r *Relay) handleDocsArticleDeleteNS(w http.ResponseWriter, req *http.Request) {
-	if req.Method != "POST" {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	ns, ok := r.auth(w, req)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if !r.docsWriteAllowed(ns) {
-		http.Error(w, "docs are editable by admins only", http.StatusForbidden)
-		return
-	}
-	r.docsDeleteArticle(w, req)
 }
 
 // --- shared upsert/delete helpers (used by both NS and admin-secret paths) ---
 
 func (r *Relay) docsUpsertGroup(w http.ResponseWriter, req *http.Request, author string) {
-	if r.docs == nil {
-		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+	if !r.requireDocs(w) {
 		return
 	}
 	var body DocGroup
@@ -194,9 +136,8 @@ func (r *Relay) docsUpsertGroup(w http.ResponseWriter, req *http.Request, author
 	writeJSON(w, out)
 }
 
-func (r *Relay) docsDeleteGroup(w http.ResponseWriter, req *http.Request) {
-	if r.docs == nil {
-		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+func (r *Relay) docsDeleteGroup(w http.ResponseWriter, req *http.Request, _ string) {
+	if !r.requireDocs(w) {
 		return
 	}
 	var body struct {
@@ -208,7 +149,6 @@ func (r *Relay) docsDeleteGroup(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "id or slug required", http.StatusBadRequest)
 		return
 	}
-	// If slug is given, resolve to id by scanning the tree (cheap; small set).
 	if body.ID == 0 {
 		groups, err := r.docs.Tree()
 		if err != nil {
@@ -238,8 +178,7 @@ func (r *Relay) docsDeleteGroup(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) docsUpsertArticle(w http.ResponseWriter, req *http.Request, author string) {
-	if r.docs == nil {
-		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+	if !r.requireDocs(w) {
 		return
 	}
 	var body DocArticle
@@ -259,13 +198,12 @@ func (r *Relay) docsUpsertArticle(w http.ResponseWriter, req *http.Request, auth
 	if r.audit != nil {
 		r.audit.Audit(author, "", "docs:article:upsert:"+out.Slug)
 	}
-	out.Body = "" // omit body in upsert response (caller already has it)
+	out.Body = "" // omit body in upsert response
 	writeJSON(w, out)
 }
 
-func (r *Relay) docsDeleteArticle(w http.ResponseWriter, req *http.Request) {
-	if r.docs == nil {
-		http.Error(w, "docs not configured", http.StatusServiceUnavailable)
+func (r *Relay) docsDeleteArticle(w http.ResponseWriter, req *http.Request, _ string) {
+	if !r.requireDocs(w) {
 		return
 	}
 	var body struct {
@@ -276,13 +214,8 @@ func (r *Relay) docsDeleteArticle(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "slug required", http.StatusBadRequest)
 		return
 	}
-	if err := r.docs.DeleteArticle(body.Slug); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
+	writeStatusOrError(w, http.StatusOK, r.docs.DeleteArticle(body.Slug))
 }
 
-// ErrDocsGroupHasArticles is returned by DeleteGroup when articles still
-// reference the group; surfaced as 409 Conflict to the caller.
+// ErrDocsGroupHasArticles is returned by DeleteGroup when articles still reference the group.
 var ErrDocsGroupHasArticles = errors.New("group has articles; reassign or delete them first")

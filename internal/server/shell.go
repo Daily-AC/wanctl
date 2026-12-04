@@ -38,34 +38,8 @@ func DefaultShell() string {
 	return "/bin/sh"
 }
 
-// androidShell finds an interpreter on Android, where /bin/sh is not a given.
-//
-//   - /system/bin/sh (mksh) exists on every Android build and is the only shell
-//     the agent can actually start. See below.
-//   - /bin is a symlink to /system/bin from Android 11 on, so /bin/sh resolves
-//     there too; older devices have no /bin at all, which is why it cannot be
-//     the default.
-//
-// Termux's own $PREFIX/bin/sh is deliberately *not* preferred, reversing the
-// first attempt at this. The agent cannot exec it: Android forbids the
-// untrusted_app domain from exec'ing files in an app's private data directory,
-// and Termux only gets away with it because libtermux-exec.so — preloaded into
-// its shell — rewrites every execve to go through the dynamic linker. A
-// CGO-free Go binary loads no such library, so the syscall is refused. Measured
-// on a vivo PA2353 running Termux, 2026-08-06:
-//
-//	exec($PREFIX/bin/sh)      → fork/exec …/usr/bin/sh: permission denied
-//	exec($PREFIX/bin/bash)    → permission denied
-//	exec(/system/bin/sh)      → ok
-//
-// The original reason for preferring the Termux shell — "otherwise the session
-// has none of the user's tools" — turned out to be false. A session in
-// /system/bin/sh inherits Termux's PATH, and Termux binaries launched *by that
-// shell* run fine, because mksh does the exec, not us:
-//
-//	/system/bin/sh -c "git --version"  → git version 2.52.0   (Termux's git)
-//
-// So the system shell costs nothing and is the only one that starts.
+// androidShell always prefers /system/bin/sh; Android SELinux forbids
+// untrusted_app from exec'ing Termux's private $PREFIX/bin/sh without LD_PRELOAD.
 func androidShell(exists func(string) bool) string {
 	for _, c := range []string{"/system/bin/sh", "/bin/sh"} {
 		if exists(c) {
@@ -75,107 +49,35 @@ func androidShell(exists func(string) bool) string {
 	return "/system/bin/sh"
 }
 
-// winUTF8Prologue forces a PowerShell session to emit UTF-8 so native-tool
-// output isn't mangled. Without it, native Windows programs emit UTF-16LE and
-// PowerShell decodes them with the OEM code page, leaving the zero high-byte of
-// every character as a separator — the infamous "T h e   W i n d o w s" output.
-//
-//   - [Console]::OutputEncoding governs how PowerShell decodes a child process's
-//     stdout; setting it to UTF-8 fixes code-page-respecting tools (netsh, etc.).
-//   - $OutputEncoding governs the bytes PowerShell sends when piping INTO a
-//     native command.
-//   - WSL_UTF8=1 is the only thing that fixes wsl.exe, which ignores the console
-//     code page and always emits UTF-16LE otherwise (`wsl --status/--version`).
-//
-// Wrapped in try/catch because the encoding setters can throw when stdout is a
-// redirected pipe rather than a console; if they do, WSL_UTF8 still applies and
-// covers the most-cited case. All statements are assignments → no stdout, so it
-// is safe to prepend to a command or run as a session prologue.
+// Forces UTF-8 I/O in PowerShell and wsl.exe (prevents UTF-16LE spacing artifacts).
 const winUTF8Prologue = `try{$e=New-Object System.Text.UTF8Encoding $false;[Console]::OutputEncoding=$e;$OutputEncoding=$e}catch{};$env:WSL_UTF8='1';`
 
-// winExitEpilogue makes a one-shot's process exit code mean what the caller
-// expects. `powershell -Command <source>` exits 0 or 1 from $? regardless of
-// what any native program inside returned, so `wanctl exec -oneshot 'cmd /c
-// exit 7'` reported 1 while the same command in session mode reported 7 — the
-// session path reads $LASTEXITCODE in its end-of-command marker and never had
-// the bug. Ending the source with the same expression closes the gap, so exit
-// codes mean one thing in both modes.
-//
-// The leading newline terminates whatever the command ended with (a comment,
-// say) so the epilogue is always its own statement. Commands that call `exit`
-// themselves never reach it, which is the desired precedence.
+// Propagates native $LASTEXITCODE from one-shot PowerShell commands.
 const winExitEpilogue = "\nexit $(if($null -ne $LASTEXITCODE){$LASTEXITCODE}else{[int](-not $?)})"
 
-// ShellSession is a long-lived interpreter process whose working directory and
-// environment persist across commands. Each command is delimited by a unique
-// sentinel that the shell echoes after the command, carrying its exit code, so
-// the agent knows exactly when a command's output has ended.
-//
-// stderr is merged into stdout (a single ordered stream) for simplicity; the
-// controller receives it all as stdout.
+// ShellSession is a persistent shell process whose cwd and env survive across commands.
 type ShellSession struct {
-	shell string
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	// reader is the read half of the output pipe, kept so cancellation can
-	// close it directly. See endOutput.
-	reader *io.PipeReader
-	out    *bufio.Reader
-	token  string
-	mu     sync.Mutex // serializes commands on this session
-	// closed is atomic because Closed() is called by the agent while it holds
-	// the lock that guards every session on the device. Reading it must never
-	// wait for the command running in this one.
-	closed atomic.Bool
-	// inUse counts commands running or queued on this session. The agent's
-	// update gate asks it: an idle shell loses only its cwd to a restart, and
-	// counting every open shell as work kept an agent that had run one exec
-	// from ever updating again.
-	inUse atomic.Int32
-
-	// container holds the shell and everything it starts, so cancelling a
-	// command is one kernel operation on a named unit rather than a guess at
-	// which processes belong to it. See session_container.go.
-	container    *sessionContainer
-	containerOff sync.Once
-	// killContainer is the container kill cancelNow performs. It is a field so
-	// a test can make the kill fail without also replacing what cancelNow does
-	// around it, which is the part worth testing.
+	shell         string
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	reader        *io.PipeReader // closed directly on cancel to cut escaped descendants holding stdout
+	out           *bufio.Reader
+	token         string
+	mu            sync.Mutex
+	closed        atomic.Bool // lock-free for Agent.Busy/session lookup
+	inUse         atomic.Int32
+	container     *sessionContainer
+	containerOff  sync.Once
 	killContainer func() error
-	// gate binds a cancellation to the single request that armed it.
-	gate *cancelGate
+	gate          *cancelGate
 }
 
-// endOutput makes every pending and future read of the session's output fail at
-// once.
-//
-// Cancellation must not depend on the shell's descendants. The shell's stdout is
-// an OS pipe inherited by everything it forks, so a process that left the
-// container — `set -m; sleep 600 & wait` moves the sleep into its own process
-// group, and setsid() leaves outright — still holds the write end after the
-// container is killed. The copier that feeds this reader then never sees EOF,
-// and a Read waiting for the end-of-command marker would wait forever: the
-// command would never return, Closed() would never answer, and the session
-// could never be replaced.
-//
-// Closing the reader here cuts that dependency. The escaped process keeps
-// running — that is its documented privilege — but it no longer holds the
-// session hostage.
 func (s *ShellSession) endOutput(cause error) {
 	if s.reader != nil {
 		s.reader.CloseWithError(cause)
 	}
 }
 
-// cancelNow is what a cancellation does: end the session's processes and stop
-// waiting on them. The two are separate steps on purpose. Killing the container
-// does not guarantee either pipe closes, because a descendant that escaped the
-// container still holds both, and a kill can fail outright. So both waits are
-// cut here: the reader, which a copier that never sees EOF would otherwise feed
-// forever, and stdin, where a command larger than the pipe sits blocked in
-// writeCommand behind a shell that has stopped reading (#112). That is also what
-// makes a kill that *failed* reach the caller immediately instead of when the
-// command it could not stop happens to end.
 func (s *ShellSession) cancelNow() error {
 	s.closed.Store(true)
 	err := s.killContainer()
@@ -184,9 +86,6 @@ func (s *ShellSession) cancelNow() error {
 	return err
 }
 
-// releaseContainer ends the session's processes and gives back whatever the
-// container holds. Idempotent: a cancel kills the container and Close is still
-// expected afterwards, on Windows to release the job handle.
 func (s *ShellSession) releaseContainer() {
 	s.containerOff.Do(func() {
 		if s.container == nil {
@@ -227,20 +126,11 @@ func NewShellSessionInDir(shell, cwd string) (*ShellSession, error) {
 		return nil, err
 	}
 	pr, pw := io.Pipe()
-	cmd.Stdout = pw
-	cmd.Stderr = pw // merge stderr into the single stream
-	// WaitDelay bounds the reaper below. A descendant that left the container
-	// still holds the shell's stdout, so without it cmd.Wait blocks forever on
-	// a copier that will never see EOF, leaking that goroutine and the pipe's
-	// descriptors for the life of the process.
+	cmd.Stdout, cmd.Stderr = pw, pw
 	cmd.WaitDelay = sessionWaitDelay
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-
-	// One cleanup path for every failure after Start succeeded: the process is
-	// killed and reaped, and both halves of the output pipe are closed, so no
-	// copier is left blocked writing into a pipe nobody reads.
 	abandon := func(cause error) (*ShellSession, error) {
 		cmd.Process.Kill()
 		stdin.Close()
@@ -249,36 +139,23 @@ func NewShellSessionInDir(shell, cwd string) (*ShellSession, error) {
 		cmd.Wait()
 		return nil, cause
 	}
-
 	container, err := captureSession(cmd)
 	if err != nil {
 		return abandon(err)
 	}
 	go func() {
-		// Wait for the shell alone, not cmd.Wait: that also waits for the
-		// output copiers, up to WaitDelay after the shell is gone when an
-		// escaped descendant holds stdout (#110). Reaping releases the shell's
-		// pid, and with it the process-group id that is the same number, so the
-		// container's one kill is spent now: it ends whatever the shell left in
-		// its group (#111), and nothing can signal that number later.
+		// Wait for shell alone first so container.Kill() fires immediately while
+		// the PGID is still valid, before cmd.Wait waits up to WaitDelay on pipes.
 		cmd.Process.Wait()
 		container.Kill()
 		cmd.Wait()
 		pw.Close()
 	}()
 
-	s.container = container
-	s.cmd = cmd
-	s.stdin = stdin
-	s.reader = pr
+	s.container, s.cmd, s.stdin, s.reader = container, cmd, stdin, pr
 	s.out = bufio.NewReader(pr)
 	s.killContainer = container.Kill
 	s.gate = newCancelGate(s.cancelNow)
-
-	// On Windows, force UTF-8 output once for the life of the session so native
-	// tools (notably wsl.exe) aren't returned with a space between every char.
-	// The prologue is pure assignments → no stdout → it can't desync the marker
-	// protocol of the first Exec call.
 	if runtime.GOOS == "windows" {
 		if _, err := io.WriteString(s.stdin, winUTF8Prologue+"\n"); err != nil {
 			s.Close()
@@ -288,27 +165,17 @@ func NewShellSessionInDir(shell, cwd string) (*ShellSession, error) {
 	return s, nil
 }
 
-// captureSession is captureSessionContainer behind a variable, so a test can
-// fail the containment step and check that a shell which cannot be contained is
-// cleaned up rather than left running with a blocked output copier.
 var captureSession = captureSessionContainer
 
-// sessionWaitDelay is how long the reaper gives output already in flight after
-// the shell exits before it closes the pipes out from under it. It matches the
-// one-shot cancel hooks.
 const sessionWaitDelay = 2 * time.Second
 
-// markerPrefix returns the sentinel line the shell prints after each command.
 func (s *ShellSession) markerPrefix() string { return "<<<WANCTL_END:" }
 
-// writeCommand sends the user command followed by the sentinel echo.
 func (s *ShellSession) writeCommand(command string) error {
 	var b strings.Builder
 	if runtime.GOOS == "windows" {
 		b.WriteString(winSessionCommand(command))
 		b.WriteString("\n")
-		// $LASTEXITCODE is only set by native executables; fall back to the
-		// command's own $? for cmdlet success/failure.
 		b.WriteString(fmt.Sprintf(
 			"\"%s$(if($null -ne $LASTEXITCODE){$LASTEXITCODE}else{[int](-not $wanctlOk)}):%s>>>\"\n",
 			s.markerPrefix(), s.token))
@@ -321,30 +188,13 @@ func (s *ShellSession) writeCommand(command string) error {
 	return err
 }
 
-// winSessionCommand is what a Windows session is sent to run command: the
-// command spelled in printable ASCII, because PowerShell cannot be told how to
-// decode its stdin.
-//
-// `powershell -Command -` reads stdin through a decoder for the console's input
-// code page — the OEM one, 437 or 936, never UTF-8 — and builds it before the
-// first line arrives. Setting [Console]::InputEncoding from inside the session
-// changes what that property reports and nothing else (PowerShell 5.1,
-// measured 2026-10-13), so the UTF-8 bytes of `echo 中文` ran as
-// `echo Σ╕¡µûç`. Printable ASCII reads the same in every code page; anything
-// else goes as [char] code units, which ConstrainedLanguage mode still allows
-// where a base64 decode through [Convert] and [Text.Encoding] is refused.
-//
-// Invoke-Expression runs the text in the session's scope, so cd and variables
-// persist as before, and parses it as one unit, as -oneshot does. Its own $?
-// stays true when a cmdlet inside it fails, so the command records its last
-// statement's $? in $wanctlOk for the end marker. The reset on the line before
-// covers a command that never gets that far.
+// winSessionCommand encodes command as printable ASCII so PowerShell's OEM
+// stdin code page cannot mangle non-ASCII characters (works in ConstrainedLanguage).
 func winSessionCommand(command string) string {
 	return "$wanctlOk=$false\nInvoke-Expression (" + powerShellASCIIString(command+"\n$wanctlOk=$?") + ")"
 }
 
-// Exec runs command in the session's current directory, streaming output to
-// out, and returns the exit code.
+// Exec runs command in the session's current directory and returns the exit code.
 func (s *ShellSession) Exec(command string, out io.Writer) (int, error) {
 	s.inUse.Add(1)
 	defer s.inUse.Add(-1)
@@ -353,49 +203,26 @@ func (s *ShellSession) Exec(command string, out io.Writer) (int, error) {
 	return s.execLocked(command, out)
 }
 
-// ExecInDir runs command after changing the persistent session to cwd. The cwd
-// value is passed through a data file consumed by a fixed shell protocol; its
-// contents are never inserted into shell source. An empty cwd preserves the
-// session's current working directory.
+// ExecInDir runs command after changing the persistent session to cwd via data file.
 func (s *ShellSession) ExecInDir(command, cwd string, out io.Writer) (int, error) {
 	return s.ExecInDirContext(context.Background(), command, cwd, out)
 }
 
-// ExecInDirContext is ExecInDir with cancellation. When ctx is done the whole
-// session is destroyed: the shell and everything it started die together, and
-// the caller must build a fresh session for the next command, which therefore
-// starts in the default working directory with a default environment. That
-// reset is the price of a cancel that actually stops everything the command set
-// in motion — see session_container.go and
-// docs/adr/0011-session-cancel-resets-session.md for why keeping the shell
-// cannot be made correct.
-//
-// A cancelled command reports an error rather than the exit status the shell
-// may have printed, which is what the one-shot path does too: the caller must
-// be able to tell "the controller stopped this" from "the command itself
-// failed". A kill that failed is reported as such and never swallowed, because
-// the caller would otherwise be told the command stopped when it did not.
+// ExecInDirContext runs command with cancellation; cancellation destroys the
+// process container and closes the session (ADR 0011).
 func (s *ShellSession) ExecInDirContext(ctx context.Context, command, cwd string, out io.Writer) (int, error) {
 	s.inUse.Add(1)
 	defer s.inUse.Add(-1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A request that was already cancelled — the controller left while it sat
-	// behind another command on this session — must not run at all.
 	if err := ctx.Err(); err != nil {
 		return -1, err
 	}
-	// Another request may have cancelled and dropped this session between the
-	// caller acquiring it and reaching here. Nothing has been submitted, so say
-	// so precisely: this is the one failure the caller may retry on a fresh
-	// session.
 	if s.closed.Load() {
 		return -1, ErrSessionUnusable
 	}
 	disarm := s.gate.arm(ctx)
 	code, err := s.runLocked(command, cwd, out)
-	// Disarming happens under the session lock and waits for a cancellation
-	// that is already running, so no cancel can survive into the next request.
 	if fired, killErr := disarm(); fired {
 		s.closed.Store(true)
 		if killErr != nil {
@@ -428,7 +255,6 @@ func (s *ShellSession) execLocked(command string, out io.Writer) (int, error) {
 		line, err := s.out.ReadString('\n')
 		if line != "" {
 			if i := strings.Index(line, s.markerPrefix()); i >= 0 && strings.Contains(line[i:], suffix) {
-				// Anything before the marker on this line is real output.
 				if i > 0 {
 					out.Write([]byte(line[:i]))
 				}
@@ -463,21 +289,8 @@ func (s *ShellSession) changeDirLocked(cwd string, out io.Writer) (int, error) {
 	return s.execLocked(changeDirCommand(runtime.GOOS, path), out)
 }
 
-// CurrentDir reports the directory the session's shell is in now, as the shell
-// itself names it: the logical path its own pwd prints, so a session started in
-// or moved to a directory reports that same spelling back.
-//
-// The answer travels through a data file this process created, the same way a
-// cwd travels in (changeDirLocked), and never through the session's output
-// stream: a background job an earlier command started may still be writing to
-// that stream at any moment. A shell that cannot name its directory — the
-// directory was removed, the location is not a filesystem path — is an error,
-// never a guess.
-//
-// This is the shell's own account of itself. A command that was allowed to run
-// in the session can redefine what the shell does next, and this is no
-// exception; what it gets right is the ordinary case of a command having moved
-// the shell with cd.
+// CurrentDir queries the shell's current working directory via a temp data file
+// so background stdout noise cannot corrupt the answer.
 func (s *ShellSession) CurrentDir(ctx context.Context) (string, error) {
 	f, err := os.CreateTemp("", "wanctl-pwd-"+s.token+"-*")
 	if err != nil {
@@ -490,9 +303,7 @@ func (s *ShellSession) CurrentDir(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Only the POSIX status belongs to this command. PowerShell's end marker
-	// reports $LASTEXITCODE, which still holds whatever native program an
-	// earlier command ran; there an empty file is the failure signal.
+	// PowerShell's $LASTEXITCODE retains prior native exits; empty file signals failure there.
 	if code != 0 && runtime.GOOS != "windows" {
 		return "", fmt.Errorf("session shell could not name its directory (exit %d)", code)
 	}
@@ -502,7 +313,7 @@ func (s *ShellSession) CurrentDir(ctx context.Context) (string, error) {
 	}
 	dir := string(b)
 	if runtime.GOOS != "windows" {
-		dir = strings.TrimSuffix(dir, "\n") // pwd's own terminator; a name may end in one too
+		dir = strings.TrimSuffix(dir, "\n")
 	}
 	if dir == "" {
 		return "", fmt.Errorf("session shell could not name its directory")
@@ -510,11 +321,6 @@ func (s *ShellSession) CurrentDir(ctx context.Context) (string, error) {
 	return dir, nil
 }
 
-// currentDirCommand is fixed protocol source that writes the shell's directory
-// into a data file generated locally. `command` keeps a shell function named
-// pwd out of it; PowerShell reads the location from the engine rather than
-// from Get-Location, which a script could redefine, and writes nothing when
-// the location is not on the filesystem.
 func currentDirCommand(goos, dataPath string) string {
 	if goos == "windows" {
 		return "$wanctlLoc=$ExecutionContext.SessionState.Path.CurrentLocation; if($wanctlLoc.Provider.Name -eq 'FileSystem'){[IO.File]::WriteAllText(" + quotePowerShellLiteral(dataPath) + ",$wanctlLoc.ProviderPath)}"
@@ -522,23 +328,15 @@ func currentDirCommand(goos, dataPath string) string {
 	return "command pwd >| " + quotePOSIXLiteral(dataPath)
 }
 
-// Closed reports whether the session has been torn down. It takes no lock: the
-// agent asks this while holding the lock that guards every session on the
-// device, so waiting here for one session's command would stall all of them.
+// Closed reports whether the session has been torn down (lock-free).
 func (s *ShellSession) Closed() bool { return s.closed.Load() }
 
-// Running reports whether a command is running or waiting on this session.
-// Like Closed it takes no lock.
+// Running reports whether a command is running or queued on this session (lock-free).
 func (s *ShellSession) Running() bool { return s.inUse.Load() > 0 }
 
-// Close terminates the session: the shell and everything still running inside
-// its container. Killing only the shell would leave its children orphaned and
-// still holding the device's resources.
+// Close tears down the shell and everything in its OS process container.
 func (s *ShellSession) Close() {
-	// Mark, kill and cut the output before taking the lock. A command still
-	// waiting on the shell holds that lock, and these three things are exactly
-	// what end its wait — locking first would make Close hang on the session it
-	// is trying to tear down.
+	// Mark, kill, and cut output before taking s.mu so an in-flight read unblocks.
 	first := !s.closed.Swap(true)
 	s.releaseContainer()
 	if s.container == nil && s.cmd != nil && s.cmd.Process != nil {

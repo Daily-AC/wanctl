@@ -28,9 +28,7 @@ func (a *Agent) doOpenCU(conn io.ReadWriter, fp, peer string, m protocol.Message
 		if fresh {
 			// A person's stop cannot be cleared by bypass, saved rules or late grants.
 			// Do not remember this decision as a rule, even if the UI offers that choice.
-			a.apprMu.Lock()
-			appr := a.appr
-			a.apprMu.Unlock()
+			appr := a.currentApprover()
 			decision = "denied: OpenCU stopped; fresh approval required"
 			if appr != nil && appr.Ask(request).Allow {
 				ok = true

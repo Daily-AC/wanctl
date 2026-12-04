@@ -14,14 +14,12 @@ import (
 	"wanctl/internal/server"
 )
 
-// jobRetain is how long a finished job's output stays pollable after it ends,
-// so a controller that started a command can still fetch its tail and exit code
-// minutes later.
-const jobRetain = limits.JobRetention
+const (
+	jobRetain          = limits.JobRetention
+	jobOutputTruncated = "\n[wanctl: job output truncated]\n"
+)
 
 var errTooManyJobs = errors.New("too many concurrent background jobs")
-
-const jobOutputTruncated = "\n[wanctl: job output truncated]\n"
 
 type jobLimits struct {
 	maxConcurrent int
@@ -43,30 +41,21 @@ func defaultJobLimits() jobLimits {
 	}
 }
 
-// job is a background command started via exec_async. Its output and exit status
-// outlive the controller connection that launched it: a controller can start a
-// long command, disconnect, and poll for the result later — escaping any
-// per-request timeout (issue #2) and giving a once-orphaned command a queryable
-// exit code (issue #16).
+// job is a background command started via exec_async; owner restricts polling
+// to the launching controller fingerprint.
 type job struct {
-	id      string
-	cmd     string
-	started time.Time
-	// owner is the fingerprint of the controller that started the job. Only
-	// that controller may read it back: the ID is also written to the
-	// activity log, which is not the same audience as the output.
-	owner string
-
+	id        string
+	cmd       string
+	started   time.Time
+	owner     string
 	mu        sync.Mutex
-	out       []byte // merged stdout+stderr accumulated so far
+	out       []byte
 	done      bool
 	code      int
 	finished  time.Time
 	maxOutput int
 }
 
-// jobWriter funnels the running command's merged output into the job buffer
-// under the lock so a concurrent poll always sees a consistent prefix.
 type jobWriter struct{ j *job }
 
 func (w jobWriter) Write(p []byte) (int, error) {
@@ -75,36 +64,23 @@ func (w jobWriter) Write(p []byte) (int, error) {
 	if limit <= 0 {
 		limit = limits.MaxJobOutputBytes
 	}
-	remaining := limit - len(w.j.out)
-	if remaining > len(p) {
-		remaining = len(p)
-	}
+	remaining := min(limit-len(w.j.out), len(p))
 	if remaining > 0 {
 		w.j.out = append(w.j.out, p[:remaining]...)
 	}
-	if remaining < len(p) {
-		if limit >= len(jobOutputTruncated) {
-			copy(w.j.out[limit-len(jobOutputTruncated):], jobOutputTruncated)
-		}
+	if remaining < len(p) && limit >= len(jobOutputTruncated) {
+		copy(w.j.out[limit-len(jobOutputTruncated):], jobOutputTruncated)
 	}
 	w.j.mu.Unlock()
 	return len(p), nil
 }
 
-// snapshot returns output from offset onward plus the current status. offset is
-// clamped into range so a stale/over-long offset can't panic.
 func (j *job) snapshot(offset int64) (newOut []byte, total int64, done bool, code int) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	total = int64(len(j.out))
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > total {
-		offset = total
-	}
-	newOut = append([]byte(nil), j.out[offset:]...)
-	return newOut, total, j.done, j.code
+	offset = min(max(offset, 0), total)
+	return append([]byte(nil), j.out[offset:]...), total, j.done, j.code
 }
 
 type jobStore struct {
@@ -121,10 +97,6 @@ func newJobStoreWithLimits(l jobLimits) *jobStore {
 	return &jobStore{jobs: map[string]*job{}, limits: l}
 }
 
-// runningCount is how many background jobs are still executing. A job that has
-// finished and is only being retained for polling does not count: it is already
-// over, and the controller that started it has an exit code to collect either
-// way.
 func (s *jobStore) runningCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -138,9 +110,7 @@ func (s *jobStore) get(id string) *job {
 	return s.jobs[id]
 }
 
-// getFor is get for the controller asking: a job another controller started
-// is reported exactly as one that does not exist, so asking is no way to learn
-// which IDs are live.
+// getFor returns nil for jobs owned by another controller to avoid leaking IDs.
 func (s *jobStore) getFor(id, owner string) *job {
 	j := s.get(id)
 	if j == nil || j.owner != owner {
@@ -149,9 +119,6 @@ func (s *jobStore) getFor(id, owner string) *job {
 	return j
 }
 
-// start launches command in a fresh shell for the controller owner and returns
-// the new job's id. The command runs in its own goroutine; the agent process (a
-// long-lived daemon) keeps it alive after the launching connection closes.
 func (s *jobStore) start(owner, shell, command, cwd string) (string, error) {
 	idb := make([]byte, 12)
 	if _, err := rand.Read(idb); err != nil {

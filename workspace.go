@@ -11,11 +11,9 @@ import (
 
 	"wanctl/internal/client"
 	"wanctl/internal/protocol"
-	"wanctl/internal/script"
 )
 
-// The binding belongs to the caller's environment, never the account's config
-// directory. Separate harnesses can inherit different refs under the same login.
+// workspaceFlag binds --workspace to the caller's environment (never persisted in config dir).
 func workspaceFlag(fs *flag.FlagSet) *string {
 	return fs.String("workspace", os.Getenv("WANCTL_WORKSPACE"), "workspace reference (defaults to WANCTL_WORKSPACE in this caller's environment)")
 }
@@ -30,15 +28,17 @@ func workspaceRoute(target, raw string) (client.WorkspaceRef, error) {
 	return client.ParseWorkspace(raw)
 }
 
-func printWorkspace(ref client.WorkspaceRef, result *protocol.WorkspaceResult) error {
-	// JSON already escapes C0 controls; C1 characters come out as \u escapes
-	// on a terminal, which keeps the document valid JSON.
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	return json.NewEncoder(out).Encode(struct {
+func encodeWorkspaceJSON(w io.Writer, ref client.WorkspaceRef, result *protocol.WorkspaceResult) error {
+	return json.NewEncoder(w).Encode(struct {
 		Workspace string `json:"workspace"`
 		*protocol.WorkspaceResult
 	}{ref.String(), result})
+}
+
+func printWorkspace(ref client.WorkspaceRef, result *protocol.WorkspaceResult) error {
+	return withDeviceOut(os.Stdout, func(out io.Writer) error {
+		return encodeWorkspaceJSON(out, ref, result)
+	})
 }
 
 func cmdWorkspace(ctx context.Context, args []string) error {
@@ -51,7 +51,7 @@ func cmdWorkspace(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("unknown workspace action %q", action)
 	}
-	fs := withHelp(flag.NewFlagSet("workspace", flag.ContinueOnError))
+	fs := contFlagSet("workspace")
 	raw := workspaceFlag(fs)
 	target := fs.String("target", "", "device to enter")
 	root := fs.String("root", "", "absolute project root on the device")
@@ -88,38 +88,33 @@ func cmdWorkspace(ctx context.Context, args []string) error {
 	if action != "enter" && ref.ID == "" {
 		return fmt.Errorf("pass --workspace or set WANCTL_WORKSPACE; there is no account-wide current workspace")
 	}
-	c, err := client.New()
-	if err != nil {
-		return err
-	}
-	if action == "enter" && ref.ID == "" {
-		ref, err = c.PrepareWorkspace(ctx, *target)
+	return withClient(func(c *client.Client) error {
+		if action == "enter" && ref.ID == "" {
+			if ref, err = c.PrepareWorkspace(ctx, *target); err != nil {
+				return err
+			}
+		}
+		// Print chosen ID before open so an interrupted controller can recover it.
+		if action == "enter" {
+			fmt.Fprintf(os.Stderr, "workspace=%s\n", ref.String())
+		}
+		switch action {
+		case "enter":
+			action = "open"
+		case "attach":
+			action = "status"
+		case "exit":
+			action = "close"
+		}
+		result, err := c.Workspace(ctx, ref, action, protocol.Message{Path: *root, RequestID: *rid, Offset: *offset})
 		if err != nil {
 			return err
 		}
-	}
-	// Print the chosen ID before opening; even a killed controller can recover
-	// an uncertain open by passing the same reference and root to enter.
-	if action == "enter" {
-		fmt.Fprintf(os.Stderr, "workspace=%s\n", ref.String())
-	}
-	switch action {
-	case "enter":
-		action = "open"
-	case "attach":
-		action = "status"
-	case "exit":
-		action = "close"
-	}
-	result, err := c.Workspace(ctx, ref, action, protocol.Message{Path: *root, RequestID: *rid, Offset: *offset})
-	if err != nil {
-		return err
-	}
-	return printWorkspace(ref, result)
+		return printWorkspace(ref, result)
+	})
 }
 
-// Return the remote exit code separately from transport errors. Interrupting
-// the waiter deliberately does not kill the device's shell or its command.
+// execWorkspace submits a command or script to ref; interrupting ctx stops waiting without killing remote work.
 func execWorkspace(ctx context.Context, c *client.Client, ref client.WorkspaceRef, req protocol.Message, sourcePath, interp string, async bool, out, diagnostic io.Writer) (int, error) {
 	if req.OneShot || req.Elevate || req.Via != "" {
 		return 1, fmt.Errorf("workspace exec does not support --oneshot, --elevate or --via")
@@ -129,26 +124,16 @@ func execWorkspace(ctx context.Context, c *client.Client, ref client.WorkspaceRe
 	}
 	action := "exec"
 	if sourcePath != "" {
-		// Read once: policy command and source must describe the same bytes,
-		// even if another process is changing the local file while we submit.
+		// Read once so policy command and script payload describe the exact same bytes.
 		data, err := os.ReadFile(sourcePath)
 		if err != nil {
 			return 1, err
 		}
-		var in script.Interp
-		if interp != "" {
-			in, err = script.ParseInterp(interp)
-		} else {
-			in, err = script.ForPath(sourcePath)
-		}
+		cmd, in, err := encodeScript(sourcePath, interp, data)
 		if err != nil {
 			return 1, err
 		}
-		req.Command, err = script.Command(in, data)
-		if err != nil {
-			return 1, err
-		}
-		req.Script, req.Interp = string(data), string(in)
+		req.Command, req.Script, req.Interp = cmd, string(data), string(in)
 		action = "exec_script"
 	}
 	fmt.Fprintf(diagnostic, "workspace=%s request_id=%s\n", ref.String(), req.RequestID)
@@ -160,10 +145,7 @@ func execWorkspace(ctx context.Context, c *client.Client, ref client.WorkspaceRe
 		return 1, err
 	}
 	if async {
-		return 0, json.NewEncoder(out).Encode(struct {
-			Workspace string `json:"workspace"`
-			*protocol.WorkspaceResult
-		}{ref.String(), result})
+		return 0, encodeWorkspaceJSON(out, ref, result)
 	}
 	result, err = awaitWorkspace(ctx, c, ref, req.RequestID, result, out)
 	if err != nil {
@@ -178,9 +160,7 @@ func execWorkspace(ctx context.Context, c *client.Client, ref client.WorkspaceRe
 	return result.Code, nil
 }
 
-// awaitWorkspace copies a submitted command's output to out, polling until the
-// device reports the command finished and every retained page has been read,
-// and returns that final result.
+// awaitWorkspace streams output to out until the command completes and every retained page is read.
 func awaitWorkspace(ctx context.Context, c *client.Client, ref client.WorkspaceRef, requestID string, result *protocol.WorkspaceResult, out io.Writer) (*protocol.WorkspaceResult, error) {
 	for {
 		if _, err := io.WriteString(out, result.Output); err != nil {
@@ -189,7 +169,6 @@ func awaitWorkspace(ctx context.Context, c *client.Client, ref client.WorkspaceR
 		if result.Done && result.NextOffset >= result.RetainedBytes {
 			return result, nil
 		}
-		// Drain retained pages immediately; wait only when caught up.
 		if result.NextOffset >= result.RetainedBytes {
 			timer := time.NewTimer(250 * time.Millisecond)
 			select {

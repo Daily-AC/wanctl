@@ -1,7 +1,6 @@
-// Package relay is the public WebSocket broker. It authenticates endpoints by
-// token, keeps an in-memory registry of online devices, and byte-pipes a
-// controller's session to the matching agent. It never terminates or inspects
-// the end-to-end TLS that flows through it.
+// Package relay is the public broker authenticating endpoints by token,
+// tracking online devices, and byte-piping controller sessions to agents
+// without terminating end-to-end TLS.
 package relay
 
 import (
@@ -37,9 +36,9 @@ type agentConn struct {
 	inst       string
 	ctrl       io.Writer
 	delegation bool
-	scopedExec bool       // understands sessionauth.Open.ExecOnly; see agentServes
+	scopedExec bool
 	mu         sync.Mutex // serialize control writes
-	kick       func()     // closes the control channel (an account being disabled)
+	kick       func()     // closes control channel on account disable
 }
 
 func (a *agentConn) send(v any) error {
@@ -54,11 +53,9 @@ type pendingSession struct {
 	ownerNS   string
 }
 
-// Grant is a live cross-namespace share.
+// Grant is a live cross-namespace share. Manage enables device control-plane
+// actions (approvals, rules, mode) for the grantee.
 type Grant struct {
-	// Manage adds the device's control plane -- approvals, rules, mode -- to
-	// the grantee's sessions. It is the only thing a share can vary, and it is
-	// off unless the owner turned it on.
 	Manage bool
 }
 
@@ -86,15 +83,15 @@ type Relay struct {
 	notifyStore     NotifyStore
 	notifySend      webhookSender
 	docs            DocsStore
-	mcpHandler      http.Handler // optional: HTTP/Streamable MCP at /mcp
+	mcpHandler      http.Handler
 	forgetPin       func(namespace, device string)
-	webfetchHandler http.Handler // optional: GET adapter for delegated controllers
+	webfetchHandler http.Handler
 	adminSecret     string
-	latestStable    string // verified distribution version, fixed when Handler is built
+	latestStable    string
 	portalNS        string
 	logs            *serverlog.Buffer
 
-	versionWriteInterval time.Duration // zero uses the production minimum
+	versionWriteInterval time.Duration
 	versionsMu           sync.Mutex
 	versions             map[string]*deviceVersionState
 	registrationMu       sync.Mutex
@@ -102,30 +99,23 @@ type Relay struct {
 	agents               map[string]*agentConn      // key "ns/device" (WebSocket transport)
 	pending              map[string]*pendingSession // key session id (WebSocket transport)
 
-	hmu      sync.Mutex
-	hagents  map[string]*httpAgent   // key "ns/device" (HTTP transport)
-	hsess    map[string]*httpSession // key session id (HTTP transport)
-	resident *residency              // tunnel bytes held by every HTTP session
-	// maxSessions is httpSessionsTotal, a field so a test can reach it
-	// without opening thousands of sessions.
+	hmu         sync.Mutex
+	hagents     map[string]*httpAgent   // key "ns/device" (HTTP transport)
+	hsess       map[string]*httpSession // key session id (HTTP transport)
+	resident    *residency
 	maxSessions int
 	reaperOnce  sync.Once
 	leaseMu     sync.Mutex
 	leases      map[string]*accessLease
 
 	enrollMu    sync.Mutex
-	enrollCodes map[string]*enrollCode // one-time device-enrollment codes
+	enrollCodes map[string]*enrollCode
 
-	// MCP OAuth. mcpSeed is the same secret the MCP handler runs on, which is
-	// what lets an access token sealed here be opened there with no lookup.
-	// Requests and codes are short-lived and stay in memory; clients and
-	// refresh tokens are durable and live in oauthStore.
-	mcpSeed       []byte
-	oauthStore    OAuthStore
-	oauthMu       sync.Mutex
-	oauthRequests map[string]*oauthAuthzRequest
-	oauthCodes    map[string]*oauthCode
-	// oauthRegistrations is each client address's budget for /oauth/register.
+	mcpSeed            []byte
+	oauthStore         OAuthStore
+	oauthMu            sync.Mutex
+	oauthRequests      map[string]*oauthAuthzRequest
+	oauthCodes         map[string]*oauthCode
 	oauthRegistrations registrationBudget
 
 	notifyDedupeMu sync.Mutex
@@ -150,8 +140,7 @@ func New(ts TokenStore) *Relay {
 	}
 }
 
-// SetClock injects a deterministic clock seam for simulation and hermetic
-// testing. A nil clock restores the real wall clock.
+// SetClock injects a deterministic clock seam for simulation/tests (nil restores real clock).
 func (r *Relay) SetClock(clk httpstream.Clock) {
 	if clk == nil {
 		clk = httpstream.RealClock{}
@@ -209,13 +198,7 @@ func (r *Relay) Handler() http.Handler {
 	r.registerDist(mux)
 	r.registerOAuth(mux)
 	if r.mcpHandler != nil {
-		// /mcp is the canonical URL an AI host registers:
-		// https://<relay>/mcp. /wanctl-mcp is an alias kept for deployments
-		// whose edge proxy has already claimed the /mcp prefix — thunderbox's
-		// edge nginx is one, routing any path under /mcp to its own gateway
-		// and answering 401 Bearer Token required before the relay sees the
-		// request. Both prefixes reach the same handler and therefore the
-		// same sessions; a session opened on one can be resumed on the other.
+		// /wanctl-mcp aliases /mcp for deployments whose edge proxy claims /mcp.
 		mux.Handle("/mcp", r.mcpHandler)
 		mux.Handle("/mcp/", r.mcpHandler)
 		mux.Handle("/wanctl-mcp", r.mcpHandler)
@@ -228,12 +211,7 @@ func (r *Relay) Handler() http.Handler {
 	return limitBodies(mux)
 }
 
-// limitBodies puts a size cap on every request body before a handler decodes
-// it. The tunnel routes are exempt: WebSocket upgrades carry no body, and
-// /h/up applies its own per-write cap (limits.RelayHTTPUploadBytes). A JSON
-// decoder that hits the cap returns *http.MaxBytesError and the server closes
-// the connection, so a handler that ignores the decode error still cannot be
-// made to buffer more than the cap.
+// limitBodies caps request bodies per route and validates /admin/* JSON keys.
 func limitBodies(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Body != nil && req.Body != http.NoBody {
@@ -257,22 +235,16 @@ func limitBodies(next http.Handler) http.Handler {
 	})
 }
 
-// checkAdminJSONKeys refuses an admin request body that has a non-ASCII object
-// key, or two keys in one object that differ only in case. The portal puts the
-// caller's namespace (or author) into these bodies next to fields the user
-// chose, and encoding/json matches keys case-insensitively under Unicode
-// folding with the last match winning, so either shape could let a user's key
-// ("nameſpace", with U+017F) replace the one the portal set. Admin field names
-// are all ASCII, so nothing legitimate is refused.
+// checkAdminJSONKeys rejects non-ASCII or case-colliding JSON object keys so
+// Unicode case-folding in encoding/json cannot shadow portal-injected fields.
 func checkAdminJSONKeys(data []byte) error {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
-	// seen holds one key set per open object; arrays push nil.
-	var seen []map[string]bool
+	var seen []map[string]bool // one key set per open object; nil for arrays
 	expectKey := func() bool { return len(seen) > 0 && seen[len(seen)-1] != nil }
-	afterValue := true // true when the next string in an object is a key
+	afterValue := true
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF && len(seen) == 0 {
@@ -316,10 +288,7 @@ func checkAdminJSONKeys(data []byte) error {
 	}
 }
 
-// bodyCapFor returns the body cap for a route, or 0 for routes that bound
-// themselves. /h/close is one of those: a writer that knows the relay orders
-// writes sends its last bytes with the close, up to a whole write of them, and
-// the control-body cap cut those off.
+// bodyCapFor returns the body cap for path, or 0 for self-bounded tunnel routes.
 func bodyCapFor(path string) int64 {
 	switch {
 	case path == "/h/up", path == "/h/close":
@@ -333,34 +302,20 @@ func bodyCapFor(path string) int64 {
 	}
 }
 
-// SetMCPHandler installs the HTTP/Streamable MCP handler the relay will expose
-// at GET/POST /mcp, and at the /wanctl-mcp alias. Pass nil (or never call) to
-// disable the endpoint.
+// SetMCPHandler installs the optional HTTP/Streamable MCP handler at /mcp and /wanctl-mcp.
 func (r *Relay) SetMCPHandler(h http.Handler) { r.mcpHandler = h }
 
-// SetPinForgetter installs the hook called when an owner unbinds a device, so
-// an in-process trust store can forget the identity it pinned under that name.
-// The hosted MCP server keeps its pins in memory, where nothing else can reach
-// them; without this a reinstalled device stays unreachable from an AI until
-// the relay restarts (ADR 0002). Pass nil to skip it.
+// SetPinForgetter installs the hook called on device unbind to drop in-process TOFU pins (ADR 0002).
 func (r *Relay) SetPinForgetter(f func(namespace, device string)) { r.forgetPin = f }
 
 // SetWebFetchHandler installs the optional delegated GET adapter.
 func (r *Relay) SetWebFetchHandler(h http.Handler) { r.webfetchHandler = h }
 
-// SetAdmin installs the admin store backing the /admin/* endpoints.
+// SetAdmin installs the admin store backing /admin/* and optional alias/notify interfaces.
 func (r *Relay) SetAdmin(a AdminStore) {
 	r.admin = a
-	if store, ok := a.(DeviceAliasStore); ok {
-		r.aliases = store
-	} else {
-		r.aliases = nil
-	}
-	if store, ok := a.(NotifyStore); ok {
-		r.notifyStore = store
-	} else {
-		r.notifyStore = nil
-	}
+	r.aliases, _ = a.(DeviceAliasStore)
+	r.notifyStore, _ = a.(NotifyStore)
 }
 
 // SetNotifySender replaces outbound delivery, primarily for deterministic tests.
@@ -371,10 +326,7 @@ func (r *Relay) SetLogBuffer(logs *serverlog.Buffer) { r.logs = logs }
 
 func (r *Relay) auth(w http.ResponseWriter, req *http.Request) (ns string, ok bool) {
 	token, ok := admission.Token(req)
-	if !ok {
-		return "", false
-	}
-	if restrictedToken(token) {
+	if !ok || restrictedToken(token) {
 		return "", false
 	}
 	return r.ts.Resolve(token)
@@ -386,20 +338,16 @@ func (r *Relay) SetACL(c ACLChecker) { r.acl = c }
 // SetAuditor installs a metadata audit sink.
 func (r *Relay) SetAuditor(a Auditor) { r.audit = a }
 
-// SetPortalNS marks a namespace as the privileged portal: tokens resolving to it
-// may dial any device (the device still enforces E2E trust + policy).
+// SetPortalNS marks a namespace as the privileged portal (may dial any device).
 func (r *Relay) SetPortalNS(ns string) { r.portalNS = ns }
 
-// dialAllowed splits target into namespace/device and checks access for caller.
 func (r *Relay) dialAllowed(callerNS, target string) (targetKey string, auth sessionauth.Open, ok bool) {
 	targetKey, auth, _, ok = r.dialAllowedReason(callerNS, target)
 	return targetKey, auth, ok
 }
 
-// dialAllowedReason is dialAllowed plus a caller-safe explanation of a refusal.
-// The reason is empty when there is nothing the caller may be told, and handlers
-// fall back to a bare "forbidden" then: an explanation about a namespace the
-// caller holds no grant on would itself be a disclosure.
+// dialAllowedReason resolves target and enforces ACLs, returning a caller-safe
+// reason only for the caller's own namespace or shared devices (never probing others).
 func (r *Relay) dialAllowedReason(callerNS, target string) (targetKey string, auth sessionauth.Open, reason string, ok bool) {
 	bare := !strings.Contains(target, "/")
 	if bare {
@@ -407,9 +355,6 @@ func (r *Relay) dialAllowedReason(callerNS, target string) (targetKey string, au
 	}
 	i := strings.Index(target, "/")
 	targetNS, device := target[:i], target[i+1:]
-	// Only the caller's own namespace may be described. Anything else is either
-	// a namespace they have a grant on (and the grant path answers) or one they
-	// must not be able to probe.
 	own := targetNS == callerNS
 	if strict, yes := r.aliases.(interface {
 		ResolveDeviceTargetStrict(string, string) (string, error)
@@ -419,11 +364,6 @@ func (r *Relay) dialAllowedReason(callerNS, target string) (targetKey string, au
 		case err == nil:
 			device = resolved
 		case own && bare:
-			// Not in the caller's namespace. A device shared with them is the
-			// other thing a bare label can mean, so try that before refusing.
-			// A written-out namespace is taken at its word instead: silently
-			// dialing a different namespace than the one asked for would be a
-			// surprising thing for a remote-control tool to do.
 			peer, why, found := r.resolveShared(callerNS, device)
 			if !found {
 				return "", auth, why, false
@@ -450,21 +390,10 @@ func (r *Relay) dialAllowedReason(callerNS, target string) (targetKey string, au
 	device = resolved
 	target = targetNS + "/" + device
 	auth = sessionauth.Open{CallerNamespace: callerNS, OwnerNamespace: targetNS, Device: device}
-	if r.portalNS != "" && callerNS == r.portalNS {
+	if (r.portalNS != "" && callerNS == r.portalNS) || targetNS == callerNS {
 		auth.Capabilities = sessionauth.FullCapabilities
 		return target, auth, "", true
 	}
-	if targetNS == callerNS {
-		auth.Capabilities = sessionauth.FullCapabilities
-		return target, auth, "", true
-	}
-	// A grant inherits the owner's use of the device. The controlled end runs
-	// one agent bound to one account, so sharing is how a machine gets a second
-	// user; a permission matrix here would be a second, weaker model layered
-	// over the device's own mode and rules, which are what actually decide each
-	// request. The one thing a share varies is management -- the device's
-	// approvals, rules and mode -- and only the owner can turn it on.
-	// acl.perms is not read.
 	if r.acl != nil {
 		if grant, found := r.acl.ACLGrant(callerNS, targetNS, device); found {
 			auth.Capabilities = sessionauth.UseCapabilities
@@ -495,13 +424,8 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	}
 	limits.ClearHijackedDeadline(req.Context())
 	nc := wsconn.FromAccepted(req.Context(), c)
-	// A JSON decoder holds a value whole before handing it over, and the
-	// control channel is one stream however it is split into messages, so each
-	// value is bounded here: to what a control request may carry. The channel
-	// carries a registration and optional device version metadata refreshes.
-	body := &io.LimitedReader{R: nc}
+	body := &io.LimitedReader{R: nc, N: limits.RelayControlBodyBytes}
 	dec := json.NewDecoder(body)
-	body.N = limits.RelayControlBodyBytes
 	var reg struct {
 		Op, Device, Fingerprint, Inst, Name string
 		DeviceID                            string          `json:"device_id"`
@@ -515,36 +439,30 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.registrationMu.Lock()
+	failReg := func(reason string) {
+		r.registrationMu.Unlock()
+		c.Close(websocket.StatusPolicyViolation, reason)
+	}
 	created := false
 	if reg.DeviceID != "" {
 		if reg.Device != reg.DeviceID {
-			r.registrationMu.Unlock()
-			c.Close(websocket.StatusPolicyViolation, "device ID mismatch")
+			failReg("device ID mismatch")
 			return
 		}
-		var err error
 		created, err = r.registerDeviceID(ns, reg.DeviceID, reg.Name, reg.Fingerprint)
 		if err != nil {
-			r.registrationMu.Unlock()
-			c.Close(websocket.StatusPolicyViolation, "device registration failed")
+			failReg("device registration failed")
 			return
 		}
-	}
-	if reg.DeviceID == "" {
+	} else {
 		if err := r.allowLegacyRegistration(ns, reg.Device); err != nil {
-			r.registrationMu.Unlock()
-			c.Close(websocket.StatusPolicyViolation, err.Error())
+			failReg(err.Error())
 			return
 		}
-		// An agent from before device IDs may send no name, and is then
-		// labelled by its device name; one it does send is held to the rule.
 		if reg.Name != "" && !validDeviceName(reg.Name) {
-			r.registrationMu.Unlock()
-			c.Close(websocket.StatusPolicyViolation, "invalid device name")
+			failReg("invalid device name")
 			return
 		}
-	}
-	if reg.DeviceID == "" {
 		created = r.recordDeviceRegistration(ns, reg.Device, reg.Fingerprint)
 	}
 	kickVersions := r.queueDeviceVersions(ns, reg.Device, reg.Inst, jsonVersion(reg.WanctlVersion), jsonVersion(reg.OpenCUVersion), reg.WanctlVersion != nil || reg.OpenCUVersion != nil)
@@ -589,8 +507,7 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 		}
 		c.Close(websocket.StatusNormalClosure, "")
 	}()
-	// Keep existing ping/unknown frames inert; accept metadata only from the
-	// connection that still owns this registration.
+	// Accept metadata frames only while this connection still owns the registration.
 	for {
 		body.N = limits.RelayControlBodyBytes
 		var report struct {
@@ -650,11 +567,9 @@ func (r *Relay) handleDial(w http.ResponseWriter, req *http.Request) {
 	ps := &pendingSession{agentSide: make(chan io.ReadWriteCloser, 1), done: make(chan struct{}), ownerNS: auth.OwnerNamespace}
 	lease := r.beginAccessLease(sid, targetKey, access, token, auth.Capabilities)
 	defer lease.close()
-	select {
-	case <-lease.done:
+	if lease.closed() {
 		http.Error(w, "account access inactive", http.StatusForbidden)
 		return
-	default:
 	}
 	r.mu.Lock()
 	r.pending[sid] = ps
@@ -730,7 +645,6 @@ func (r *Relay) handlePeers(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, r.accessPeers(access))
 }
 
-// pipe copies bytes both directions until either side closes, then tears down.
 func pipe(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(a, b); done <- struct{}{} }()

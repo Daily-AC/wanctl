@@ -8,25 +8,13 @@ import (
 	"strings"
 )
 
-// The human half of OAuth 2.1 for the hosted MCP endpoint.
-//
-// The relay owns everything a machine talks to — discovery, registration,
-// tokens, revocation. This file owns the one leg a person is on: sign in, read
-// who is asking, decide. It lives here because this is the service that already
-// knows how to turn a GitHub login into a wanctl namespace, and because putting
-// a login page on the relay would mean a second place that can mint a session.
-// See docs/adr/0008-mcp-oauth-split-portal-relay.md.
-
-// oauthAuthorizeParams are the query parameters an OAuth client sends. They are
-// forwarded to the relay verbatim; the portal validates none of them itself,
-// because a second implementation of those rules is a second thing to get wrong.
+// Human consent leg of OAuth 2.1 for the hosted MCP endpoint (ADR 0008).
+// Parameters are forwarded verbatim for relay-side validation.
 var oauthAuthorizeParams = []string{
 	"client_id", "redirect_uri", "response_type", "code_challenge",
 	"code_challenge_method", "state", "scope", "resource",
 }
 
-// maxOAuthParam bounds one parameter. The longest legitimate value is a
-// redirect_uri or an opaque state; anything past this is not a real client.
 const maxOAuthParam = 2048
 
 func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -44,8 +32,6 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 			query.Set(name, v)
 		}
 	}
-	// Sign-in comes first and returns here with the same query, so the client's
-	// request survives the GitHub round trip untouched.
 	ns, ok := s.pageAuth(w, r, "/oauth/authorize?"+query.Encode())
 	if !ok {
 		return
@@ -57,10 +43,7 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		// The relay refused the request itself — unknown client, unregistered
-		// redirect_uri, no PKCE. Those must be shown here rather than redirected
-		// back, or the page becomes an open redirect for anyone who can guess a
-		// client_id.
+		// Show relay validation errors locally to avoid becoming an open redirect.
 		s.renderOAuthError(w, http.StatusBadRequest, oauthErrorText(resp.Body))
 		return
 	}
@@ -77,16 +60,10 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		"NS":         ns,
 		"ClientName": out.ClientName,
 		"RequestID":  out.RequestID,
-		// The host, not the whole URI: the host is the part that answers "where
-		// would this send my authorization", and a full URI with a long opaque
-		// path invites people to stop reading it.
-		"ClientHost": redirectHost(out.RedirectURI),
+		"ClientHost": urlHost(out.RedirectURI, out.RedirectURI),
 	})
 }
 
-// handleOAuthDecide is the only place a decision is recorded. It is a POST, so
-// the portal's same-origin and double-submit CSRF checks apply: a page the user
-// merely visited must not be able to approve a connector on their behalf.
 func (s *Server) handleOAuthDecide(w http.ResponseWriter, r *http.Request) {
 	ns, ok := s.requireNS(w, r)
 	if !ok {
@@ -105,21 +82,13 @@ func (s *Server) handleOAuthDecide(w http.ResponseWriter, r *http.Request) {
 		path = "/admin/oauth/approve"
 		payload["namespace"] = ns
 	}
-	resp, err := s.adminReq(http.MethodPost, path, nil, payload)
-	if err != nil {
-		http.Error(w, "relay unreachable", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	copyResp(w, resp)
+	s.proxyAdmin(w, http.MethodPost, path, nil, payload)
 }
 
 func (s *Server) renderOAuthError(w http.ResponseWriter, status int, detail string) {
 	s.renderStatus(w, status, "oauth.html", map[string]any{"Error": detail})
 }
 
-// oauthErrorText turns the relay's RFC 6749 error body into one sentence, and
-// falls back to the raw body for anything it does not recognize.
 func oauthErrorText(body io.Reader) string {
 	b, _ := io.ReadAll(io.LimitReader(body, 4096))
 	var e struct {
@@ -129,16 +98,5 @@ func oauthErrorText(body io.Reader) string {
 	if json.Unmarshal(b, &e) == nil && e.Description != "" {
 		return e.Description
 	}
-	if text := strings.TrimSpace(string(b)); text != "" {
-		return text
-	}
-	return "the relay refused this authorization request"
-}
-
-func redirectHost(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return raw
-	}
-	return u.Host
+	return orDefault(strings.TrimSpace(string(b)), "the relay refused this authorization request")
 }

@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -19,11 +18,7 @@ func (r *Relay) delegationAdminStore(w http.ResponseWriter, req *http.Request) (
 	if !r.requireAdminStore(w, req) {
 		return nil, false
 	}
-	store, ok := r.admin.(delegation.Store)
-	if !ok {
-		http.Error(w, "delegation store is not configured", http.StatusServiceUnavailable)
-	}
-	return store, ok
+	return requireStore[delegation.Store](w, r.admin, "delegation store is not configured")
 }
 
 func writeDelegationError(w http.ResponseWriter, err error) {
@@ -42,7 +37,7 @@ func writeDelegationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, delegation.ErrLimit):
 		status = http.StatusTooManyRequests
 	}
-	// DB failures may contain SQL details; expose only stable contract errors.
+	// Never leak SQL details; expose only stable contract errors.
 	if status == http.StatusInternalServerError {
 		http.Error(w, "delegation store unavailable", status)
 		return
@@ -69,8 +64,7 @@ func (r *Relay) adminDelegationRequest(w http.ResponseWriter, req *http.Request)
 		writeDelegationError(w, delegation.ErrForbidden)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, out)
+	writeJSONNoStore(w, out)
 }
 
 func (r *Relay) adminDelegationApprove(w http.ResponseWriter, req *http.Request) {
@@ -79,7 +73,7 @@ func (r *Relay) adminDelegationApprove(w http.ResponseWriter, req *http.Request)
 		return
 	}
 	var in delegation.Approval
-	if json.NewDecoder(http.MaxBytesReader(w, req.Body, 16<<10)).Decode(&in) != nil {
+	if decodeJSONLimited(w, req, 16<<10, &in) != nil {
 		writeDelegationError(w, delegation.ErrInvalid)
 		return
 	}
@@ -92,8 +86,7 @@ func (r *Relay) adminDelegationApprove(w http.ResponseWriter, req *http.Request)
 		writeDelegationError(w, err)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, out)
+	writeJSONNoStore(w, out)
 }
 
 func (r *Relay) adminDelegationReject(w http.ResponseWriter, req *http.Request) {
@@ -105,7 +98,7 @@ func (r *Relay) adminDelegationReject(w http.ResponseWriter, req *http.Request) 
 		RequestID string `json:"request_id"`
 		Namespace string `json:"namespace"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, req.Body, 4<<10)).Decode(&in) != nil {
+	if decodeJSONLimited(w, req, 4<<10, &in) != nil {
 		writeDelegationError(w, delegation.ErrInvalid)
 		return
 	}
@@ -120,20 +113,16 @@ func (r *Relay) adminDelegationReject(w http.ResponseWriter, req *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Satellite relays must retain admission metadata, never downgrade delegated
-// credentials through the older namespace-only resolve endpoint.
+// Satellite relays must retain admission metadata and never downgrade delegated
+// credentials through the legacy namespace-only resolve endpoint.
 func (r *Relay) adminTokenInspect(w http.ResponseWriter, req *http.Request) {
-	if !r.secretOK(req) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	if !requireMethod(w, req, http.MethodPost) {
+	if !r.requireSecret(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
 	}
 	var in struct {
 		Token string `json:"token"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, req.Body, 4<<10)).Decode(&in) != nil || in.Token == "" {
+	if decodeJSONLimited(w, req, 4<<10, &in) != nil || in.Token == "" {
 		writeDelegationError(w, delegation.ErrInvalid)
 		return
 	}
@@ -142,6 +131,5 @@ func (r *Relay) adminTokenInspect(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unknown token", http.StatusNotFound)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, out)
+	writeJSONNoStore(w, out)
 }

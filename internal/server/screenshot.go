@@ -29,43 +29,14 @@ type CaptureHooks struct {
 	CheckCaptureSession func() error
 }
 
-// This file gives the `screenshot` verb a body on the three desktop platforms.
-//
-// On Android the verb is a translation of `screencap -p` and lives in
-// internal/androidverb, where it has to go through the elevation channel to see
-// anything at all. A desktop has no such channel and no single capture tool
-// either: macOS ships screencapture, Windows can be asked to blit the virtual
-// screen through .NET, and a Linux box has whichever of grim, gnome-screenshot
-// or import its owner installed. What they share is the shape — one PNG on
-// stdout — so the wire shape stays what it was: an exec whose output happens to
-// be an image, and every caller that already knew `wanctl screenshot` keeps
-// working when the device turns out to be a laptop.
-//
-// Nothing here writes a file the caller keeps. The capture tools all insist on
-// writing to a path, so the PNG lands in a temp file, is copied to the stream
-// and is removed before this returns.
-
-// screenshotVerb is the command a controller sends for a capture.
 const screenshotVerb = "screenshot"
 
-// IsDesktopCapture reports whether this command is a screen capture that needs
-// no elevation channel — the verb, on a device that is not Android.
-//
-// The agent asks before it gates, not after. A capture is requested elevated on
-// every platform, because Android cannot do it any other way and the controller
-// cannot know which kind of device it is talking to; but on a laptop nothing is
-// elevated, and gating it as though something were would put a capture behind a
-// stricter rule than the `screencapture` a controller with exec permission can
-// already run for itself. Same capability, so the same gate.
+// IsDesktopCapture reports whether command is a desktop screenshot (non-Android).
 func IsDesktopCapture(command string) bool {
 	return strings.TrimSpace(command) == screenshotVerb && runtime.GOOS != "android"
 }
 
-// RunScreenshot captures the device's screen and writes a PNG to out.
-//
-// handled is false when command is not the screenshot verb, or when this is an
-// Android agent, where the verb belongs to the elevated path instead. The
-// caller treats that exactly as it treats any other command.
+// RunScreenshot captures the desktop screen as PNG to out.
 func RunScreenshot(ctx context.Context, command string, out io.Writer) (handled bool, code int, err error) {
 	return RunScreenshotWith(ctx, command, out, CaptureHooks{})
 }
@@ -232,29 +203,14 @@ func runCapture(ctx context.Context, tool string, args ...string) error {
 	return nil
 }
 
-// screenRecordingRemedy is what a person has to do about a macOS capture that
-// TCC refused. It is one sentence because it arrives at the controller inside a
-// `remote error:` line, often in front of an AI harness rather than a human.
 const screenRecordingRemedy = "this agent has not been granted Screen Recording permission: " +
 	"open System Settings → Privacy & Security → Screen Recording, add the wanctl binary " +
 	"(or the app that launched the agent, such as Terminal), turn it on, then restart the agent"
 
-// screenRecordingDenied reports whether a screencapture failure is macOS
-// withholding the screen for want of that permission.
-//
-// screencapture does not set an exit code that distinguishes this from any
-// other failure, and it does not name TCC: all a denied process is told is that
-// the display would not yield an image. Both spellings macOS has used are
-// matched, and the display number that follows is left out of the comparison.
 func screenRecordingDenied(msg string) bool {
 	return strings.Contains(strings.ToLower(msg), "create image from display")
 }
 
-// captureFailure turns one capture tool's stderr into the error the controller
-// reads. Only screencapture gets the permission remedy appended, which is the
-// darwin path by construction: no other platform ships that tool. The original
-// line is kept in front of the remedy, so anything already matching on it —
-// a log, a person searching the web for it — still finds it.
 func captureFailure(tool, msg string) error {
 	base := filepath.Base(tool)
 	if base == "screencapture" && screenRecordingDenied(msg) {
@@ -263,17 +219,7 @@ func captureFailure(tool, msg string) error {
 	return fmt.Errorf("%s failed: %s", base, msg)
 }
 
-// windowsCapture is the PowerShell that blits the virtual screen — every
-// monitor, in their desktop arrangement — into one PNG. It uses only what ships
-// with Windows, so nothing has to be installed on the device first.
-//
-// The process declares itself DPI aware before it asks how big the screen is.
-// powershell.exe ships without that declaration, so on a display scaled to 125%
-// Windows reports the virtual screen in logical pixels — 1536x864 for a
-// 1920x1080 panel — and the blit copies only the top-left 80% of it. Per-monitor
-// v2 (context handle -4, Windows 10 1703 and later) gives physical pixels on every monitor, however
-// each one is scaled; an older system falls back to system awareness, which is
-// right whenever all monitors share one scale.
+// windowsCapture blits the physical virtual screen (per-monitor v2 DPI aware) to PNG.
 func windowsCapture(path string) string {
 	return "Add-Type -Namespace Wanctl -Name Dpi -MemberDefinition '" +
 		"[DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); " +

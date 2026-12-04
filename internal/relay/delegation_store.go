@@ -42,14 +42,9 @@ func validDelegationHash(s string) bool {
 	return len(s) == 64 && err == nil && s == strings.ToLower(s)
 }
 
-type delegationQuerier interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-// readDelegation derives live status from the existing token and current device
-// identities. Revocation and certificate rotation take effect without a second ACL.
-func readDelegation(ctx context.Context, q delegationQuerier, id, ticketHash string) (delegation.Request, error) {
+// readDelegation derives live status from the token and current device
+// identities so revocation and cert rotation take effect immediately.
+func readDelegation(ctx context.Context, q sqlQuerier, id, ticketHash string) (delegation.Request, error) {
 	var out delegation.Request
 	var decided, expires sql.NullTime
 	err := q.QueryRowContext(ctx, `SELECT r.id,r.label,r.controller_fingerprint,
@@ -71,26 +66,13 @@ func readDelegation(ctx context.Context, q delegationQuerier, id, ticketHash str
 	if err != nil {
 		return out, err
 	}
-	if decided.Valid {
-		out.DecidedAt = &decided.Time
-	}
-	if expires.Valid {
-		out.ExpiresAt = &expires.Time
-	}
-	rows, err := q.QueryContext(ctx, `SELECT namespace,device_id,fingerprint FROM delegation_devices WHERE grant_id=$1 ORDER BY device_id`, id)
-	if err != nil {
-		return out, err
-	}
-	defer rows.Close()
-	out.Devices = []delegation.Device{}
-	for rows.Next() {
+	out.DecidedAt = nullTimePtr(decided)
+	out.ExpiresAt = nullTimePtr(expires)
+	out.Devices, err = scanRowsContext(ctx, q, func(r rowScanner) (delegation.Device, error) {
 		var d delegation.Device
-		if err := rows.Scan(&d.Namespace, &d.ID, &d.Fingerprint); err != nil {
-			return out, err
-		}
-		out.Devices = append(out.Devices, d)
-	}
-	return out, rows.Err()
+		return d, r.Scan(&d.Namespace, &d.ID, &d.Fingerprint)
+	}, `SELECT namespace,device_id,fingerprint FROM delegation_devices WHERE grant_id=$1 ORDER BY device_id`, id)
+	return out, err
 }
 
 func (p *PGStore) CreateDelegation(ctx context.Context, in delegation.NewRequest) (delegation.Request, error) {
@@ -98,53 +80,46 @@ func (p *PGStore) CreateDelegation(ctx context.Context, in delegation.NewRequest
 		len(in.Label) == 0 || len(in.Label) > 200 || !transport.ValidFingerprint(in.ControllerFingerprint) {
 		return delegation.Request{}, delegation.ErrInvalid
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return delegation.Request{}, err
-	}
-	defer tx.Rollback()
-	// Serialize both the pending quota and idempotent creates across instances.
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('wanctl_delegation_requests'))`); err != nil {
-		return delegation.Request{}, err
-	}
-	var ticketHash, tokenHash, fp string
-	err = tx.QueryRowContext(ctx, `SELECT ticket_hash,token_hash,controller_fingerprint FROM delegation_requests WHERE id=$1`, in.ID).Scan(&ticketHash, &tokenHash, &fp)
-	if err == nil {
-		if ticketHash != in.TicketHash || tokenHash != in.TokenHash || fp != in.ControllerFingerprint {
+	return withTxValueContext(ctx, p, func(tx *sql.Tx) (delegation.Request, error) {
+		// Serialize both the pending quota and idempotent creates across instances.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('wanctl_delegation_requests'))`); err != nil {
+			return delegation.Request{}, err
+		}
+		var ticketHash, tokenHash, fp string
+		err := tx.QueryRowContext(ctx, `SELECT ticket_hash,token_hash,controller_fingerprint FROM delegation_requests WHERE id=$1`, in.ID).Scan(&ticketHash, &tokenHash, &fp)
+		if err == nil {
+			if ticketHash != in.TicketHash || tokenHash != in.TokenHash || fp != in.ControllerFingerprint {
+				return delegation.Request{}, delegation.ErrConflict
+			}
+			return readDelegation(ctx, tx, in.ID, in.TicketHash)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return delegation.Request{}, err
+		}
+		now := time.Now()
+		if !in.RequestExpiresAt.After(now) {
+			return delegation.Request{}, delegation.ErrInvalid
+		}
+		if in.RequestExpiresAt.After(now.Add(10 * time.Minute)) {
+			in.RequestExpiresAt = now.Add(10 * time.Minute)
+		}
+		var pending int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delegation_requests WHERE status='pending' AND request_expires_at>now()`).Scan(&pending); err != nil {
+			return delegation.Request{}, err
+		}
+		if pending >= maxPendingDelegations {
+			return delegation.Request{}, delegation.ErrLimit
+		}
+		result, err := tx.ExecContext(ctx, `INSERT INTO delegation_requests(id,ticket_hash,token_hash,label,controller_fingerprint,request_expires_at)
+ VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, in.ID, in.TicketHash, in.TokenHash, in.Label, in.ControllerFingerprint, in.RequestExpiresAt)
+		if err != nil {
+			return delegation.Request{}, err
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
 			return delegation.Request{}, delegation.ErrConflict
 		}
 		return readDelegation(ctx, tx, in.ID, in.TicketHash)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return delegation.Request{}, err
-	}
-	now := time.Now()
-	if !in.RequestExpiresAt.After(now) {
-		return delegation.Request{}, delegation.ErrInvalid
-	}
-	if in.RequestExpiresAt.After(now.Add(10 * time.Minute)) {
-		in.RequestExpiresAt = now.Add(10 * time.Minute)
-	}
-	var pending int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delegation_requests WHERE status='pending' AND request_expires_at>now()`).Scan(&pending); err != nil {
-		return delegation.Request{}, err
-	}
-	if pending >= maxPendingDelegations {
-		return delegation.Request{}, delegation.ErrLimit
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO delegation_requests(id,ticket_hash,token_hash,label,controller_fingerprint,request_expires_at)
- VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, in.ID, in.TicketHash, in.TokenHash, in.Label, in.ControllerFingerprint, in.RequestExpiresAt)
-	if err != nil {
-		return delegation.Request{}, err
-	}
-	if n, _ := result.RowsAffected(); n != 1 {
-		return delegation.Request{}, delegation.ErrConflict
-	}
-	out, err := readDelegation(ctx, tx, in.ID, in.TicketHash)
-	if err != nil {
-		return out, err
-	}
-	return out, tx.Commit()
+	})
 }
 
 func (p *PGStore) GetDelegation(ctx context.Context, id string) (delegation.Request, error) {
@@ -171,66 +146,59 @@ func (p *PGStore) ApproveDelegation(ctx context.Context, in delegation.Approval)
 			return delegation.Request{}, delegation.ErrInvalid
 		}
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return delegation.Request{}, err
-	}
-	defer tx.Rollback()
-	var status, owner, fp, tokenHash string
-	var expiry time.Time
-	err = tx.QueryRowContext(ctx, `SELECT status,namespace,controller_fingerprint,token_hash,request_expires_at
+	return withTxValueContext(ctx, p, func(tx *sql.Tx) (delegation.Request, error) {
+		var status, owner, fp, tokenHash string
+		var expiry time.Time
+		err := tx.QueryRowContext(ctx, `SELECT status,namespace,controller_fingerprint,token_hash,request_expires_at
  FROM delegation_requests WHERE id=$1 FOR UPDATE`, in.RequestID).Scan(&status, &owner, &fp, &tokenHash, &expiry)
-	if errors.Is(err, sql.ErrNoRows) {
-		return delegation.Request{}, delegation.ErrNotFound
-	}
-	if err != nil {
-		return delegation.Request{}, err
-	}
-	if owner != "" && owner != in.Namespace {
-		return delegation.Request{}, delegation.ErrForbidden
-	}
-	if status != "pending" {
-		return delegation.Request{}, delegation.ErrConflict
-	}
-	if !time.Now().Before(expiry) {
-		return delegation.Request{}, delegation.ErrExpired
-	}
-	if fp != in.ControllerFingerprint {
-		return delegation.Request{}, delegation.ErrConflict
-	}
-	for _, id := range ids {
-		var actual string
-		err = tx.QueryRowContext(ctx, `SELECT fingerprint FROM devices WHERE owner_namespace=$1 AND device_id=$2 AND uses_device_id FOR SHARE`, in.Namespace, id).Scan(&actual)
 		if errors.Is(err, sql.ErrNoRows) {
-			return delegation.Request{}, delegation.ErrForbidden
+			return delegation.Request{}, delegation.ErrNotFound
 		}
 		if err != nil {
 			return delegation.Request{}, err
 		}
-		if actual != in.DeviceFingerprints[id] {
+		if owner != "" && owner != in.Namespace {
+			return delegation.Request{}, delegation.ErrForbidden
+		}
+		if status != "pending" {
 			return delegation.Request{}, delegation.ErrConflict
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO delegation_devices(grant_id,namespace,device_id,fingerprint) VALUES ($1,$2,$3,$4)`, in.RequestID, in.Namespace, id, actual); err != nil {
+		if !time.Now().Before(expiry) {
+			return delegation.Request{}, delegation.ErrExpired
+		}
+		if fp != in.ControllerFingerprint {
+			return delegation.Request{}, delegation.ErrConflict
+		}
+		for _, id := range ids {
+			var actual string
+			err = tx.QueryRowContext(ctx, `SELECT fingerprint FROM devices WHERE owner_namespace=$1 AND device_id=$2 AND uses_device_id FOR SHARE`, in.Namespace, id).Scan(&actual)
+			if errors.Is(err, sql.ErrNoRows) {
+				return delegation.Request{}, delegation.ErrForbidden
+			}
+			if err != nil {
+				return delegation.Request{}, err
+			}
+			if actual != in.DeviceFingerprints[id] {
+				return delegation.Request{}, delegation.ErrConflict
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO delegation_devices(grant_id,namespace,device_id,fingerprint) VALUES ($1,$2,$3,$4)`, in.RequestID, in.Namespace, id, actual); err != nil {
+				return delegation.Request{}, err
+			}
+		}
+		var tokenID int
+		err = tx.QueryRowContext(ctx, `INSERT INTO tokens(namespace,kind,hash,label,expires_at)
+ SELECT $2,'delegated',token_hash,label,now()+($3 * interval '1 minute') FROM delegation_requests WHERE id=$1 RETURNING id`, in.RequestID, in.Namespace, in.Minutes).Scan(&tokenID)
+		if err != nil {
 			return delegation.Request{}, err
 		}
-	}
-	var tokenID int
-	err = tx.QueryRowContext(ctx, `INSERT INTO tokens(namespace,kind,hash,label,expires_at)
- SELECT $2,'delegated',token_hash,label,now()+($3 * interval '1 minute') FROM delegation_requests WHERE id=$1 RETURNING id`, in.RequestID, in.Namespace, in.Minutes).Scan(&tokenID)
-	if err != nil {
-		return delegation.Request{}, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE delegation_requests SET status='approved',namespace=$2,token_id=$3,decided_at=now() WHERE id=$1`, in.RequestID, in.Namespace, tokenID); err != nil {
-		return delegation.Request{}, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO audit(namespace,token_id,event) VALUES ($1,$2,$3)`, in.Namespace, tokenID, "delegation-approved:"+in.RequestID); err != nil {
-		return delegation.Request{}, err
-	}
-	out, err := readDelegation(ctx, tx, in.RequestID, "")
-	if err != nil {
-		return out, err
-	}
-	return out, tx.Commit()
+		if _, err = tx.ExecContext(ctx, `UPDATE delegation_requests SET status='approved',namespace=$2,token_id=$3,decided_at=now() WHERE id=$1`, in.RequestID, in.Namespace, tokenID); err != nil {
+			return delegation.Request{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO audit(namespace,token_id,event) VALUES ($1,$2,$3)`, in.Namespace, tokenID, "delegation-approved:"+in.RequestID); err != nil {
+			return delegation.Request{}, err
+		}
+		return readDelegation(ctx, tx, in.RequestID, "")
+	})
 }
 
 func (p *PGStore) RejectDelegation(ctx context.Context, id, ns string) error {
@@ -252,17 +220,18 @@ func (p *PGStore) RejectDelegation(ctx context.Context, id, ns string) error {
 	if out.Namespace != "" && out.Namespace != ns {
 		return delegation.ErrForbidden
 	}
-	if out.Status == "rejected" {
+	switch out.Status {
+	case "rejected":
 		return nil
-	}
-	if out.Status == "expired" {
+	case "expired":
 		return delegation.ErrExpired
+	default:
+		return delegation.ErrConflict
 	}
-	return delegation.ErrConflict
 }
 
 // ResolveAccess preserves the scope on delegated tokens. Legacy Resolve must
-// reject them because a namespace alone would turn a grant into owner rights.
+// reject them so a delegated grant can never escalate to owner rights.
 func (p *PGStore) ResolveAccess(raw string) (delegation.Access, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -300,7 +269,7 @@ func (p *PGStore) ResolveAccess(raw string) (delegation.Access, bool) {
 	return out, true
 }
 
-func scanDelegationJob(row interface{ Scan(...any) error }) (delegation.Job, error) {
+func scanDelegationJob(row rowScanner) (delegation.Job, error) {
 	var out delegation.Job
 	var payload, result []byte
 	err := row.Scan(&out.ID, &out.GrantID, &out.RequestID, &out.PayloadHash, &payload, &out.State, &result, &out.CreatedAt)
@@ -314,9 +283,8 @@ func scanDelegationJob(row interface{ Scan(...any) error }) (delegation.Job, err
 
 const delegationJobColumns = `id,grant_id,request_id,payload_hash,payload,state,result,created_at`
 
-// FindJob is the same lookup BeginJob does under its advisory lock, without the
-// insert: a caller replaying a URL after a lost response needs to reach its job
-// even when nothing new may start.
+// FindJob looks up an existing job without inserting, so replays succeed even
+// when no new jobs may start.
 func (p *PGStore) FindJob(ctx context.Context, grant, rid string) (delegation.Job, error) {
 	if !validDelegationID(grant) || !validDelegationID(rid) {
 		return delegation.Job{}, delegation.ErrInvalid
@@ -328,53 +296,51 @@ func (p *PGStore) BeginJob(ctx context.Context, grant, rid, payloadHash string, 
 	if !validDelegationID(grant) || !validDelegationID(rid) || !validDelegationHash(payloadHash) || len(payload) > maxDelegationPayload || !json.Valid(payload) {
 		return delegation.Job{}, false, delegation.ErrInvalid
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return delegation.Job{}, false, err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "delegation-job:"+grant); err != nil {
-		return delegation.Job{}, false, err
-	}
-	old, err := scanDelegationJob(tx.QueryRowContext(ctx, `SELECT `+delegationJobColumns+` FROM delegation_jobs WHERE grant_id=$1 AND request_id=$2`, grant, rid))
-	if err == nil {
-		if old.PayloadHash != payloadHash {
-			return delegation.Job{}, false, delegation.ErrConflict
+	var job delegation.Job
+	var created bool
+	err := p.withTxContext(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "delegation-job:"+grant); err != nil {
+			return err
 		}
-		return old, false, nil
-	}
-	if !errors.Is(err, delegation.ErrNotFound) {
-		return delegation.Job{}, false, err
-	}
-	// The ledger also fails closed on inactive grants. The adapter must still
-	// recheck immediately before dispatch to cover revocation after this write.
-	// This read comes before the ledger quota because the approved duration is
-	// what sizes that quota: a day-long grant is allowed more operations than
-	// an hour-long one, and a grant that is no longer approved is refused as
-	// forbidden rather than as a limit it never reached.
-	access, err := readDelegation(ctx, tx, grant, "")
+		old, err := scanDelegationJob(tx.QueryRowContext(ctx, `SELECT `+delegationJobColumns+` FROM delegation_jobs WHERE grant_id=$1 AND request_id=$2`, grant, rid))
+		if err == nil {
+			if old.PayloadHash != payloadHash {
+				return delegation.ErrConflict
+			}
+			job = old
+			return nil
+		}
+		if !errors.Is(err, delegation.ErrNotFound) {
+			return err
+		}
+		// Read delegation before quota check: grant duration sizes MaxJobs, and
+		// inactive grants must fail as ErrForbidden rather than ErrLimit.
+		access, err := readDelegation(ctx, tx, grant, "")
+		if err != nil {
+			return err
+		}
+		if access.Status != "approved" {
+			return delegation.ErrForbidden
+		}
+		var count int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delegation_jobs WHERE grant_id=$1`, grant).Scan(&count); err != nil {
+			return err
+		}
+		if count >= delegation.MaxJobs(access.GrantedDuration()) {
+			return delegation.ErrLimit
+		}
+		id := "j_" + randHex(16)
+		job, err = scanDelegationJob(tx.QueryRowContext(ctx, `INSERT INTO delegation_jobs(id,grant_id,request_id,payload_hash,payload) VALUES ($1,$2,$3,$4,$5) RETURNING `+delegationJobColumns, id, grant, rid, payloadHash, []byte(payload)))
+		if err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
 	if err != nil {
 		return delegation.Job{}, false, err
 	}
-	if access.Status != "approved" {
-		return delegation.Job{}, false, delegation.ErrForbidden
-	}
-	var count int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM delegation_jobs WHERE grant_id=$1`, grant).Scan(&count); err != nil {
-		return delegation.Job{}, false, err
-	}
-	if count >= delegation.MaxJobs(access.GrantedDuration()) {
-		return delegation.Job{}, false, delegation.ErrLimit
-	}
-	id := "j_" + randHex(16)
-	job, err := scanDelegationJob(tx.QueryRowContext(ctx, `INSERT INTO delegation_jobs(id,grant_id,request_id,payload_hash,payload) VALUES ($1,$2,$3,$4,$5) RETURNING `+delegationJobColumns, id, grant, rid, payloadHash, []byte(payload)))
-	if err != nil {
-		return delegation.Job{}, false, err
-	}
-	if err = tx.Commit(); err != nil {
-		return delegation.Job{}, false, err
-	}
-	return job, true, nil
+	return job, created, nil
 }
 
 func (p *PGStore) FinishJob(ctx context.Context, grant, id, state string, result json.RawMessage) error {
@@ -388,8 +354,7 @@ func (p *PGStore) FinishJob(ctx context.Context, grant, id, state string, result
 	if n, _ := res.RowsAffected(); n == 1 {
 		return nil
 	}
-	_, err = p.GetJob(ctx, grant, id)
-	if err != nil {
+	if _, err = p.GetJob(ctx, grant, id); err != nil {
 		return err
 	}
 	return delegation.ErrConflict

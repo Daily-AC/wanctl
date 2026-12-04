@@ -1,10 +1,6 @@
 package relay
 
-import (
-	"database/sql"
-	"errors"
-	"time"
-)
+import "time"
 
 // NotifyWebhook is an account-wide outbound webhook configuration.
 type NotifyWebhook struct {
@@ -30,8 +26,7 @@ type DeviceNotify struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
-// NotifyHealth is the last relay-side delivery result for a device. Account
-// events and test notifications use relayNotifyHealthDevice.
+// NotifyHealth is the last relay-side delivery result for a device.
 type NotifyHealth struct {
 	Namespace           string    `json:"-"`
 	Device              string    `json:"device"`
@@ -43,8 +38,8 @@ type NotifyHealth struct {
 	ConsecutiveFailures int       `json:"consecutive_failures"`
 }
 
-// NotifyStore is deliberately separate from AdminStore so notification support
-// does not widen every relay test double and non-Postgres deployment.
+// NotifyStore is separate from AdminStore so notification support does not
+// widen non-Postgres deployments or test doubles.
 type NotifyStore interface {
 	GetNotifyWebhook(namespace string) (NotifyWebhook, bool, error)
 	UpsertNotifyWebhook(NotifyWebhook) (NotifyWebhook, error)
@@ -62,22 +57,24 @@ func defaultNotifyWebhook(namespace string) NotifyWebhook {
 	}
 }
 
+const notifyWebhookCols = `namespace, url, format, keyword, secret, on_approval, on_exec, on_lifecycle,
+		        on_security, exec_failures_only, include_detail, updated_at`
+
+func scanNotifyWebhook(r rowScanner, cfg *NotifyWebhook) error {
+	return r.Scan(&cfg.Namespace, &cfg.URL, &cfg.Format, &cfg.Keyword, &cfg.Secret, &cfg.OnApproval, &cfg.OnExec,
+		&cfg.OnLifecycle, &cfg.OnSecurity, &cfg.ExecFailuresOnly, &cfg.IncludeDetail, &cfg.UpdatedAt)
+}
+
 func (p *PGStore) GetNotifyWebhook(namespace string) (NotifyWebhook, bool, error) {
 	cfg := defaultNotifyWebhook(namespace)
-	err := p.db.QueryRow(
-		`SELECT namespace, url, format, keyword, secret, on_approval, on_exec, on_lifecycle,
-		        on_security, exec_failures_only, include_detail, updated_at
-		   FROM notify_webhook WHERE namespace = $1`, namespace,
-	).Scan(&cfg.Namespace, &cfg.URL, &cfg.Format, &cfg.Keyword, &cfg.Secret, &cfg.OnApproval, &cfg.OnExec,
-		&cfg.OnLifecycle, &cfg.OnSecurity, &cfg.ExecFailuresOnly, &cfg.IncludeDetail, &cfg.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return cfg, false, nil
-	}
-	return cfg, err == nil, err
+	found, err := optionalRow(scanNotifyWebhook(p.db.QueryRow(
+		`SELECT `+notifyWebhookCols+` FROM notify_webhook WHERE namespace = $1`, namespace,
+	), &cfg))
+	return cfg, found, err
 }
 
 func (p *PGStore) UpsertNotifyWebhook(cfg NotifyWebhook) (NotifyWebhook, error) {
-	err := p.db.QueryRow(
+	err := scanNotifyWebhook(p.db.QueryRow(
 		`INSERT INTO notify_webhook
 		   (namespace, url, format, keyword, secret, on_approval, on_exec, on_lifecycle, on_security, exec_failures_only, include_detail)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
@@ -86,12 +83,10 @@ func (p *PGStore) UpsertNotifyWebhook(cfg NotifyWebhook) (NotifyWebhook, error) 
 		       on_approval = EXCLUDED.on_approval, on_exec = EXCLUDED.on_exec,
 		       on_lifecycle = EXCLUDED.on_lifecycle, on_security = EXCLUDED.on_security,
 		       exec_failures_only = EXCLUDED.exec_failures_only, include_detail = EXCLUDED.include_detail, updated_at = now()
-		 RETURNING namespace, url, format, keyword, secret, on_approval, on_exec, on_lifecycle,
-		           on_security, exec_failures_only, include_detail, updated_at`,
+		 RETURNING `+notifyWebhookCols,
 		cfg.Namespace, cfg.URL, cfg.Format, cfg.Keyword, cfg.Secret, cfg.OnApproval, cfg.OnExec,
 		cfg.OnLifecycle, cfg.OnSecurity, cfg.ExecFailuresOnly, cfg.IncludeDetail,
-	).Scan(&cfg.Namespace, &cfg.URL, &cfg.Format, &cfg.Keyword, &cfg.Secret, &cfg.OnApproval, &cfg.OnExec,
-		&cfg.OnLifecycle, &cfg.OnSecurity, &cfg.ExecFailuresOnly, &cfg.IncludeDetail, &cfg.UpdatedAt)
+	), &cfg)
 	return cfg, err
 }
 
@@ -102,14 +97,11 @@ func (p *PGStore) DeleteNotifyWebhook(namespace string) error {
 
 func (p *PGStore) GetDeviceNotify(namespace, device string) (DeviceNotify, bool, error) {
 	cfg := DeviceNotify{Namespace: namespace, Device: device}
-	err := p.db.QueryRow(
+	found, err := optionalRow(p.db.QueryRow(
 		`SELECT namespace, device, enabled, updated_at
 		   FROM device_notify WHERE namespace = $1 AND device = $2`, namespace, device,
-	).Scan(&cfg.Namespace, &cfg.Device, &cfg.Enabled, &cfg.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return cfg, false, nil
-	}
-	return cfg, err == nil, err
+	).Scan(&cfg.Namespace, &cfg.Device, &cfg.Enabled, &cfg.UpdatedAt))
+	return cfg, found, err
 }
 
 func (p *PGStore) UpsertDeviceNotify(cfg DeviceNotify) (DeviceNotify, error) {
@@ -126,15 +118,12 @@ func (p *PGStore) UpsertDeviceNotify(cfg DeviceNotify) (DeviceNotify, error) {
 
 func (p *PGStore) GetNotifyHealth(namespace, device string) (NotifyHealth, bool, error) {
 	health := NotifyHealth{Namespace: namespace, Device: device}
-	err := p.db.QueryRow(
+	found, err := optionalRow(p.db.QueryRow(
 		`SELECT namespace, device, attempted_at, result, http_status, provider_code, error, consecutive_failures
 		   FROM notify_health WHERE namespace = $1 AND device = $2`, namespace, device,
 	).Scan(&health.Namespace, &health.Device, &health.AttemptedAt, &health.Result,
-		&health.HTTPStatus, &health.ProviderCode, &health.Error, &health.ConsecutiveFailures)
-	if errors.Is(err, sql.ErrNoRows) {
-		return health, false, nil
-	}
-	return health, err == nil, err
+		&health.HTTPStatus, &health.ProviderCode, &health.Error, &health.ConsecutiveFailures))
+	return health, found, err
 }
 
 func (p *PGStore) RecordNotifyHealth(health NotifyHealth) error {
@@ -154,9 +143,8 @@ func (p *PGStore) RecordNotifyHealth(health NotifyHealth) error {
 	return err
 }
 
-// UpsertDeviceCreated is the registration variant used by a notification-aware
-// relay. It preserves UpsertDevice's best-effort contract and reports whether
-// this registration inserted a previously unknown owned device.
+// UpsertDeviceCreated is the notification-aware variant of UpsertDevice; it
+// reports whether this registration inserted a previously unknown owned device.
 func (p *PGStore) UpsertDeviceCreated(namespace, name, fingerprint string) bool {
 	var created bool
 	err := p.db.QueryRow(

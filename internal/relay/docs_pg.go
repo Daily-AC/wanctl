@@ -1,47 +1,37 @@
 package relay
 
-import (
-	"database/sql"
-)
+import "database/sql"
 
-// DocsTree returns all groups (ordered by position) each with their articles
-// (also ordered by position). Bodies are NOT loaded — Article fetches a single
-// doc's body when needed.
+// Tree returns all groups (ordered by position) with their articles (bodies omitted).
 func (p *PGStore) Tree() ([]DocGroup, error) {
-	gr, err := p.db.Query(
-		`SELECT id, slug, title, position, updated_at FROM doc_groups ORDER BY position, id`)
+	groups, err := scanRows(p.db, func(r rowScanner) (DocGroup, error) {
+		var g DocGroup
+		err := r.Scan(&g.ID, &g.Slug, &g.Title, &g.Position, &g.UpdatedAt)
+		return g, err
+	}, `SELECT id, slug, title, position, updated_at FROM doc_groups ORDER BY position, id`)
 	if err != nil {
 		return nil, err
 	}
-	groups := []DocGroup{}
-	gByID := map[int]int{} // group_id -> slice index
-	for gr.Next() {
-		var g DocGroup
-		gr.Scan(&g.ID, &g.Slug, &g.Title, &g.Position, &g.UpdatedAt)
-		gByID[g.ID] = len(groups)
-		groups = append(groups, g)
+	gByID := make(map[int]int, len(groups))
+	for i, g := range groups {
+		gByID[g.ID] = i
 	}
-	gr.Close()
-	if err := gr.Err(); err != nil {
-		return nil, err
-	}
-
-	ar, err := p.db.Query(
-		`SELECT id, COALESCE(group_id,0), slug, title, position, COALESCE(author_namespace,''), created_at, updated_at
+	articles, err := scanRows(p.db, func(r rowScanner) (DocArticle, error) {
+		var a DocArticle
+		err := r.Scan(&a.ID, &a.GroupID, &a.Slug, &a.Title, &a.Position, &a.AuthorNamespace, &a.CreatedAt, &a.UpdatedAt)
+		return a, err
+	}, `SELECT id, COALESCE(group_id,0), slug, title, position, COALESCE(author_namespace,''), created_at, updated_at
 		   FROM docs ORDER BY position, id`)
 	if err != nil {
 		return nil, err
 	}
-	defer ar.Close()
-	for ar.Next() {
-		var a DocArticle
-		ar.Scan(&a.ID, &a.GroupID, &a.Slug, &a.Title, &a.Position, &a.AuthorNamespace, &a.CreatedAt, &a.UpdatedAt)
+	for _, a := range articles {
 		if idx, ok := gByID[a.GroupID]; ok {
 			a.GroupSlug = groups[idx].Slug
 			groups[idx].Articles = append(groups[idx].Articles, a)
 		}
 	}
-	return groups, ar.Err()
+	return groups, nil
 }
 
 // Article returns one article (with body) by slug, or nil if not found.
@@ -49,29 +39,24 @@ func (p *PGStore) Article(slug string) (*DocArticle, error) {
 	var a DocArticle
 	var groupID sql.NullInt32
 	var author sql.NullString
-	err := p.db.QueryRow(
+	found, err := optionalRow(p.db.QueryRow(
 		`SELECT d.id, d.group_id, d.slug, d.title, d.body, d.position,
 		        d.author_namespace, d.created_at, d.updated_at, COALESCE(g.slug,'')
 		   FROM docs d LEFT JOIN doc_groups g ON g.id = d.group_id
 		  WHERE d.slug = $1`, slug,
 	).Scan(&a.ID, &groupID, &a.Slug, &a.Title, &a.Body, &a.Position,
-		&author, &a.CreatedAt, &a.UpdatedAt, &a.GroupSlug)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
+		&author, &a.CreatedAt, &a.UpdatedAt, &a.GroupSlug))
+	if !found || err != nil {
 		return nil, err
 	}
 	if groupID.Valid {
 		a.GroupID = int(groupID.Int32)
 	}
-	if author.Valid {
-		a.AuthorNamespace = author.String
-	}
+	a.AuthorNamespace = author.String
 	return &a, nil
 }
 
-// UpsertGroup creates or updates a group by slug. Returns the persisted row.
+// UpsertGroup creates or updates a group by slug and returns the persisted row.
 func (p *PGStore) UpsertGroup(g DocGroup) (DocGroup, error) {
 	err := p.db.QueryRow(
 		`INSERT INTO doc_groups (slug, title, position) VALUES ($1,$2,$3)
@@ -85,8 +70,7 @@ func (p *PGStore) UpsertGroup(g DocGroup) (DocGroup, error) {
 	return g, err
 }
 
-// DeleteGroup removes a group. Refuses (ErrDocsGroupHasArticles) if any
-// articles still point at it — the caller must move them first.
+// DeleteGroup removes a group, returning ErrDocsGroupHasArticles if non-empty.
 func (p *PGStore) DeleteGroup(id int) error {
 	var n int
 	if err := p.db.QueryRow(`SELECT COUNT(*) FROM docs WHERE group_id = $1`, id).Scan(&n); err != nil {
@@ -99,15 +83,12 @@ func (p *PGStore) DeleteGroup(id int) error {
 	return err
 }
 
-// UpsertArticle creates or updates an article by slug. group_id is resolved
-// from a.GroupSlug if a.GroupID is zero. Author is recorded on create only.
+// UpsertArticle creates or updates an article by slug, resolving GroupSlug when
+// GroupID is zero. Author is recorded on create only.
 func (p *PGStore) UpsertArticle(a DocArticle, author string) (DocArticle, error) {
 	gid := a.GroupID
 	if gid == 0 && a.GroupSlug != "" {
 		if err := p.db.QueryRow(`SELECT id FROM doc_groups WHERE slug = $1`, a.GroupSlug).Scan(&gid); err != nil {
-			if err == sql.ErrNoRows {
-				return DocArticle{}, sql.ErrNoRows
-			}
 			return DocArticle{}, err
 		}
 	}

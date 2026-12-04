@@ -1,7 +1,7 @@
 package portal
 
 import (
-	"encoding/json"
+	"cmp"
 	"io/fs"
 	"net/http"
 	"sort"
@@ -12,8 +12,8 @@ import (
 
 // Release is one entry of the user-facing changelog.
 type Release struct {
-	Version string `json:"version"` // "v0.1.5"
-	Body    string `json:"body"`    // markdown, rendered by the SPA
+	Version string `json:"version"`
+	Body    string `json:"body"`
 }
 
 var (
@@ -21,8 +21,6 @@ var (
 	changelogList []Release
 )
 
-// releases returns every embedded release note, newest first. Parsed once: the
-// set cannot change without a redeploy.
 func releases() []Release {
 	changelogOnce.Do(func() {
 		entries, err := fs.ReadDir(changelogFS, "changelog")
@@ -49,9 +47,6 @@ func releases() []Release {
 	return changelogList
 }
 
-// compareVersions orders vMAJOR.MINOR.PATCH numerically. Sorting these as
-// strings would put v0.1.10 before v0.1.9, which is exactly the point at which
-// nobody is watching the changelog page any more.
 func compareVersions(a, b string) int {
 	as, bs := versionParts(a), versionParts(b)
 	for i := 0; i < len(as) || i < len(bs); i++ {
@@ -62,11 +57,8 @@ func compareVersions(a, b string) int {
 		if i < len(bs) {
 			y = bs[i]
 		}
-		if x != y {
-			if x > y {
-				return 1
-			}
-			return -1
+		if d := cmp.Compare(x, y); d != 0 {
+			return d
 		}
 	}
 	return 0
@@ -98,9 +90,5 @@ func (s *Server) handleReleases(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"current":  CurrentVersion(),
-		"releases": releases(),
-	})
+	writeJSON(w, map[string]any{"current": CurrentVersion(), "releases": releases()})
 }

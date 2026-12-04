@@ -10,19 +10,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// escapeDeviceText makes the control characters in text from a device visible
-// instead of live. A device's command output, error messages and names are
-// chosen by whoever controls that device, and what a tool returns is read by a
-// model and shown by its host — often in a terminal, where ESC starts a
-// sequence that can rewrite what is on screen, and where the C1 controls
-// (U+0080–U+009F) do the same in one character.
-//
-// Newline, carriage return and tab are kept. Every other C0 control, DEL and
-// every byte that is not valid UTF-8 becomes \xNN, and a C1 control \u00NN, the
-// way Go quotes them; printable text, non-ASCII included, is untouched. The
-// result has no control characters left, so escaping it again changes nothing.
-// These are the rules of the terminal escaping the CLI uses for what a device
-// sends, with carriage return kept as that one keeps it for streamed output.
+// escapeDeviceText escapes C0/C1 control characters (except \n, \r, \t) and
+// invalid UTF-8 bytes so untrusted device text cannot inject terminal escapes.
 func escapeDeviceText(s string) string {
 	var out []byte // nil until the first character that needs escaping
 	for i := 0; i < len(s); {
@@ -54,18 +43,9 @@ func escapeDeviceText(s string) string {
 	return string(out)
 }
 
-// rawContentTool is the one tool whose successful result goes back as the
-// device sent it. wanctl_read returns a file's text so that wanctl_edit can
-// match it exactly, byte for byte; escaping it would make every file with a
-// control character in it impossible to edit. Its description says so.
+// rawContentTool skips escaping on success so wanctl_read stays byte-exact for wanctl_edit.
 const rawContentTool = "wanctl_read"
 
-// escapeDeviceOutput runs the text of every tool result through
-// escapeDeviceText. It is applied to every tool rather than at each place a
-// device's words are copied into a result — output, error reasons, names,
-// pairing prompts, job IDs — because missing one of those places would be
-// silent, and a tool's own wording has no control characters for this to
-// change.
 func escapeDeviceOutput(tool string, next server.ToolHandlerFunc) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallToolResult, error) {
 		res, err := next(ctx, req)

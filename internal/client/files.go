@@ -11,15 +11,10 @@ import (
 	"wanctl/internal/wsconn"
 )
 
-const fileChunk = 64 << 10
-
-// pipelinedPutBytes is the largest upload sent without waiting for the
-// device's go-ahead. A small file costs less to send than the round trip that
-// waiting for the acknowledgement takes, and a device that refuses it has not
-// written a byte: the gate answers before any data frame is read, and every
-// agent version stops reading at the refusal. A larger file still waits, so a
-// refusal does not cost a whole upload.
-const pipelinedPutBytes = fileChunk
+const (
+	fileChunk         = 64 << 10
+	pipelinedPutBytes = fileChunk // uploads up to one chunk pipeline behind the put header
+)
 
 // Push uploads a local file to remotePath on the target device.
 func (c *Client) Push(ctx context.Context, target, local, remotePath string) error {
@@ -39,9 +34,7 @@ func (c *Client) Push(ctx context.Context, target, local, remotePath string) err
 	return nil
 }
 
-// PushBytes uploads in-memory content to remotePath on the target device — the
-// transport for HTTP/remote MCP mode, where the AI host has no file on the MCP
-// server to point Push at (issue #6). mode 0 falls back to 0644.
+// PushBytes uploads in-memory bytes to remotePath on target (mode 0 defaults to 0644).
 func (c *Client) PushBytes(ctx context.Context, target, remotePath string, data []byte, mode uint32) error {
 	if mode == 0 {
 		mode = 0o644
@@ -49,9 +42,6 @@ func (c *Client) PushBytes(ctx context.Context, target, remotePath string, data 
 	return c.pushReader(ctx, target, remotePath, bytes.NewReader(data), int64(len(data)), mode)
 }
 
-// pushReader streams size bytes from r to remotePath on target, honoring the
-// device's file-put policy gate. Shared by Push (local file) and PushBytes
-// (in-memory blob).
 func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io.Reader, size int64, mode uint32) error {
 	if size < 0 || size > protocol.MaxFileSize {
 		return fmt.Errorf("upload size %d outside supported range 0..%d", size, protocol.MaxFileSize)
@@ -64,36 +54,16 @@ func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io
 	defer wsconn.CloseOnCancel(ctx, conn)()
 
 	if err := protocol.WriteMessage(conn, protocol.Message{
-		Kind: protocol.KindFilePut,
-		Path: remotePath,
-		Size: size,
-		Mode: mode,
+		Kind: protocol.KindFilePut, Path: remotePath, Size: size, Mode: mode,
 	}); err != nil {
 		return err
 	}
-	readAck := func() error {
-		ack, err := protocol.ReadMessage(conn)
-		if err != nil {
-			return err
-		}
-		if ack.Kind == protocol.KindError {
-			return fmt.Errorf("remote refused upload: %s", ack.Reason)
-		}
-		if ack.Kind == protocol.KindReject {
-			return rejectError(ack)
-		}
-		if ack.Kind != protocol.KindOK {
-			return fmt.Errorf("unexpected reply: %s", ack.Kind)
-		}
-		return nil
-	}
 	pipelined := size <= pipelinedPutBytes
 	if !pipelined {
-		if err := readAck(); err != nil {
+		if _, err := readReply(conn, protocol.KindOK, "remote refused upload"); err != nil {
 			return err
 		}
 	}
-
 	buf := make([]byte, fileChunk)
 	for {
 		n, rerr := r.Read(buf)
@@ -113,7 +83,7 @@ func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io
 		return err
 	}
 	if pipelined {
-		if err := readAck(); err != nil {
+		if _, err := readReply(conn, protocol.KindOK, "remote refused upload"); err != nil {
 			return err
 		}
 	}
@@ -144,20 +114,10 @@ func (c *Client) Pull(ctx context.Context, target, remotePath, local string) err
 	if err := protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindFileGet, Path: remotePath}); err != nil {
 		return err
 	}
-	meta, err := protocol.ReadMessage(conn)
+	meta, err := readReply(conn, protocol.KindFileMeta, "remote refused download")
 	if err != nil {
 		return err
 	}
-	if meta.Kind == protocol.KindError {
-		return fmt.Errorf("remote refused download: %s", meta.Reason)
-	}
-	if meta.Kind == protocol.KindReject {
-		return rejectError(meta)
-	}
-	if meta.Kind != protocol.KindFileMeta {
-		return fmt.Errorf("unexpected reply: %s", meta.Kind)
-	}
-
 	mode := os.FileMode(meta.Mode)
 	if mode == 0 {
 		mode = 0o644

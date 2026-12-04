@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,10 +13,7 @@ import (
 	"wanctl/internal/config"
 )
 
-// enroll runs the OAuth device-enrollment flow: open the portal in a browser
-// (the portal authenticates the human and shows a one-time code), read the code
-// the user pastes back, and exchange it at the relay for a namespace-scoped
-// token. Returns the token; the caller persists it. Claude-code-style.
+// enroll opens the portal /enroll page, reads the pasted one-time code, and exchanges it for a token.
 func enroll(ctx context.Context) (string, error) {
 	portal, err := config.Portal()
 	if err != nil {
@@ -30,8 +26,7 @@ func enroll(ctx context.Context) (string, error) {
 	openBrowser(enrollURL)
 
 	fmt.Print("输入授权 code: ")
-	reader := bufio.NewReader(os.Stdin)
-	line, _ := reader.ReadString('\n')
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	code := strings.TrimSpace(line)
 	if code == "" {
 		return "", fmt.Errorf("未输入 code")
@@ -39,19 +34,12 @@ func enroll(ctx context.Context) (string, error) {
 	return exchange(ctx, code)
 }
 
-// exchange turns an enrollment code into a stored-ready token. Split out of
-// enroll because the Android app has the code already — it ran the browser step
-// in its own UI — and driving a stdin prompt from a foreground service is not a
-// thing that can be made to work. Everything after the code is identical, which
-// is the reason to share it rather than let the app talk to the relay itself:
-// the portal fingerprint seeding in applyEnrollment is easy to forget and
-// invisible until the web console cannot reach the device.
+// exchange trades a one-time enrollment code at the relay and seeds the returned portal identity.
 func exchange(ctx context.Context, code string) (string, error) {
-	relay, err := config.Relay()
+	relay, err := relayBase()
 	if err != nil {
 		return "", err
 	}
-	relay = strings.TrimRight(relay, "/")
 	fmt.Println("正在验证…")
 	en, err := client.ExchangeCode(ctx, relay, code)
 	if err != nil {
@@ -60,20 +48,14 @@ func exchange(ctx context.Context, code string) (string, error) {
 	return applyEnrollment(en), nil
 }
 
-// applyEnrollment lands everything a successful exchange gives us. Split from
-// enroll so the parts that are not stdin and network stay testable.
 func applyEnrollment(en client.Enrollment) string {
 	fmt.Printf("✓ 已绑定到空间 \"%s\"\n", en.Namespace)
 	seedPortalAdmin(en.PortalFP)
 	return en.Token
 }
 
-// seedPortalAdmin trusts the portal identity that came back with the enrollment,
-// so the team portal's web console can reach this device without anyone passing
-// --portal-fps by hand. Only at enrollment: an already-enrolled device never
-// gains a console administrator from the wire, and the fingerprint is printed
-// for comparison with the one the enroll page showed, because it travelled
-// through the relay and a compromised relay could otherwise nominate itself.
+// seedPortalAdmin trusts the portal identity returned during enrollment only,
+// printing it for visual comparison against the enroll page.
 func seedPortalAdmin(fp string) {
 	if fp == "" {
 		return
@@ -93,23 +75,19 @@ func seedPortalAdmin(fp string) {
 	fmt.Printf("✓ 已信任门户身份 %s\n  （请核对它与授权网页上显示的一致）\n", fp)
 }
 
-// cmdLogin is the controller-side OAuth entrypoint: opens the portal, exchanges
-// the pasted code for a namespace token, and stores it locally — without
-// starting the device daemon. Used by AI controllers and humans who only need
-// to drive other devices from this machine. `wanctl start` enrolls and starts
-// the device daemon; bare `wanctl` only prints help.
+// cmdLogin saves a namespace token locally without starting the device agent.
 func cmdLogin(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("login", flag.ExitOnError))
+	fs := exitFlagSet("login")
 	code := fs.String("code", "", "exchange this enrollment code instead of prompting for one;\n"+
 		"\tfor front-ends that ran the browser step themselves (the Android app)")
 	fs.Parse(args)
 
-	if tok := os.Getenv("WANCTL_TOKEN"); tok != "" {
+	if os.Getenv("WANCTL_TOKEN") != "" {
 		fmt.Println("已通过 WANCTL_TOKEN 环境变量提供凭证；如需重新授权，先 unset 该变量再运行 wanctl login。")
 		printLoginNextSteps()
 		return nil
 	}
-	if existing := config.StoredToken(); existing != "" {
+	if config.StoredToken() != "" {
 		fmt.Println("(覆盖已存在的本地凭证)")
 	}
 	if err := ensureEndpointsConfigured(); err != nil {
@@ -117,8 +95,8 @@ func cmdLogin(ctx context.Context, args []string) error {
 	}
 	var t string
 	var err error
-	if strings.TrimSpace(*code) != "" {
-		t, err = exchange(ctx, strings.TrimSpace(*code))
+	if trimmed := strings.TrimSpace(*code); trimmed != "" {
+		t, err = exchange(ctx, trimmed)
 	} else {
 		t, err = enroll(ctx)
 	}
@@ -144,8 +122,6 @@ func printLoginNextSteps() {
 	fmt.Println("  完整命令：wanctl help；查看某条命令：wanctl help <command>。")
 }
 
-// openBrowser best-effort opens url in the platform browser. Failure is fine —
-// the user can open the printed URL manually.
 func openBrowser(url string) {
 	var cmd string
 	var args []string
@@ -155,10 +131,6 @@ func openBrowser(url string) {
 	case "windows":
 		cmd, args = "cmd", []string{"/c", "start", url}
 	case "android":
-		// Android has no xdg-open. `am start` is the platform's own way to hand
-		// a URL to whatever browser the user has, and it is on PATH for the
-		// shell and Termux users alike. (Termux's termux-open-url is nicer but
-		// only exists if termux-tools is installed.)
 		cmd, args = "am", []string{"start", "-a", "android.intent.action.VIEW", "-d", url}
 	default:
 		cmd, args = "xdg-open", []string{url}

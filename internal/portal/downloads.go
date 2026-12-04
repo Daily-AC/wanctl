@@ -9,20 +9,12 @@ import (
 	"wanctl/internal/release"
 )
 
-// Downloads answers "where do I get wanctl for this machine", which until now
-// had no answer inside the product: the URLs existed only in the repository's
-// docs, so installing on a phone required knowing a path nobody is shown.
-//
-// The list is not written down here. It is read from the release manifest the
-// relay is serving right now, so this page cannot claim a version that is not
-// deployed, and a rollout that changes the artifacts changes the page with no
-// edit. A hand-maintained list would drift on exactly the release where it
-// matters most.
+// Downloads describes the current release artifacts derived from the relay's manifest.
 type Downloads struct {
 	Version     string     `json:"version"`
 	PublishedAt time.Time  `json:"published_at"`
-	Base        string     `json:"base"`       // where the files are, absolute
-	InstallSh   string     `json:"install_sh"` // one-line installer, POSIX
+	Base        string     `json:"base"`
+	InstallSh   string     `json:"install_sh"`
 	InstallPs1  string     `json:"install_ps1"`
 	Artifacts   []Download `json:"artifacts"`
 }
@@ -32,10 +24,6 @@ type Download struct {
 	URL string `json:"url"`
 }
 
-// downloadsTTL is how long a fetched manifest is reused. Short, because the
-// interesting moment is right after a deploy and a stale answer then is the
-// one that misleads; long enough that opening the page repeatedly does not
-// hammer the relay.
 const downloadsTTL = 30 * time.Second
 
 type downloadsCache struct {
@@ -63,7 +51,7 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, _ := http.NewRequestWithContext(r.Context(), "GET", s.relayURL+"/dl/manifest.json", nil)
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, s.relayURL+"/dl/manifest.json", nil)
 	resp, err := s.hc.Do(req)
 	if err != nil {
 		http.Error(w, "relay unreachable", http.StatusBadGateway)
@@ -71,9 +59,6 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		// A relay serving no release distribution is a real state (it starts
-		// that way in development), and it is not this page's job to dress it
-		// up as an empty list.
 		http.Error(w, "the relay is not serving a release", http.StatusBadGateway)
 		return
 	}
@@ -83,13 +68,7 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Links are for the user's browser and terminal, so they must use the
-	// public relay origin: the admin URL this handler fetched the manifest
-	// through is a private address on compose deployments.
-	base := s.relayPublic
-	if base == "" {
-		base = s.relayURL
-	}
+	base := orDefault(s.relayPublic, s.relayURL)
 	out := &Downloads{
 		Version:     m.Version,
 		PublishedAt: m.PublishedAt,
@@ -105,9 +84,4 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	s.downloads.value, s.downloads.fetchedAt = out, time.Now()
 	s.downloads.mu.Unlock()
 	writeJSON(w, out)
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
 }

@@ -40,15 +40,19 @@ type Manifest struct {
 
 // ReadManifest is used by act inside the selected user's helper.
 func ReadManifest() (Manifest, error) {
-	var m Manifest
 	dir := os.Getenv("LOCALAPPDATA")
 	if dir == "" {
-		return m, ErrNotInstalled
+		return Manifest{}, ErrNotInstalled
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "OpenCU", "opencu.json"))
 	if err != nil {
-		return m, ErrNotInstalled
+		return Manifest{}, ErrNotInstalled
 	}
+	return parseManifest(b)
+}
+
+func parseManifest(b []byte) (Manifest, error) {
+	var m Manifest
 	if json.Unmarshal(b, &m) != nil || !filepath.IsAbs(m.MCP.Command) {
 		return m, errors.New("invalid OpenCU manifest: mcp.command must be absolute")
 	}

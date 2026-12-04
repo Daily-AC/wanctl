@@ -11,28 +11,17 @@ import (
 	"filippo.io/edwards25519"
 )
 
-// This is BoringSSL's SPAKE2 over edwards25519, which is what Android's adbd
-// speaks during wireless-debugging pairing. It is deliberately NOT RFC 9382 and
-// not what any Go SPAKE2 package implements (`gospake2`, for instance, is
-// python-spake2-compatible and would not interoperate), so it is written here
-// against BoringSSL's crypto/curve25519/spake25519.c.
-//
-// Everything below that looks arbitrary is load-bearing: the M/N points, the
-// SHA-512 of the password used two different ways, the role-dependent ordering
-// of the transcript, and the little-endian 8-byte length prefix on every
-// transcript field. A mismatch in any of them yields a key that differs from
-// the device's, which surfaces as the pairing being rejected with no diagnosis.
+// BoringSSL SPAKE2 over edwards25519 (crypto/curve25519/spake25519.c; NOT RFC 9382).
+// M/N points, cofactor-8 multiplication, Alice-then-Bob transcript order, and
+// 8-byte little-endian length prefixes are all wire-required for adbd pairing.
 
 type spake2Role int
 
 const (
-	spake2Alice spake2Role = iota // the adb client
-	spake2Bob                     // adbd
+	spake2Alice spake2Role = iota
+	spake2Bob
 )
 
-// The two generator points SPAKE2 masks with, one per role. BoringSSL derives
-// them from "edwards25519 point generation seed (M)" / "(N)" and hardcodes the
-// result; the encodings are copied from the comment at the top of spake25519.c.
 var (
 	spakeM = mustDecodePoint("5ada7e4bf6ddd9adb6626d32131c6b5c51a1e347a3478f53cfcf441b88eed12e")
 	spakeN = mustDecodePoint("10e3df0ae37d8e7a99b5fe74b44672103dbddcbd06af680d71329a11693bc778")
@@ -50,8 +39,6 @@ func mustDecodePoint(h string) *edwards25519.Point {
 	return p
 }
 
-// scalarEight is used to give the ephemeral scalar a factor of eight, which is
-// what lets the protocol ignore any small-order component in the peer's point.
 var scalarEight = func() *edwards25519.Scalar {
 	var b [32]byte
 	b[0] = 8
@@ -63,18 +50,12 @@ var scalarEight = func() *edwards25519.Scalar {
 }()
 
 type spake2 struct {
-	role      spake2Role
-	myName    []byte
-	theirName []byte
-
-	// private is r mod L — WITHOUT the factor of eight. BoringSSL stores
-	// 8·r and multiplies with it directly; here the eight is applied to the
-	// base point (for the outgoing message) and to the peer's point (via
-	// MultByCofactor) instead. Both give the same result on a prime-order
-	// point while keeping every scalar canonical, which this library requires.
-	private        *edwards25519.Scalar
+	role           spake2Role
+	myName         []byte
+	theirName      []byte
+	private        *edwards25519.Scalar // r mod L; factor of 8 applied to base/peer point
 	passwordScalar *edwards25519.Scalar
-	passwordHash   []byte // the full 64-byte SHA-512, which the transcript uses
+	passwordHash   []byte // full 64-byte SHA-512 for transcript
 	myMsg          []byte
 }
 

@@ -11,25 +11,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// sessionContainer is a job object holding the session's PowerShell. A job
-// object is the only thing on Windows that names "this process and everything
-// it will ever start" — a pid/ppid walk cannot, because a parent pid is just a
-// number that outlives its owner and gets reused.
-//
-// The job is created without JOB_OBJECT_LIMIT_BREAKAWAY_OK or
-// SILENT_BREAKAWAY_OK, so no descendant can leave it.
+// sessionContainer holds a Windows job object (without breakaway rights) for the shell.
 type sessionContainer struct {
 	mu     sync.Mutex
 	job    windows.Handle
 	killed bool
 }
 
-// prepareSessionContainer starts the shell suspended. Assigning a process to a
-// job after it is already running is a race the job cannot win: a shell that
-// forks a worker before the assignment lands leaves that worker outside the
-// job forever, because a job captures descendants created *after* a process
-// joins it. Creating suspended and resuming only once the assignment has
-// succeeded removes the window instead of arguing about how small it is.
+// Start suspended so no child process can escape before AssignProcessToJobObject.
 func prepareSessionContainer(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -37,14 +26,6 @@ func prepareSessionContainer(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 }
 
-// captureSessionContainer puts the suspended shell into a fresh job object and
-// then lets it run. Every failure returns an error and leaves the process
-// suspended for the caller to kill, so a shell that could not be contained
-// never executes a single instruction.
-//
-// Windows 8 and later allow nested jobs, so this works when the agent already
-// runs inside one — but not under every ancestor configuration, and a refusal
-// here is reported rather than quietly downgraded to an uncontained session.
 func captureSessionContainer(cmd *exec.Cmd) (*sessionContainer, error) {
 	if cmd.Process == nil {
 		return nil, errors.New("session shell has not started")
@@ -53,8 +34,6 @@ func captureSessionContainer(cmd *exec.Cmd) (*sessionContainer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create session job object: %w", err)
 	}
-	// KILL_ON_JOB_CLOSE ties the session's lifetime to this handle: if the
-	// agent exits without closing sessions, the kernel still ends them.
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
 		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
 			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -82,10 +61,6 @@ func captureSessionContainer(cmd *exec.Cmd) (*sessionContainer, error) {
 	return &sessionContainer{job: job}, nil
 }
 
-// resumeProcess starts a process created with CREATE_SUSPENDED. Go does not
-// hand back the thread handle CreateProcess returned, so the process's threads
-// are found through a toolhelp snapshot. A freshly created suspended process
-// has exactly one.
 func resumeProcess(pid int) error {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
@@ -120,9 +95,6 @@ func resumeProcess(pid int) error {
 	return nil
 }
 
-// Kill ends every process in the job in one call. It is a no-op after the first
-// call: a job handle names the job unambiguously, so repeating the call is safe
-// on Windows, but one kill per container keeps both platforms to the same rule.
 func (c *sessionContainer) Kill() error {
 	if c == nil {
 		return nil
@@ -133,18 +105,12 @@ func (c *sessionContainer) Kill() error {
 		return nil
 	}
 	c.killed = true
-	// Every error here is propagated. The job is one this process created and
-	// still holds, and terminating a job whose processes have all exited
-	// succeeds, so there is no benign failure to forgive — and reporting a
-	// clean cancellation for a kill that did not happen is the one answer that
-	// is never true.
 	if err := windows.TerminateJobObject(c.job, 1); err != nil {
 		return fmt.Errorf("terminate session job object: %w", err)
 	}
 	return nil
 }
 
-// Close releases the job handle, which also ends anything still in it.
 func (c *sessionContainer) Close() error {
 	if c == nil {
 		return nil

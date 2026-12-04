@@ -165,19 +165,13 @@ func (e Engine) Run(ctx context.Context, controller string, snapshot protocol.De
 		var err error
 		stopInput, err = monitor.WatchInput(sig)
 		if err != nil {
-			res.Error = "desktop physical input monitor unavailable: " + err.Error()
-			if errors.Is(err, ErrLocked) {
-				res.Error = ErrLocked.Error()
-			}
+			res.Error = desktopInitError("desktop physical input monitor unavailable: ", err)
 			return
 		}
 	}
 	clean, err := b.Begin(controller, sig)
 	if err != nil {
-		res.Error = "desktop safety monitor unavailable: " + err.Error()
-		if errors.Is(err, ErrLocked) {
-			res.Error = ErrLocked.Error()
-		}
+		res.Error = desktopInitError("desktop safety monitor unavailable: ", err)
 		if sig.human.Load() {
 			res.Status = "interrupted"
 			res.Warning = res.Error
@@ -344,7 +338,7 @@ func (e Engine) Run(ctx context.Context, controller string, snapshot protocol.De
 					}
 				}
 				if err == nil && a.Type == "click" {
-					for n := 0; n < max(1, a.Count); n++ {
+					for n, count := 0, max(1, a.Count); n < count; n++ {
 						if err = checkpoint(); err != nil {
 							break
 						}
@@ -360,9 +354,8 @@ func (e Engine) Run(ctx context.Context, controller string, snapshot protocol.De
 						if err = input.release(); err != nil {
 							break
 						}
-						if n+1 < max(1, a.Count) {
-							err = wait(50 * time.Millisecond)
-							if err != nil {
+						if n+1 < count {
+							if err = wait(50 * time.Millisecond); err != nil {
 								break
 							}
 						}
@@ -531,6 +524,13 @@ func focusWindow(b Backend, w protocol.DesktopWindow, wait func(time.Duration) e
 		return w, fmt.Errorf("could not focus selected window: %w", err)
 	}
 	return w, nil
+}
+
+func desktopInitError(prefix string, err error) string {
+	if errors.Is(err, ErrLocked) {
+		return ErrLocked.Error()
+	}
+	return prefix + err.Error()
 }
 
 func containsTitle(title, fragment string) bool {

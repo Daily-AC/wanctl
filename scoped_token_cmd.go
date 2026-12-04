@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,39 +11,26 @@ import (
 	"wanctl/internal/protocol"
 )
 
-// Scoped command tokens: a credential that can run one command on one device.
-// See docs/adr/0021-scoped-command-token.md.
-
 const scopedTokenHelp = `wanctl scoped-token subcommands:
   scoped-token create --device DEV --command CMD [--days N] [--label TEXT]
   scoped-token list
   scoped-token revoke ID`
 
 func cmdScopedToken(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		fmt.Println(scopedTokenHelp)
-		return nil
-	}
-	switch args[0] {
-	case "create":
-		return scopedTokenCreate(ctx, args[1:])
-	case "list":
-		if len(args) != 1 {
-			return fmt.Errorf("usage: wanctl scoped-token list")
-		}
-		return scopedTokenList(ctx)
-	case "revoke":
-		return scopedTokenRevoke(ctx, args[1:])
-	case "-h", "--help", "help":
-		fmt.Println(scopedTokenHelp)
-		return nil
-	default:
-		return fmt.Errorf("unknown subcommand %q\n%s", args[0], scopedTokenHelp)
-	}
+	return dispatchSubcmd(args, scopedTokenHelp, nil, map[string]func([]string) error{
+		"create": func(rest []string) error { return scopedTokenCreate(ctx, rest) },
+		"list": func(rest []string) error {
+			if len(rest) != 0 {
+				return fmt.Errorf("usage: wanctl scoped-token list")
+			}
+			return scopedTokenList(ctx)
+		},
+		"revoke": func(rest []string) error { return scopedTokenRevoke(ctx, rest) },
+	})
 }
 
 func scopedTokenCreate(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("scoped-token create", flag.ContinueOnError))
+	fs := contFlagSet("scoped-token create")
 	device := fs.String("device", "", "device of yours the token may use")
 	command := fs.String("command", "", "the one command it may run, exactly as the shell will see it")
 	days := fs.Int("days", protocol.ScopedDefaultDays, fmt.Sprintf("lifetime in days (1-%d)", protocol.ScopedMaxDays))
@@ -65,7 +51,7 @@ func scopedTokenCreate(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	// Only the token goes to stdout, so `T=$(wanctl scoped-token create ...)` works.
+	// Only the token goes to stdout so `T=$(wanctl scoped-token create ...)` captures just the secret.
 	fmt.Println(result.Token)
 	fmt.Fprintf(os.Stderr, "Scoped token #%d for device %s, valid until %s. Shown once; it cannot be recovered.\n"+
 		"It can run exactly this and nothing else:\n  %s\n"+

@@ -14,34 +14,16 @@ import (
 	"time"
 )
 
-// The contact-email door (v0.18.0). Every signed-in identity needs one
-// confirmed address before it may use the portal or ask for access: without
-// one the instance has no way to tell an applicant they were let in, or a
-// user anything at all (owner's call, 2026-09-29). New applicants, existing
-// users and administrators pass the same door; an address known from before
-// is only a prefill, confirmed like any other.
-//
-// The door is only up where it can be passed: GitHub sign-in (identities the
-// portal owns) and mail configured (links can be sent). Header-mode
-// deployments and instances without SMTP behave exactly as before.
-//
-// The relay owns the addresses, the links and the limits
-// (internal/relay/contact.go). The portal renders the pages, sends the mail,
-// and turns the unconfirmed away — on its own side, so the check does not
-// depend on any page's script running.
-
-// emailRequiredBody is the exact 403 body for an API call from someone who
-// has not confirmed an address, in the style of pendingInviteBody.
+// Contact-email confirmation gate (enabled when both GitHub OAuth and SMTP are configured).
+// The relay owns addresses, tokens, and rate limits (internal/relay/contact.go).
 const emailRequiredBody = "email-required"
 
 func (s *Server) emailGate() bool { return s.oauthEnabled() && s.mailEnabled() }
 
-// emailNext is the door's URL for someone headed to next.
 func emailNext(next string) string {
 	return "/auth/email?next=" + url.QueryEscape(safeNext(next))
 }
 
-// contactStatus is the relay's answer about one identity's address.
 type contactStatus struct {
 	Address     string     `json:"address"`
 	ConfirmedAt *time.Time `json:"confirmed_at"`
@@ -57,22 +39,11 @@ func (c contactStatus) confirmed() string {
 
 func (s *Server) contactFor(p *principal) (contactStatus, error) {
 	var out contactStatus
-	resp, err := s.adminReq("GET", "/admin/contact-email",
-		url.Values{"provider": {p.Provider}, "subject": {p.Subject}}, nil)
-	if err != nil {
-		return out, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return out, fmt.Errorf("relay admin error (status %d)", resp.StatusCode)
-	}
-	err = json.NewDecoder(resp.Body).Decode(&out)
+	err := adminDecodeGet(s.adminReq, "contact email", "/admin/contact-email",
+		url.Values{"provider": {p.Provider}, "subject": {p.Subject}}, &out)
 	return out, err
 }
 
-// atDoor reports whether this principal must stop at the door. A relay that
-// cannot answer does not send anyone to the door: the next thing that needs
-// the relay fails on its own, and the door itself would fail the same way.
 func (s *Server) atDoor(p *principal) bool {
 	if !s.emailGate() {
 		return false
@@ -86,13 +57,33 @@ func writeErrorJSON(w http.ResponseWriter, status int, token string, extra map[s
 	for k, v := range extra {
 		body[k] = v
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(body)
+	writeJSONStatus(w, status, body)
 }
 
-// handleEmailPage is the door: an address field and a send button, or, once
-// a link is out, where it went and what to do if it did not arrive.
+func relayErrorToken(status int, body []byte) string {
+	token := strings.TrimSpace(string(body))
+	if status >= 500 || token == "" {
+		return "relay_error"
+	}
+	return token
+}
+
+func (s *Server) requireEmailGate(w http.ResponseWriter, r *http.Request) (*principal, bool) {
+	if !s.emailGate() {
+		http.NotFound(w, r)
+		return nil, false
+	}
+	p := s.principalFrom(r)
+	if p == nil {
+		http.Error(w, "not signed in", http.StatusUnauthorized)
+		return nil, false
+	}
+	if !s.contactAccountEnabled(w, p) {
+		return nil, false
+	}
+	return p, true
+}
+
 func (s *Server) handleEmailPage(w http.ResponseWriter, r *http.Request) {
 	if !s.emailGate() {
 		http.NotFound(w, r)
@@ -113,37 +104,19 @@ func (s *Server) handleEmailPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
-	// The field starts with the address the newest link went to, else the
-	// one carried over from before confirmation existed. GitHub is not asked:
-	// the browser's own autofill offers the same address without an OAuth
-	// permission (owner's call, 2026-09-29).
-	prefill := c.Pending
-	if prefill == "" {
-		prefill = c.Address
-	}
 	state := "form"
 	if c.Pending != "" {
 		state = "sent"
 	}
 	s.render(w, "email.html", map[string]any{
-		"Req": state, "Next": next, "Prefill": prefill, "SentTo": c.Pending,
+		"Req": state, "Next": next, "Prefill": orDefault(c.Pending, c.Address), "SentTo": c.Pending,
 		"Avatar": githubAvatarURL(p), "Initial": loginInitial(p.Login), "Login": p.Login,
 	})
 }
 
-// handleEmailStatus is what the door polls while a link is out, and what the
-// settings page shows.
 func (s *Server) handleEmailStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.emailGate() {
-		http.NotFound(w, r)
-		return
-	}
-	p := s.principalFrom(r)
-	if p == nil {
-		http.Error(w, "not signed in", http.StatusUnauthorized)
-		return
-	}
-	if !s.contactAccountEnabled(w, p) {
+	p, ok := s.requireEmailGate(w, r)
+	if !ok {
 		return
 	}
 	c, err := s.contactFor(p)
@@ -151,26 +124,33 @@ func (s *Server) handleEmailStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay unreachable", http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"confirmed": c.confirmed(), "pending": c.Pending})
+	writeJSON(w, map[string]string{"confirmed": c.confirmed(), "pending": c.Pending})
 }
 
-// handleEmailSend asks the relay for a link and mails it, synchronously: the
-// person is looking at a button that says "send", and a mail server that
-// refused has to be said on that screen, not in a log. The relay is told how
-// it went: a delivered link supersedes the older one, a refused one is dead
-// and does not hold the mailbox's interval.
+func (s *Server) postContactRelay(w http.ResponseWriter, path string, payload any, withRetryAfter bool) ([]byte, bool) {
+	resp, err := s.adminReq(http.MethodPost, path, nil, payload)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadGateway, "relay_unreachable", nil)
+		return nil, false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode != http.StatusOK {
+		var extra map[string]any
+		if withRetryAfter {
+			if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+				extra = map[string]any{"retry_after": secs}
+			}
+		}
+		writeErrorJSON(w, resp.StatusCode, relayErrorToken(resp.StatusCode, body), extra)
+		return nil, false
+	}
+	return body, true
+}
+
 func (s *Server) handleEmailSend(w http.ResponseWriter, r *http.Request) {
-	if !s.emailGate() {
-		http.NotFound(w, r)
-		return
-	}
-	p := s.principalFrom(r)
-	if p == nil {
-		http.Error(w, "not signed in", http.StatusUnauthorized)
-		return
-	}
-	if !s.contactAccountEnabled(w, p) {
+	p, ok := s.requireEmailGate(w, r)
+	if !ok {
 		return
 	}
 	var in struct {
@@ -180,26 +160,11 @@ func (s *Server) handleEmailSend(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		json.NewDecoder(r.Body).Decode(&in)
 	}
-	resp, err := s.adminReq("POST", "/admin/contact-email/send", nil, map[string]string{
+	body, ok := s.postContactRelay(w, "/admin/contact-email/send", map[string]string{
 		"provider": p.Provider, "subject": p.Subject, "login": p.Login,
 		"address": in.Address, "next": safeNext(in.Next),
-	})
-	if err != nil {
-		writeErrorJSON(w, http.StatusBadGateway, "relay_unreachable", nil)
-		return
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode != http.StatusOK {
-		var extra map[string]any
-		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-			extra = map[string]any{"retry_after": secs}
-		}
-		token := strings.TrimSpace(string(body))
-		if resp.StatusCode >= 500 || token == "" {
-			token = "relay_error"
-		}
-		writeErrorJSON(w, resp.StatusCode, token, extra)
+	}, true)
+	if !ok {
 		return
 	}
 	var sent struct {
@@ -224,7 +189,7 @@ func (s *Server) handleEmailSend(w http.ResponseWriter, r *http.Request) {
 	} else {
 		log.Printf("portal: confirmation mail for %s sent", p.Login)
 	}
-	if resp, err := s.adminReq("POST", outcome, nil, map[string]int{"id": sent.ID}); err == nil {
+	if resp, rerr := s.adminReq(http.MethodPost, outcome, nil, map[string]int{"id": sent.ID}); rerr == nil {
 		resp.Body.Close()
 	} else {
 		log.Printf("portal: confirmation link %d: relay unreachable recording %s", sent.ID, outcome)
@@ -233,26 +198,15 @@ func (s *Server) handleEmailSend(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadGateway, "mail-failed", nil)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"address": sent.Address, "expires_at": sent.ExpiresAt})
+	writeJSON(w, map[string]any{"address": sent.Address, "expires_at": sent.ExpiresAt})
 }
 
-// handleEmailCancel withdraws a pending address change from the settings
-// page: the link in the mail stops working and the current address stays.
 func (s *Server) handleEmailCancel(w http.ResponseWriter, r *http.Request) {
-	if !s.emailGate() {
-		http.NotFound(w, r)
+	p, ok := s.requireEmailGate(w, r)
+	if !ok {
 		return
 	}
-	p := s.principalFrom(r)
-	if p == nil {
-		http.Error(w, "not signed in", http.StatusUnauthorized)
-		return
-	}
-	if !s.contactAccountEnabled(w, p) {
-		return
-	}
-	resp, err := s.adminReq("POST", "/admin/contact-email/cancel", nil, map[string]string{"provider": p.Provider, "subject": p.Subject})
+	resp, err := s.adminReq(http.MethodPost, "/admin/contact-email/cancel", nil, map[string]string{"provider": p.Provider, "subject": p.Subject})
 	if err != nil {
 		writeErrorJSON(w, http.StatusBadGateway, "relay_unreachable", nil)
 		return
@@ -265,10 +219,8 @@ func (s *Server) handleEmailCancel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleEmailConfirm is the page behind the link (GET) and the button on it
-// (POST). The GET only describes the link, so a mail scanner that fetches
-// every URL in a message confirms nothing. No session is needed: the link is
-// often opened on a phone that never signed in, and the token is the proof.
+// handleEmailConfirm renders the confirmation page (GET, read-only for mail
+// scanners) and consumes the confirmation token on POST. No session required.
 func (s *Server) handleEmailConfirm(w http.ResponseWriter, r *http.Request) {
 	if !s.oauthEnabled() {
 		http.NotFound(w, r)
@@ -281,7 +233,7 @@ func (s *Server) handleEmailConfirm(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.URL.Query().Get("t"))
 	data := map[string]any{"Req": "unknown", "Host": s.publicHost(r)}
 	if token != "" {
-		resp, err := s.adminReq("POST", "/admin/contact-email/peek", nil, map[string]string{"token": token})
+		resp, err := s.adminReq(http.MethodPost, "/admin/contact-email/peek", nil, map[string]string{"token": token})
 		if err != nil {
 			http.Error(w, "relay unreachable", http.StatusBadGateway)
 			return
@@ -301,9 +253,6 @@ func (s *Server) handleEmailConfirm(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "email-confirm.html", data)
 }
 
-// confirmEmail spends the link. When the browser that pressed the button is
-// signed in as the identity the link belongs to, it goes on to where it was
-// headed; any other browser is told it is done and may close the page.
 func (s *Server) confirmEmail(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Token string `json:"token"`
@@ -311,23 +260,13 @@ func (s *Server) confirmEmail(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		json.NewDecoder(r.Body).Decode(&in)
 	}
-	if strings.TrimSpace(in.Token) == "" {
+	tok := strings.TrimSpace(in.Token)
+	if tok == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "token-unknown", nil)
 		return
 	}
-	resp, err := s.adminReq("POST", "/admin/contact-email/confirm", nil, map[string]string{"token": strings.TrimSpace(in.Token)})
-	if err != nil {
-		writeErrorJSON(w, http.StatusBadGateway, "relay_unreachable", nil)
-		return
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode != http.StatusOK {
-		token := strings.TrimSpace(string(body))
-		if resp.StatusCode >= 500 || token == "" {
-			token = "relay_error"
-		}
-		writeErrorJSON(w, resp.StatusCode, token, nil)
+	body, ok := s.postContactRelay(w, "/admin/contact-email/confirm", map[string]string{"token": tok}, false)
+	if !ok {
 		return
 	}
 	var link struct{ Provider, Subject, Next string }
@@ -336,24 +275,15 @@ func (s *Server) confirmEmail(w http.ResponseWriter, r *http.Request) {
 	if p := s.principalFrom(r); p != nil && p.Provider == link.Provider && p.Subject == link.Subject {
 		next = safeNext(link.Next)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"next": next})
+	writeJSON(w, map[string]string{"next": next})
 }
 
 const confirmMailSubject = "确认你的 wanctl 邮箱 · Confirm your email"
 
-// The confirmation mail is a file under web/ for the same reasons as the
-// approval mail (see mail.go).
 var confirmMailPage = template.Must(template.ParseFS(assets, "web/mail-confirm.html"))
 
-// confirmMail asks the reader to confirm one address for one GitHub account.
-// It names both, because the reader may not be the person who typed the
-// address, and says what to do then: nothing.
 func confirmMail(login, address, origin, link string) (mailContent, error) {
-	host := origin
-	if u, err := url.Parse(origin); err == nil && u.Host != "" {
-		host = u.Host
-	}
+	host := urlHost(origin, origin)
 	var page bytes.Buffer
 	if err := confirmMailPage.Execute(&page, struct{ Login, Address, Host, Link string }{login, address, host, link}); err != nil {
 		return mailContent{}, err
@@ -367,8 +297,8 @@ func confirmMail(login, address, origin, link string) (mailContent, error) {
 	return mailContent{subject: confirmMailSubject, text: text, html: page.String()}, nil
 }
 
-// The email door precedes admission, but an existing disabled account may not
-// use an old cookie to operate it. Pending applicants still need this door.
+// contactAccountEnabled blocks disabled accounts from using the email door
+// while still allowing pending applicants through.
 func (s *Server) contactAccountEnabled(w http.ResponseWriter, p *principal) bool {
 	_, _, status, _ := s.resolveNamespace(p)
 	switch status {
