@@ -18,21 +18,9 @@ import (
 	"wanctl/internal/mcpauth"
 )
 
-// OAuth 2.1 for the hosted MCP endpoint.
-//
-// Why this exists: an MCP client that opens a fresh session for every tool
-// call — ChatGPT's connector does, by design or by bug — can never stay logged
-// in through wanctl_login, because that login lives in a session keyed by
-// Mcp-Session-Id. The MCP authorization spec answers this with a bearer token
-// the client attaches to every request, so identity stops depending on the
-// session at all.
-//
-// The split: the machine half lives here (metadata, registration, token,
-// revocation) because the relay is what has the MCP seed, the database and a
-// public origin. The half a human looks at — sign in, read who is asking, say
-// yes — lives on the portal, which is what already has GitHub login and the
-// namespace a login resolves to. The two talk over the existing admin-secret
-// channel. See docs/adr/0008-mcp-oauth-split-portal-relay.md.
+// OAuth 2.1 for the hosted MCP endpoint (docs/adr/0008-mcp-oauth-split-portal-relay.md).
+// Machine endpoints (discovery, registration, token, revocation) live here;
+// interactive consent lives on the portal and talks here over the admin secret.
 const (
 	oauthScope        = "wanctl"
 	oauthAccessTTL    = time.Hour
@@ -40,51 +28,29 @@ const (
 	oauthRequestTTL   = 10 * time.Minute
 	oauthCodeTTL      = 10 * time.Minute
 	oauthMaxRedirects = 5
-	// oauthTokenDays is the namespace token's life at minting, in the unit
-	// IssueToken takes. writeOAuthTokens then pins it to the exact expiry of
-	// the refresh token issued beside it.
-	oauthTokenDays = int(oauthRefreshTTL / (24 * time.Hour))
+	oauthTokenDays    = int(oauthRefreshTTL / (24 * time.Hour))
 )
 
-// Registration takes no credential (RFC 7591 intends it that way: a public
-// endpoint cannot know its clients in advance) and every one is a durable row,
-// so it is bounded three ways. A connector registers once when it is added, so
-// a client needs a handful an hour at most; the rest bound what anonymous
-// callers can leave in the database between them.
+// Dynamic registration bounds (unauthenticated RFC 7591 writes durable rows).
 const (
-	// oauthRegistrationsPerClient is each client address's budget per
-	// oauthRegistrationWindow.
 	oauthRegistrationsPerClient = 10
 	oauthRegistrationWindow     = time.Hour
-	// oauthRegistrationClients bounds how many client addresses are tracked
-	// in one window, so the budget itself cannot grow without limit.
-	oauthRegistrationClients = 4096
-	// oauthMaxUnusedClients caps the clients that have never completed an
-	// authorization. One that has was approved by a signed-in human, and
-	// does not count.
-	oauthMaxUnusedClients = 500
-	// oauthUnusedClientTTL is how long a client that never completed an
-	// authorization is kept. A connector authorizes right after it
-	// registers; a day later nobody is coming back for that client_id.
-	oauthUnusedClientTTL = 24 * time.Hour
+	oauthRegistrationClients    = 4096
+	oauthMaxUnusedClients       = 500
+	oauthUnusedClientTTL        = 24 * time.Hour
 )
 
-// OAuthClient is a client that registered itself under RFC 7591. There is no
-// review step: a public MCP endpoint cannot know its clients in advance, and
-// registering buys nothing on its own — a client_id only becomes access when a
-// signed-in human approves it on the portal.
+// OAuthClient is a dynamically registered RFC 7591 client.
 type OAuthClient struct {
 	ID           string
-	SecretHash   string // "" when the client registered with auth method "none"
+	SecretHash   string // "" when auth method is "none"
 	Name         string
 	RedirectURIs []string
 	AuthMethod   string
 	CreatedAt    time.Time
 }
 
-// OAuthRefresh is a stored refresh token. Grant is the sealed relay token
-// (mcpauth.SealGrant), so the row cannot be turned into device access without
-// the relay's MCP seed.
+// OAuthRefresh is a stored refresh token whose Grant is sealed with mcpSeed.
 type OAuthRefresh struct {
 	Hash      string
 	ClientID  string
@@ -94,35 +60,22 @@ type OAuthRefresh struct {
 	RevokedAt time.Time
 }
 
-// OAuthStore is the durable half. It is separate from AdminStore because these
-// rows have nothing to do with the portal's admin surface. Without one there is
-// no hosted MCP endpoint: it authenticates with OAuth only (v0.19.0).
+// OAuthStore is the durable storage backing MCP OAuth.
 type OAuthStore interface {
-	// RegisterOAuthClient stores c unless that would leave more than
-	// maxUnused clients that have never completed an authorization (no
-	// refresh token names them). Clients like that registered before
-	// staleBefore are deleted first, except those in inFlight, whose
-	// authorization is under way. It reports whether c was stored.
+	// RegisterOAuthClient purges unused clients older than staleBefore (excluding
+	// inFlight) and stores c only if unused clients remain below maxUnused.
 	RegisterOAuthClient(c OAuthClient, maxUnused int, staleBefore time.Time, inFlight []string) (bool, error)
 	OAuthClient(id string) (OAuthClient, bool, error)
 	PutOAuthRefresh(OAuthRefresh) error
 	OAuthRefresh(hash string) (OAuthRefresh, bool, error)
-	// RevokeOAuthRefresh reports whether this call is the one that revoked
-	// the row: false when it was already revoked or does not exist, so two
-	// requests racing to redeem one refresh token cannot both win.
+	// RevokeOAuthRefresh returns true only for the caller that actually revoked
+	// the row, preventing concurrent refresh-token reuse races.
 	RevokeOAuthRefresh(hash string) (bool, error)
-	// RevokeRelayTokenHash revokes the namespace token an OAuth grant minted,
-	// addressed by hash because the raw token is never stored in the clear.
 	RevokeRelayTokenHash(namespace, hash string) error
-	// ExtendRelayTokenHash sets when that namespace token expires. It reports
-	// false, and changes nothing, when the token is already revoked or expired:
-	// a grant whose token is gone is over, and renewing must not revive it.
+	// ExtendRelayTokenHash moves expiry only for a live, non-disabled token.
 	ExtendRelayTokenHash(namespace, hash string, until time.Time) (bool, error)
 }
 
-// oauthAuthzRequest is one browser trip in flight: the client has asked, the
-// human has not yet answered. Held in memory with a 10-minute life, because a
-// request nobody answered in ten minutes is one the client has already retried.
 type oauthAuthzRequest struct {
 	id            string
 	clientID      string
@@ -134,8 +87,6 @@ type oauthAuthzRequest struct {
 	expires       time.Time
 }
 
-// oauthCode is an authorization code. Single use: redeeming deletes it, and a
-// second presentation finds nothing.
 type oauthCode struct {
 	clientID      string
 	redirectURI   string
@@ -145,9 +96,7 @@ type oauthCode struct {
 	expires       time.Time
 }
 
-// SetMCPOAuth turns on OAuth for the hosted MCP endpoint. seed is the same
-// WANCTL_MCP_SEED the MCP handler runs on — sharing it is what lets the MCP
-// side verify an access token with no lookup here.
+// SetMCPOAuth enables OAuth for the hosted MCP endpoint using the shared MCP seed.
 func (r *Relay) SetMCPOAuth(seed []byte, store OAuthStore) {
 	r.mcpSeed = append([]byte(nil), seed...)
 	r.oauthStore = store
@@ -159,10 +108,7 @@ func (r *Relay) oauthEnabled() bool {
 	return len(r.mcpSeed) > 0 && r.oauthStore != nil && r.admin != nil && publicOrigin() != ""
 }
 
-// publicOrigin is the relay's own https origin, from configuration rather than
-// from the request. Everything below is an identifier a client compares
-// byte-for-byte across three different endpoints, so a Host header deciding it
-// would let one poisoned request rewrite the issuer.
+// publicOrigin returns the configured relay origin (never derived from Host).
 func publicOrigin() string {
 	origin := strings.TrimRight(os.Getenv("WANCTL_PUBLIC_ORIGIN"), "/")
 	if origin == "" {
@@ -180,9 +126,6 @@ func portalOrigin() string {
 }
 
 func (r *Relay) registerOAuth(mux *http.ServeMux) {
-	// The well-known paths answer whether or not OAuth is configured: a 404
-	// tells a client "this server has no authorization server", which is the
-	// truth on a relay that never set a seed. The handlers check inside.
 	mux.HandleFunc("/.well-known/oauth-protected-resource", r.oauthProtectedResource)
 	mux.HandleFunc("/.well-known/oauth-protected-resource/", r.oauthProtectedResource)
 	mux.HandleFunc("/.well-known/oauth-authorization-server", r.oauthAuthorizationServer)
@@ -195,6 +138,36 @@ func (r *Relay) registerOAuth(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/oauth/deny", r.adminOAuthDeny)
 }
 
+func (r *Relay) requireOAuthPost(w http.ResponseWriter, req *http.Request) bool {
+	if !requireMethod(w, req, http.MethodPost) {
+		return false
+	}
+	if !r.oauthEnabled() {
+		http.NotFound(w, req)
+		return false
+	}
+	return true
+}
+
+func (r *Relay) requireAdminOAuth(w http.ResponseWriter, req *http.Request) bool {
+	if !r.adminOK(req) || !r.oauthEnabled() {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func (r *Relay) parseOAuthFormClient(w http.ResponseWriter, req *http.Request) (OAuthClient, bool) {
+	if !r.requireOAuthPost(w, req) {
+		return OAuthClient{}, false
+	}
+	if err := req.ParseForm(); err != nil {
+		oauthError(w, http.StatusBadRequest, "invalid_request", "body must be application/x-www-form-urlencoded")
+		return OAuthClient{}, false
+	}
+	return r.authenticateOAuthClient(w, req)
+}
+
 // --- discovery ---
 
 // MCPResourceURL is the resource identifier clients bind their tokens to.
@@ -205,9 +178,7 @@ func MCPResourceURL() string {
 	return ""
 }
 
-// validResource accepts the canonical resource and the /wanctl-mcp alias, so a
-// client that discovered the endpoint through the alias is not turned away for
-// echoing back the URL we gave it.
+// validResource accepts both /mcp and the /wanctl-mcp alias.
 func validResource(resource string) bool {
 	origin := publicOrigin()
 	if origin == "" {
@@ -249,9 +220,7 @@ func (r *Relay) oauthAuthorizationServer(w http.ResponseWriter, req *http.Reques
 }
 
 func (r *Relay) oauthMetadataOK(w http.ResponseWriter, req *http.Request) bool {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, req, http.MethodGet, http.MethodHead) {
 		return false
 	}
 	if !r.oauthEnabled() || portalOrigin() == "" {
@@ -262,24 +231,14 @@ func (r *Relay) oauthMetadataOK(w http.ResponseWriter, req *http.Request) bool {
 }
 
 func writeOAuthJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	// Discovery documents are read by clients that will cache them; a short
-	// cache is fine and keeps a connector's first call from hitting us four
-	// times for the same two documents.
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	json.NewEncoder(w).Encode(v)
+	writeJSON(w, v)
 }
 
 // --- dynamic client registration (RFC 7591) ---
 
 func (r *Relay) oauthRegister(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !r.oauthEnabled() {
-		http.NotFound(w, req)
+	if !r.requireOAuthPost(w, req) {
 		return
 	}
 	var body struct {
@@ -335,8 +294,7 @@ func (r *Relay) oauthRegister(w http.ResponseWriter, req *http.Request) {
 		secret = "wcs_" + randHex(32)
 		client.SecretHash = HashToken(secret)
 	}
-	// Charged only once the request would be stored: a malformed one costs the
-	// database nothing, and a client fixing its request should not lose budget.
+	// Charge budget only after validation passes.
 	if ok, wait := r.oauthRegistrations.take(clientip.Key(req), time.Now()); !ok {
 		w.Header().Set("Retry-After", retryAfter(wait))
 		oauthError(w, http.StatusTooManyRequests, "temporarily_unavailable",
@@ -350,8 +308,6 @@ func (r *Relay) oauthRegister(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if !stored {
-		// Room comes back as unused registrations age out or get used; an
-		// hour is a fair first guess and a client may retry sooner.
 		w.Header().Set("Retry-After", retryAfter(time.Hour))
 		oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
 			"this server is not accepting new client registrations right now; try again later")
@@ -377,9 +333,6 @@ func (r *Relay) oauthRegister(w http.ResponseWriter, req *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
-// oauthClientsInFlight names the clients with an authorization under way: a
-// request waiting on the consent page, or a code not yet redeemed. Cleaning up
-// unused registrations must not delete a client out from under its own login.
 func (r *Relay) oauthClientsInFlight() []string {
 	r.oauthMu.Lock()
 	defer r.oauthMu.Unlock()
@@ -394,8 +347,7 @@ func (r *Relay) oauthClientsInFlight() []string {
 	return ids
 }
 
-// registrationBudget counts registrations per client address in fixed windows.
-// The zero value is ready to use.
+// registrationBudget bounds registrations per client address in fixed windows.
 type registrationBudget struct {
 	mu      sync.Mutex
 	windows map[string]registrationWindow
@@ -406,8 +358,6 @@ type registrationWindow struct {
 	count int
 }
 
-// take spends one registration of key's budget. When it is spent, take
-// reports how long until it refills.
 func (b *registrationBudget) take(key string, now time.Time) (bool, time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -426,8 +376,6 @@ func (b *registrationBudget) take(key string, now time.Time) (bool, time.Duratio
 				}
 			}
 			if len(b.windows) >= oauthRegistrationClients {
-				// Every tracked address is still inside its window. Refusing
-				// the newcomer is what keeps this map bounded.
 				return false, time.Minute
 			}
 		}
@@ -441,15 +389,11 @@ func (b *registrationBudget) take(key string, now time.Time) (bool, time.Duratio
 	return true, 0
 }
 
-// retryAfter renders a wait as a Retry-After value in whole seconds, at least 1.
 func retryAfter(d time.Duration) string {
 	return strconv.Itoa(max(1, int((d+time.Second-1)/time.Second)))
 }
 
-// validRedirectURI allows https anywhere and http only on the loopback
-// interface, which is the one place a plaintext hop cannot be observed by a
-// network. A fragment is refused because the authorization response appends
-// its own query and a fragment would swallow it.
+// validRedirectURI allows https anywhere and http on loopback only, with no fragment.
 func validRedirectURI(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -472,16 +416,12 @@ func validRedirectURI(raw string) error {
 	}
 }
 
-// --- the portal's two internal calls ---
+// --- portal internal calls ---
 
-// adminOAuthAuthorizeRequest validates what the browser arrived carrying and
-// records it. It deliberately mints nothing: this is reached by a plain GET
-// navigation on the portal, and a GET that creates a credential is a GET an
-// attacker can cause (audit 2026-08-28, SEC-C-04, which is the same lesson
-// /admin/enroll/mint learned).
+// adminOAuthAuthorizeRequest validates and records a pending browser request
+// without minting any credential (reached via GET on the portal; SEC-C-04).
 func (r *Relay) adminOAuthAuthorizeRequest(w http.ResponseWriter, req *http.Request) {
-	if !r.adminOK(req) || !r.oauthEnabled() {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !r.requireAdminOAuth(w, req) {
 		return
 	}
 	var body struct {
@@ -501,10 +441,7 @@ func (r *Relay) adminOAuthAuthorizeRequest(w http.ResponseWriter, req *http.Requ
 		http.Error(w, "lookup client: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	// Everything below is refused in place rather than redirected. The spec is
-	// explicit that an unregistered client or an unregistered redirect_uri must
-	// never be bounced back to the URI it asked for — that is the open-redirect
-	// the registration step exists to close.
+	// Refuse unregistered client/redirect in place to prevent open redirects.
 	if !found {
 		oauthError(w, http.StatusBadRequest, "invalid_client", "unknown client_id; register first")
 		return
@@ -525,9 +462,6 @@ func (r *Relay) adminOAuthAuthorizeRequest(w http.ResponseWriter, req *http.Requ
 		oauthError(w, http.StatusBadRequest, "invalid_scope", "the only scope is "+oauthScope)
 		return
 	}
-	// RFC 8707: a client that names the resource must name this one. A client
-	// that names none is taken to mean this server, which is the only resource
-	// this authorization server serves.
 	if body.Resource != "" && !validResource(body.Resource) {
 		oauthError(w, http.StatusBadRequest, "invalid_target", "resource must be "+MCPResourceURL())
 		return
@@ -555,11 +489,8 @@ func (r *Relay) adminOAuthAuthorizeRequest(w http.ResponseWriter, req *http.Requ
 	})
 }
 
-// adminOAuthApprove is the only place an authorization code is born, and the
-// portal reaches it only from a CSRF-protected POST a signed-in human made.
 func (r *Relay) adminOAuthApprove(w http.ResponseWriter, req *http.Request) {
-	if !r.adminOK(req) || !r.oauthEnabled() {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !r.requireAdminOAuth(w, req) {
 		return
 	}
 	var body struct {
@@ -596,11 +527,8 @@ func (r *Relay) adminOAuthApprove(w http.ResponseWriter, req *http.Request) {
 	})})
 }
 
-// adminOAuthDeny answers the client the way the spec asks, so a refusal reads
-// as a decision rather than as a broken page.
 func (r *Relay) adminOAuthDeny(w http.ResponseWriter, req *http.Request) {
-	if !r.adminOK(req) || !r.oauthEnabled() {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !r.requireAdminOAuth(w, req) {
 		return
 	}
 	var body struct {
@@ -631,10 +559,6 @@ func (r *Relay) takeOAuthRequest(id string) (*oauthAuthzRequest, bool) {
 	return ar, true
 }
 
-// redirectWith appends the authorization response to the client's URI,
-// preserving any query the client already had there. state is omitted when the
-// client sent none rather than returned empty, because a client that echoes
-// what it gets would then compare "" against absent.
 func redirectWith(redirectURI string, params url.Values) string {
 	if params.Get("state") == "" {
 		params.Del("state")
@@ -679,20 +603,7 @@ func (r *Relay) purgeOAuthLocked() {
 // --- token endpoint ---
 
 func (r *Relay) oauthToken(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !r.oauthEnabled() {
-		http.NotFound(w, req)
-		return
-	}
-	if err := req.ParseForm(); err != nil {
-		oauthError(w, http.StatusBadRequest, "invalid_request", "body must be application/x-www-form-urlencoded")
-		return
-	}
-	client, ok := r.authenticateOAuthClient(w, req)
+	client, ok := r.parseOAuthFormClient(w, req)
 	if !ok {
 		return
 	}
@@ -707,9 +618,6 @@ func (r *Relay) oauthToken(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// authenticateOAuthClient accepts the client's id from the form and its secret
-// from either the form or HTTP Basic, which are the two methods the metadata
-// advertises alongside "none".
 func (r *Relay) authenticateOAuthClient(w http.ResponseWriter, req *http.Request) (OAuthClient, bool) {
 	id, secret := req.PostForm.Get("client_id"), req.PostForm.Get("client_secret")
 	if basicID, basicSecret, has := req.BasicAuth(); has {
@@ -748,9 +656,7 @@ func (r *Relay) oauthTokenFromCode(w http.ResponseWriter, req *http.Request, cli
 	r.purgeOAuthLocked()
 	c := r.oauthCodes[code]
 	if c != nil {
-		// Single use, and consumed before any check can fail: a code that was
-		// presented once must not survive to be presented again, whatever the
-		// outcome of the checks below.
+		// Single use: consume before any subsequent check can fail.
 		delete(r.oauthCodes, code)
 	}
 	r.oauthMu.Unlock()
@@ -774,8 +680,7 @@ func (r *Relay) oauthTokenFromCode(w http.ResponseWriter, req *http.Request, cli
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "code_verifier does not match code_challenge")
 		return
 	}
-	// The namespace token is minted here and nowhere earlier. A consent the
-	// client never redeemed therefore leaves no live credential behind.
+	// Mint the namespace token only on redemption so abandoned consents leave no credential.
 	token, err := r.admin.IssueToken(c.namespace, "oauth:"+client.Name, oauthTokenDays)
 	if err != nil {
 		http.Error(w, "issue token: "+err.Error(), http.StatusInternalServerError)
@@ -800,47 +705,26 @@ func (r *Relay) oauthTokenFromRefresh(w http.ResponseWriter, req *http.Request, 
 		return
 	}
 	claim, err := mcpauth.OpenGrant(r.mcpSeed, row.Grant, time.Now())
-	if err != nil {
-		// The seed rotated, which is the documented way to log every hosted
-		// session out at once. Say so as an auth failure, not a server error.
+	if err != nil || !r.ResolveOAuthToken(claim.Namespace, claim.Token) {
+		// Seed rotated, token revoked, or account disabled: refuse before rotating
+		// so re-enabling an account preserves its existing refresh chain.
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "this authorization is no longer valid; authorize again")
 		return
 	}
-	// A grant that no longer resolves (logged out, or its account disabled)
-	// is refused before rotating. Rotation would spend the refresh token, and
-	// an account that is enabled again should find its connectors where they
-	// were rather than asking for a new authorization.
-	if !r.ResolveOAuthToken(claim.Namespace, claim.Token) {
-		oauthError(w, http.StatusBadRequest, "invalid_grant", "this authorization is no longer valid; authorize again")
-		return
-	}
-	// Rotate: the presented token dies here whether or not the client ever
-	// receives the replacement, so a stolen refresh token is usable at most
-	// once and the theft shows up as the real client being logged out.
 	revoked, err := r.oauthStore.RevokeOAuthRefresh(row.Hash)
 	if err != nil {
 		http.Error(w, "rotate refresh token: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	if !revoked {
-		// Another request redeemed it between the lookup and here.
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is unknown, expired, revoked or issued to another client")
 		return
 	}
 	r.writeOAuthTokens(w, claim.Namespace, claim.Token, client.ID)
 }
 
-// writeOAuthTokens seals the pair and stores the replacement refresh row.
-//
-// The namespace token is what every access token carries: it is the grant's
-// real reach, to every device in the namespace. It therefore expires with the
-// refresh token issued here, and each refresh moves both forward together. A
-// connector in use never notices; one that stops refreshing leaves nothing
-// behind that works forever, where before its token outlived the chain that
-// justified it. (A token minted before this rule has no expiry until its
-// connector next refreshes.) A token that is already gone ends the chain: the
-// client is told to authorize again instead of being handed access tokens
-// that fail on their first use.
+// writeOAuthTokens aligns the namespace token's expiry with the new refresh
+// token, seals the access/grant envelopes, and stores the replacement row.
 func (r *Relay) writeOAuthTokens(w http.ResponseWriter, namespace, relayToken, clientID string) {
 	now := time.Now()
 	expires := now.Add(oauthRefreshTTL)
@@ -874,9 +758,7 @@ func (r *Relay) writeOAuthTokens(w http.ResponseWriter, namespace, relayToken, c
 		http.Error(w, "store refresh token: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSONNoStore(w, map[string]any{
 		"access_token":  access,
 		"token_type":    "Bearer",
 		"expires_in":    int(oauthAccessTTL.Seconds()),
@@ -888,25 +770,11 @@ func (r *Relay) writeOAuthTokens(w http.ResponseWriter, namespace, relayToken, c
 // --- revocation (RFC 7009) ---
 
 func (r *Relay) oauthRevoke(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !r.oauthEnabled() {
-		http.NotFound(w, req)
-		return
-	}
-	if err := req.ParseForm(); err != nil {
-		oauthError(w, http.StatusBadRequest, "invalid_request", "body must be application/x-www-form-urlencoded")
-		return
-	}
-	client, ok := r.authenticateOAuthClient(w, req)
+	client, ok := r.parseOAuthFormClient(w, req)
 	if !ok {
 		return
 	}
-	// RFC 7009 wants 200 for an unknown token too: the client's goal is "this
-	// token no longer works", and it already does not.
+	// RFC 7009 returns 200 even for unknown tokens.
 	if token := req.PostForm.Get("token"); token != "" {
 		if row, found, err := r.oauthStore.OAuthRefresh(HashToken(token)); err == nil && found && row.ClientID == client.ID {
 			r.revokeOAuthGrant(row)
@@ -915,9 +783,6 @@ func (r *Relay) oauthRevoke(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// revokeOAuthGrant takes down both halves: the refresh row, and the namespace
-// token the grant is standing on — otherwise a still-live access token would
-// keep working for up to an hour after the user revoked it.
 func (r *Relay) revokeOAuthGrant(row OAuthRefresh) {
 	_, _ = r.oauthStore.RevokeOAuthRefresh(row.Hash)
 	if claim, err := mcpauth.OpenGrant(r.mcpSeed, row.Grant, time.Now()); err == nil {
@@ -925,10 +790,7 @@ func (r *Relay) revokeOAuthGrant(row OAuthRefresh) {
 	}
 }
 
-// RevokeOAuthRelayToken revokes the namespace token behind a live MCP OAuth
-// session. It is what wanctl_logout calls on the OAuth path, where "log out"
-// has to mean something durable: the bearer is stateless, so the only way to
-// stop it is to stop the token it carries.
+// RevokeOAuthRelayToken revokes the namespace token backing a live MCP OAuth session.
 func (r *Relay) RevokeOAuthRelayToken(namespace, token string) error {
 	if r.oauthStore == nil {
 		return fmt.Errorf("oauth is not configured")
@@ -936,17 +798,12 @@ func (r *Relay) RevokeOAuthRelayToken(namespace, token string) error {
 	return r.oauthStore.RevokeRelayTokenHash(namespace, HashToken(token))
 }
 
-// ResolveOAuthToken reports whether a namespace token carried by an access
-// token is still live. The MCP endpoint asks this on every bearer request, so
-// a revoked grant stops working within one call rather than at the next hour.
+// ResolveOAuthToken reports whether the namespace token inside an access token is still live.
 func (r *Relay) ResolveOAuthToken(namespace, token string) bool {
 	ns, ok := r.ts.Resolve(token)
 	return ok && ns == namespace
 }
 
-// pkceMatches is the S256 check: the verifier the client kept private must
-// hash to the challenge it published when it started the trip. This is what
-// stops a stolen authorization code being redeemed by whoever stole it.
 func pkceMatches(challenge, verifier string) bool {
 	if len(verifier) < 43 || len(verifier) > 128 {
 		return false

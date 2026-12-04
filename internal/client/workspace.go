@@ -25,8 +25,7 @@ func ParseWorkspace(ref string) (WorkspaceRef, error) {
 	if _, err := hex.DecodeString(id[2:]); err != nil {
 		return WorkspaceRef{}, fmt.Errorf("invalid workspace ID")
 	}
-	parts := strings.Split(target, "/")
-	if parts[0] == "" || parts[1] == "" {
+	if _, _, ok := splitOwnerDevice(target); !ok {
 		return WorkspaceRef{}, fmt.Errorf("invalid workspace target")
 	}
 	return WorkspaceRef{target, id}, nil

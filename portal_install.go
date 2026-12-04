@@ -29,8 +29,7 @@ func checkPortalUpdate(p portalUpdateProbe, target string) error {
 	if p.apk(p.self) {
 		return errors.New("this copy is inside the Android app; use the app's update check")
 	}
-	cmp, _ := release.CompareVersions(target, p.version)
-	if cmp <= 0 {
+	if cmp, _ := release.CompareVersions(target, p.version); cmp <= 0 {
 		return errors.New("the requested version must be strictly newer than the running version; same versions and downgrades are refused")
 	}
 	if !p.writable(filepath.Dir(p.self)) {
@@ -48,21 +47,19 @@ type portalUpdater struct {
 }
 
 func configurePortalUpdate(a *agent.Agent, version string, restart func()) *portalUpdater {
-	self, pathErr := selfPath()
-	if real, err := filepath.EvalSymlinks(self); err == nil {
-		self = real
-	}
+	self, pathErr := resolvedSelfPath()
 	u := &portalUpdater{self: self}
 	original, statErr := os.Stat(self)
+	unchanged := func() bool {
+		if statErr != nil {
+			return true // Check reports path/permission failures.
+		}
+		now, err := os.Stat(self)
+		return err == nil && os.SameFile(original, now) && original.Size() == now.Size() && original.ModTime() == now.ModTime()
+	}
 	a.ConfigureInstall(agent.InstallHooks{
-		Version: version,
-		Unchanged: func() bool {
-			if statErr != nil {
-				return true
-			} // Check reports path/permission failures.
-			now, err := os.Stat(self)
-			return err == nil && os.SameFile(original, now) && original.Size() == now.Size() && original.ModTime() == now.ModTime()
-		},
+		Version:   version,
+		Unchanged: unchanged,
 		Check: func(current, target string) error {
 			if pathErr != nil {
 				return fmt.Errorf("cannot locate running binary: %w", pathErr)
@@ -96,13 +93,10 @@ func configurePortalUpdate(a *agent.Agent, version string, restart func()) *port
 				return "", err
 			}
 			stage("installing")
-			if now, err := os.Stat(self); statErr == nil && (err != nil || !os.SameFile(original, now) || original.Size() != now.Size() || original.ModTime() != now.ModTime()) {
+			if !unchanged() {
 				return "", agent.ErrRestartPending
 			}
-			if err := os.Chmod(got.path, 0755); err != nil {
-				return "", err
-			}
-			if err := replaceBinary(got.path, self); err != nil {
+			if err := installBinary(got.path, self); err != nil {
 				return "", err
 			}
 			u.updated.Store(true)

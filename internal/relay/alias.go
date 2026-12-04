@@ -23,8 +23,7 @@ type DeviceAlias struct {
 	Alias string `json:"alias"`
 }
 
-// DeviceAliasStore is optional so static-token relays keep their database-free
-// behavior. PGStore implements it when the admin database is configured.
+// DeviceAliasStore is optional so static-token relays stay database-free.
 type DeviceAliasStore interface {
 	SetDeviceAlias(namespace, device, alias string) (DeviceAlias, error)
 	ResolveDeviceTarget(namespace, target string) (string, bool)
@@ -42,10 +41,7 @@ func normalizeDeviceAlias(alias string) (string, error) {
 	return alias, nil
 }
 
-// cleanLabel reports whether s can stand for a device where people read and
-// type it: valid UTF-8, no '/', which separates a namespace from a device in a
-// target, and no control characters, which a terminal printing a peer list
-// would act on. Aliases and the names devices register with share the rule.
+// cleanLabel accepts valid UTF-8 with no '/' separator and no control characters.
 func cleanLabel(s string) bool {
 	if !utf8.ValidString(s) {
 		return false
@@ -58,10 +54,6 @@ func cleanLabel(s string) bool {
 	return true
 }
 
-// validDeviceName reports whether a device may register under name: a clean
-// label of at most the 255 bytes a name has always been allowed. A name that is
-// not is refused rather than cleaned up, so what a device calls itself is never
-// silently different from what the relay shows.
 func validDeviceName(name string) bool {
 	return name != "" && len(name) <= 255 && cleanLabel(name)
 }
@@ -71,57 +63,38 @@ func (p *PGStore) SetDeviceAlias(namespace, device, alias string) (DeviceAlias, 
 	if err != nil {
 		return DeviceAlias{}, err
 	}
+	var row *sql.Row
 	if alias == "" {
-		var out DeviceAlias
-		err := p.db.QueryRow(
+		row = p.db.QueryRow(
 			`UPDATE devices SET alias = NULL
 			  WHERE owner_namespace = $1 AND device_id = $2
-			  RETURNING device_id, COALESCE(alias,'')`, namespace, device,
-		).Scan(&out.Name, &out.Alias)
-		if errors.Is(err, sql.ErrNoRows) {
-			return DeviceAlias{}, ErrDeviceNotFound
-		}
-		return out, err
+			  RETURNING device_id, COALESCE(alias,'')`, namespace, device)
+	} else {
+		row = p.db.QueryRow(
+			`UPDATE devices SET alias = $3
+			  WHERE owner_namespace = $1 AND device_id = $2
+			  RETURNING device_id, alias`, namespace, device, alias)
 	}
-
 	var out DeviceAlias
-	err = p.db.QueryRow(
-		`UPDATE devices SET alias = $3
-		  WHERE owner_namespace = $1 AND device_id = $2
-		  RETURNING device_id, alias`, namespace, device, alias,
-	).Scan(&out.Name, &out.Alias)
+	err = row.Scan(&out.Name, &out.Alias)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DeviceAlias{}, ErrDeviceNotFound
 	}
 	return out, err
 }
 
-// ResolveDeviceTarget implements the legacy store interface. Strict callers
-// use ResolveDeviceTargetStrict to distinguish an ambiguous label from failure.
 func (p *PGStore) ResolveDeviceTarget(namespace, target string) (string, bool) {
 	id, err := p.ResolveDeviceTargetStrict(namespace, target)
 	return id, err == nil
 }
 
-// ResolveDeviceTargetStrict prefers the immutable route, then a unique name or
-// alias. Include offline devices so a name does not silently change meaning.
+// ResolveDeviceTargetStrict prefers the immutable device_id, then a unique
+// display name or case-insensitive alias (including offline devices).
 func (p *PGStore) ResolveDeviceTargetStrict(namespace, target string) (string, error) {
-	rows, err := p.db.Query(`SELECT device_id FROM devices WHERE owner_namespace=$1
+	matches, err := scanRows(p.db, scanString, `SELECT device_id FROM devices WHERE owner_namespace=$1
  AND (device_id=$2 OR display_name=$2 OR lower(alias)=lower($2))
  ORDER BY CASE WHEN device_id=$2 THEN 0 ELSE 1 END`, namespace, target)
 	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-	var matches []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return "", err
-		}
-		matches = append(matches, id)
-	}
-	if err := rows.Err(); err != nil {
 		return "", err
 	}
 	if len(matches) > 0 && matches[0] == target && transport.ValidDeviceID(target) {
@@ -137,20 +110,17 @@ func (p *PGStore) ResolveDeviceTargetStrict(namespace, target string) (string, e
 }
 
 func (p *PGStore) ListDeviceAliases(namespace string) (map[string]string, error) {
-	rows, err := p.db.Query(
-		`SELECT device_id, COALESCE(alias, NULLIF(display_name,''), device_id) FROM devices
+	pairs, err := scanRows(p.db, func(r rowScanner) (DeviceAlias, error) {
+		var a DeviceAlias
+		return a, r.Scan(&a.Name, &a.Alias)
+	}, `SELECT device_id, COALESCE(alias, NULLIF(display_name,''), device_id) FROM devices
 		  WHERE owner_namespace = $1`, namespace)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var name, alias string
-		if err := rows.Scan(&name, &alias); err != nil {
-			return nil, err
-		}
-		out[name] = alias
+	out := make(map[string]string, len(pairs))
+	for _, a := range pairs {
+		out[a.Name] = a.Alias
 	}
-	return out, rows.Err()
+	return out, nil
 }

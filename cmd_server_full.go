@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -28,13 +27,18 @@ import (
 	"wanctl/internal/webfetch"
 )
 
-func cmdRelay(args []string) error {
-	fs := withHelp(flag.NewFlagSet("relay", flag.ExitOnError))
-	addr := fs.String("addr", ":8080", "listen address")
-	fs.Parse(args)
+func initServerLogs() *serverlog.Buffer {
 	logs := serverlog.NewDefault()
 	log.SetOutput(io.MultiWriter(os.Stderr, logs))
 	log.SetFlags(log.LstdFlags)
+	return logs
+}
+
+func cmdRelay(args []string) error {
+	fs := exitFlagSet("relay")
+	addr := fs.String("addr", ":8080", "listen address")
+	fs.Parse(args)
+	logs := initServerLogs()
 
 	adminSecret := os.Getenv("WANCTL_ADMIN_SECRET")
 	if err := validateAdminSecret(adminSecret); err != nil {
@@ -62,11 +66,10 @@ func cmdRelay(args []string) error {
 			stores = append(stores, relay.EnvTokenStore(spec))
 		}
 		if upstream != "" {
-			sec := adminSecret
-			if sec == "" {
+			if adminSecret == "" {
 				return fmt.Errorf("WANCTL_UPSTREAM_RELAY needs WANCTL_ADMIN_SECRET (shared with the upstream relay)")
 			}
-			stores = append(stores, relay.NewUpstreamTokenStore(strings.TrimRight(upstream, "/"), sec))
+			stores = append(stores, relay.NewUpstreamTokenStore(strings.TrimRight(upstream, "/"), adminSecret))
 		}
 		if len(stores) == 0 {
 			return fmt.Errorf("set DATABASE_URL (postgres), WANCTL_TOKENS=\"token:namespace,...\", or WANCTL_UPSTREAM_RELAY")
@@ -78,10 +81,7 @@ func cmdRelay(args []string) error {
 			log.Print("wanctl relay: token store = env (WANCTL_TOKENS)")
 		}
 	}
-	// The admin secret gates /admin/* (portal access + satellite-relay token
-	// resolution). Set it regardless of the token-store backend: a satellite
-	// relay may itself be asked to resolve for another one, and the resolve
-	// endpoint only needs the token store.
+	// Enable /admin/* regardless of token-store backend so satellite relays can resolve tokens too.
 	if adminSecret != "" {
 		r.SetAdminSecret(adminSecret)
 		log.Print("wanctl relay: admin API enabled (secret-gated)")
@@ -95,11 +95,6 @@ func cmdRelay(args []string) error {
 		if err != nil {
 			return fmt.Errorf("WANCTL_MCP_SEED must be hex-encoded: %w", err)
 		}
-		// The hosted endpoint authenticates with OAuth only (v0.19.0, ADR 0008),
-		// and OAuth needs three things: somewhere durable to keep clients and
-		// refresh tokens, a public origin to publish as the issuer, and a portal
-		// to host the consent page. Without all three nobody could get in, so
-		// /mcp says why instead of serving sessions no one can use.
 		missing := ""
 		switch {
 		case pgStore == nil:
@@ -130,9 +125,6 @@ func cmdRelay(args []string) error {
 				return fmt.Errorf("mcp handler: %w", err)
 			}
 			r.SetMCPHandler(h)
-			// The MCP server keeps its pinned device identities in this process's
-			// memory. Unbinding a device has to reach them, the same way it reaches
-			// the portal's own store (ADR 0002).
 			r.SetPinForgetter(mcppkg.ForgetPinnedDevice)
 			log.Print("wanctl relay: MCP server enabled at /mcp (alias /wanctl-mcp, Streamable HTTP, OAuth; authorize on the portal, tokens at /oauth/token)")
 		}
@@ -146,10 +138,7 @@ func cmdRelay(args []string) error {
 			return fmt.Errorf("WANCTL_WEBFETCH_SEED must be hex-encoded")
 		}
 		publicOrigin := os.Getenv("WANCTL_PUBLIC_ORIGIN")
-		relayURL := os.Getenv("WANCTL_WEBFETCH_RELAY_URL")
-		if relayURL == "" {
-			relayURL = publicOrigin
-		}
+		relayURL := orDefault(os.Getenv("WANCTL_WEBFETCH_RELAY_URL"), publicOrigin)
 		h, err := webfetch.New(webfetch.Config{
 			Store: pgStore, Jobs: pgStore, Seed: seed,
 			PublicOrigin: publicOrigin, RelayURL: relayURL,
@@ -167,12 +156,10 @@ func cmdRelay(args []string) error {
 }
 
 func cmdPortal(args []string) error {
-	fs := withHelp(flag.NewFlagSet("portal", flag.ExitOnError))
+	fs := exitFlagSet("portal")
 	addr := fs.String("addr", ":8080", "listen address")
 	fs.Parse(args)
-	logs := serverlog.NewDefault()
-	log.SetOutput(io.MultiWriter(os.Stderr, logs))
-	log.SetFlags(log.LstdFlags)
+	logs := initServerLogs()
 	id, err := transport.LoadOrCreateIdentity()
 	if err != nil {
 		return err
@@ -184,9 +171,6 @@ func cmdPortal(args []string) error {
 	ghClientID := os.Getenv("WANCTL_GITHUB_CLIENT_ID")
 	sessionSecret := os.Getenv("WANCTL_SESSION_SECRET")
 	if ghClientID != "" {
-		// The two login modes must not coexist: with OAuth active the identity
-		// header is ignored, and a deployment that sets both is confused about
-		// which proxy it trusts.
 		if os.Getenv("PORTAL_USER_HEADER") != "" {
 			return fmt.Errorf("set either WANCTL_GITHUB_CLIENT_ID (OAuth login) or PORTAL_USER_HEADER (trusted proxy), not both")
 		}
@@ -202,15 +186,14 @@ func cmdPortal(args []string) error {
 		return err
 	}
 	p := portal.New(portal.Config{
-		SMTPAddr:        os.Getenv("WANCTL_SMTP_ADDR"),
-		SMTPUser:        os.Getenv("WANCTL_SMTP_USER"),
-		SMTPPassword:    os.Getenv("WANCTL_SMTP_PASSWORD"),
-		MailFrom:        os.Getenv("WANCTL_MAIL_FROM"),
-		GitHubTransport: githubTransport,
-		RelayAdminURL:   os.Getenv("RELAY_ADMIN_URL"),
-		AdminSecret:     os.Getenv("WANCTL_ADMIN_SECRET"),
-		UserHeader:      os.Getenv("PORTAL_USER_HEADER"),
-
+		SMTPAddr:           os.Getenv("WANCTL_SMTP_ADDR"),
+		SMTPUser:           os.Getenv("WANCTL_SMTP_USER"),
+		SMTPPassword:       os.Getenv("WANCTL_SMTP_PASSWORD"),
+		MailFrom:           os.Getenv("WANCTL_MAIL_FROM"),
+		GitHubTransport:    githubTransport,
+		RelayAdminURL:      os.Getenv("RELAY_ADMIN_URL"),
+		AdminSecret:        os.Getenv("WANCTL_ADMIN_SECRET"),
+		UserHeader:         os.Getenv("PORTAL_USER_HEADER"),
 		GitHubClientID:     ghClientID,
 		GitHubClientSecret: os.Getenv("WANCTL_GITHUB_CLIENT_SECRET"),
 		SessionSecret:      sessionSecret,
@@ -218,7 +201,7 @@ func cmdPortal(args []string) error {
 		GitHubAPIBase:      os.Getenv("WANCTL_GITHUB_API_BASE"),
 		RelayDialURL:       config.EnvOr("WANCTL_RELAY", config.DefaultRelay),
 		PortalToken:        os.Getenv("WANCTL_PORTAL_TOKEN"),
-		Transport:          envOr("WANCTL_TRANSPORT", "http"),
+		Transport:          config.EnvOr("WANCTL_TRANSPORT", "http"),
 		Identity:           id,
 		Known:              known,
 		PublicOrigin:       os.Getenv("PORTAL_PUBLIC_ORIGIN"),
@@ -229,7 +212,7 @@ func cmdPortal(args []string) error {
 	defer stop()
 	p.Start(ctx)
 	defer p.Close()
-	loginMode := "header " + strconv.Quote(envOr("PORTAL_USER_HEADER", "X-Auth-Request-Email"))
+	loginMode := "header " + strconv.Quote(config.EnvOr("PORTAL_USER_HEADER", "X-Auth-Request-Email"))
 	if ghClientID != "" {
 		loginMode = "github oauth (client " + ghClientID + ")"
 	}

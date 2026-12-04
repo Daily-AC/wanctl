@@ -15,23 +15,12 @@ import (
 	"wanctl/internal/config"
 )
 
-// cmdConfig shows or edits the persisted endpoint settings. Precedence at use
-// time: command-line flag > environment variable > this config > build default.
+// cmdConfig shows or edits persisted settings (flag > env > config > build default).
 func cmdConfig(args []string) error {
-	if len(args) == 0 {
-		return configShow()
-	}
-	switch args[0] {
-	case "set":
-		return configSet(args[1:])
-	case "unset":
-		return configUnset(args[1:])
-	case "-h", "--help", "help":
-		fmt.Println(configHelp)
-		return nil
-	default:
-		return fmt.Errorf("unknown subcommand %q\n%s", args[0], configHelp)
-	}
+	return dispatchSubcmd(args, configHelp, configShow, map[string]func([]string) error{
+		"set":   configSet,
+		"unset": configUnset,
+	})
 }
 
 const configHelp = `wanctl config                      查看生效配置与来源
@@ -86,8 +75,7 @@ func configSet(args []string) error {
 		}
 		pending = append(pending, kv{k, v})
 	}
-	// Validate everything before writing anything, so a bad pair can't leave a
-	// half-applied config.
+	// Validate every pair before writing so a bad entry never leaves partial state.
 	for _, p := range pending {
 		if err := config.SaveSetting(p.k, p.v); err != nil {
 			return err
@@ -114,11 +102,9 @@ func configUnset(args []string) error {
 	return nil
 }
 
-// validateSetting rejects values that would fail at first use. relay accepts
-// ws(s) as well as http(s): device units dial wss:// relays directly.
 func validateSetting(key, value string) error {
 	switch key {
-	case "relay", "portal":
+	case "relay", "portal", "release_base":
 		u, err := url.Parse(value)
 		if err != nil || u.Host == "" {
 			return fmt.Errorf("%s: %q is not a URL", key, value)
@@ -133,27 +119,12 @@ func validateSetting(key, value string) error {
 			return fmt.Errorf("%s: scheme %q not supported (want %s)", key, u.Scheme, schemes)
 		}
 		return nil
-	case "release_base":
-		// Where `wanctl update` fetches signed artifacts from. Only http(s):
-		// the download code speaks nothing else, and the installers refuse
-		// anything but https outright.
-		u, err := url.Parse(value)
-		if err != nil || u.Host == "" {
-			return fmt.Errorf("release_base: %q is not a URL", value)
-		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return fmt.Errorf("release_base: scheme %q not supported (want http/https)", u.Scheme)
-		}
-		return nil
 	case "transport":
 		if value != "ws" && value != "http" {
 			return fmt.Errorf("transport: want ws or http, got %q", value)
 		}
 		return nil
 	case "auto_update":
-		// Whether a running agent replaces its own binary with a newer signed
-		// release. Two words only: a third state would be an interval or a
-		// channel, and this feature deliberately has neither.
 		if value != "on" && value != "off" {
 			return fmt.Errorf("auto_update: want on or off, got %q", value)
 		}
@@ -163,8 +134,6 @@ func validateSetting(key, value string) error {
 	}
 }
 
-// warnEnvShadow points out when an environment variable will keep overriding
-// what was just saved — otherwise `config set` looks ignored.
 func warnEnvShadow(pending []kv) {
 	envKey := map[string]string{
 		"relay": "WANCTL_RELAY", "portal": "WANCTL_PORTAL",
@@ -178,18 +147,12 @@ func warnEnvShadow(pending []kv) {
 	}
 }
 
-// ensureEndpointsConfigured makes sure relay and portal resolve before an
-// enroll/login flow needs them. On a terminal it asks once and persists the
-// answers; anywhere else it fails with the exact command to run, because a
-// hidden prompt would hang scripts and AI-driven shells.
+// ensureEndpointsConfigured ensures relay and portal resolve before enroll/login,
+// discovering relay from portal when possible or prompting on an interactive TTY.
 func ensureEndpointsConfigured() error {
 	_, relayErr := config.Relay()
 	portal, portalErr := config.Portal()
 	if relayErr != nil && portalErr == nil {
-		// Half configured, and the half we have can name the other: the
-		// portal publishes its relay. This is the only path on Android, where
-		// the enrollment dialog collects a portal and nothing can collect a
-		// relay (GitHub issue #3); on a desktop it just saves a question.
 		if err := discoverRelayFromPortal(portal); err != nil {
 			if runtime.GOOS == "android" {
 				return err
@@ -203,8 +166,6 @@ func ensureEndpointsConfigured() error {
 		return nil
 	}
 	if runtime.GOOS == "android" {
-		// There is no shell to run the command in; the app's dialog is the
-		// only place a portal can be typed.
 		return fmt.Errorf("还没配置门户地址：在登录对话框里填写门户地址后重试")
 	}
 	if !stdioIsTerminal() || promptSuppressed() {
@@ -212,8 +173,6 @@ func ensureEndpointsConfigured() error {
 	}
 	in := bufio.NewReader(os.Stdin)
 	if relayErr != nil {
-		// The first-run question settles the portal too when the hosted
-		// instance is chosen, so it runs before the portal is asked about.
 		if err := askInstance(in, os.Stdout); err != nil {
 			return err
 		}
@@ -234,9 +193,6 @@ func ensureEndpointsConfigured() error {
 	return nil
 }
 
-// discoverRelayFromPortal asks the portal for its relay and persists it as
-// the `relay` setting, so every later command — including the agent the app
-// starts next — finds it in the config file without being told again.
 func discoverRelayFromPortal(portal string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -248,14 +204,11 @@ func discoverRelayFromPortal(portal string) error {
 		return err
 	}
 	fmt.Printf("✓ 从门户发现中继 %s，已保存\n", inst.Relay)
-	// The transport is only persisted when the portal named one and nothing
-	// local already decided it; the build default is otherwise good enough
-	// and a stored value would shadow a later change of that default.
-	if inst.Transport != "" && config.StoredSetting("transport") == "" && os.Getenv("WANCTL_TRANSPORT") == "" {
-		if inst.Transport != config.DefaultTransport {
-			if err := config.SaveSetting("transport", inst.Transport); err != nil {
-				return err
-			}
+	// Persist transport only if non-default and not already overridden locally.
+	if inst.Transport != "" && inst.Transport != config.DefaultTransport &&
+		config.StoredSetting("transport") == "" && os.Getenv("WANCTL_TRANSPORT") == "" {
+		if err := config.SaveSetting("transport", inst.Transport); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -7,25 +7,10 @@ import (
 	"net/url"
 )
 
-// The three pages a visitor can meet before the app itself: sign in, waiting
-// for an invite, and authorizing a device. They are ordinary files under web/
-// rather than Go string constants, for two reasons:
-//
-//   - tools/portalpreview can then serve the same bytes the server does. The
-//     constants had to be re-derived by a throwaway script that re-implemented
-//     the format verbs, and a preview that re-derives its subject is a preview
-//     that can disagree with it.
-//   - html/template escapes by context, so the one value that comes from
-//     outside (a GitHub login) cannot end up interpreted as markup. The
-//     constants were fmt.Fprintf with a hand-rolled escaper.
-//
-// All three share /assets/app.css and /assets/auth.js with the app. That is
-// what handleAsset's deliberate lack of authentication is for.
 var pages = template.Must(template.ParseFS(assets, "web/login.html", "web/pending.html", "web/email.html", "web/email-confirm.html", "web/enroll.html", "web/delegation.html", "web/delegation-error.html", "web/webfetch-connect.html", "web/webfetch-help.html", "web/oauth.html"))
 
-// render writes one of those pages. It buffers first: a template that fails
-// halfway would otherwise have already sent 200 plus half a page, which reads
-// to the visitor as a broken product rather than as a server error.
+// render buffers the rendered template before writing so mid-template errors
+// return 500 instead of truncated 200 HTML.
 func (s *Server) render(w http.ResponseWriter, name string, data map[string]any) {
 	s.renderStatus(w, http.StatusOK, name, data)
 }
@@ -45,18 +30,12 @@ func (s *Server) renderStatus(w http.ResponseWriter, status int, name string, da
 	w.Write(buf.Bytes())
 }
 
-// publicHost is the instance as the visitor's address bar shows it, port and
-// all. The sign-in page prints it because "which wanctl am I about to hand my
-// GitHub identity to" is the question that page exists to answer.
 func (s *Server) publicHost(r *http.Request) string {
-	if u, err := url.Parse(s.requestOrigin(r)); err == nil && u.Host != "" {
-		return u.Host
-	}
-	return r.Host
+	return urlHost(s.requestOrigin(r), r.Host)
 }
 
-// Only a fixed app destination is allowed, never a caller-supplied redirect.
-// The nonce binds a returned enrollment code to a login initiated on that phone.
+// validMobileState checks the UUID nonce binding a returned enrollment code to
+// a login initiated on that phone (fixed wanctl://enroll scheme only).
 func validMobileState(state string) bool {
 	if len(state) != 36 {
 		return false
@@ -80,6 +59,5 @@ func mobileReturnURL(state, code string) template.URL {
 		return ""
 	}
 	q := url.Values{"state": {state}, "code": {code}}
-	// Safe by construction: fixed scheme/host, query escaped separately.
 	return template.URL("wanctl://enroll?" + q.Encode())
 }

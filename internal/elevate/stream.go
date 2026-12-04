@@ -26,21 +26,20 @@ type streamChannel interface {
 }
 
 func (m *Manager) Stream(ctx context.Context, via Kind, command, cwd string) (Stream, error) {
-	c, _, err := m.Select(ctx, via)
-	if err != nil {
-		return nil, err
-	}
-	return m.openStream(ctx, c, command, cwd, false)
+	return m.selectStream(ctx, via, command, cwd, false)
 }
 
 // ShellStream explicitly requests uid 2000, including on a rooted device.
-// A selected channel that cannot provide this identity fails without fallback.
 func (m *Manager) ShellStream(ctx context.Context, via Kind, command, cwd string) (Stream, error) {
+	return m.selectStream(ctx, via, command, cwd, true)
+}
+
+func (m *Manager) selectStream(ctx context.Context, via Kind, command, cwd string, shell bool) (Stream, error) {
 	c, _, err := m.Select(ctx, via)
 	if err != nil {
 		return nil, err
 	}
-	return m.openStream(ctx, c, command, cwd, true)
+	return m.openStream(ctx, c, command, cwd, shell)
 }
 
 // Stream transport failures replace stale availability in the same status
@@ -120,10 +119,7 @@ func (a *ADB) Stream(ctx context.Context, command, cwd string) (Stream, error) {
 		conn.Close()
 		return nil, fmt.Errorf("adb connection does not support shell_v2 streams")
 	}
-	if cwd != "" {
-		command = "cd " + quotePOSIX(cwd) + " && " + command
-	}
-	return opener.Stream(ctx, command)
+	return opener.Stream(ctx, cmdWithCwd(command, cwd))
 }
 
 func (s *Su) Stream(ctx context.Context, command, cwd string) (Stream, error) {
@@ -133,30 +129,10 @@ func (s *Su) ShellStream(ctx context.Context, command, cwd string) (Stream, erro
 	return s.stream(ctx, command, cwd, true)
 }
 func (s *Su) stream(ctx context.Context, command, cwd string, shellUser bool) (Stream, error) {
-	s.mu.Lock()
-	form := s.form
-	s.mu.Unlock()
-	path := s.find()
-	if path == "" {
-		return nil, fmt.Errorf("no su binary found")
+	cmd, err := s.buildCmd(ctx, s.currentForm(), shellUser, command, cwd)
+	if err != nil {
+		return nil, err
 	}
-	shell := s.shell
-	if shell == "" {
-		shell = "/system/bin/sh"
-	}
-	user := "root"
-	if shellUser {
-		user = "shell"
-	}
-	argv := []string{"-c", command}
-	if shellUser {
-		argv = []string{user, "-c", command}
-	}
-	if form == suFormUserSh {
-		argv = []string{user, shell, "-c", command}
-	}
-	cmd := exec.CommandContext(ctx, path, argv...)
-	cmd.Dir = cwd
 	return startProcessStream(ctx, cmd)
 }
 

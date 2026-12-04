@@ -10,8 +10,6 @@ import (
 	"strings"
 )
 
-// managedRestartGOOS is a variable so launchd recovery decisions can be
-// exercised on a non-macOS test host without invoking the real service manager.
 var managedRestartGOOS = runtime.GOOS
 
 type launchdSnapshot struct {
@@ -38,9 +36,8 @@ func launchdUserDomain() (string, error) {
 	return "gui/" + u.Uid, nil
 }
 
-// inspectLaunchd reads both launchctl's live record and the plist that owns
-// it. The two sources are deliberately checked together: a stale or unrelated
-// launchd label must never cause an update to boot out a user's service.
+// inspectLaunchd cross-checks launchctl's live record with the plist so updates
+// never boot out an unrelated service.
 func inspectLaunchd() launchdSnapshot {
 	s := launchdSnapshot{label: macLabel}
 	s.domain, _ = launchdUserDomain()
@@ -50,8 +47,7 @@ func inspectLaunchd() launchdSnapshot {
 			s.plistExists = true
 			if raw, err := os.ReadFile(s.plistPath); err == nil {
 				p := parseLaunchdPlist(raw)
-				s.plistLabel, s.programPath = p.label, p.programPath
-				s.label = p.label
+				s.plistLabel, s.programPath, s.label = p.label, p.programPath, p.label
 			}
 		}
 	}
@@ -106,8 +102,6 @@ func parseLaunchdPlist(raw []byte) launchdPlistFields {
 					out.label = v
 				}
 				key = ""
-			case "dict":
-				// Nothing to do; keys and values are handled above.
 			}
 		case xml.EndElement:
 			if t.Name.Local == "array" {
@@ -175,17 +169,10 @@ func launchdRecoveryEligible(s launchdSnapshot, self string) bool {
 }
 
 func launchdDiagnostic(s launchdSnapshot) string {
-	state, exit, props := s.state, s.lastExit, s.properties
-	if state == "" {
-		state = "<unknown>"
-	}
-	if exit == "" {
-		exit = "<unknown>"
-	}
-	if props == "" {
-		props = "<unknown>"
-	}
-	return fmt.Sprintf("launchctl print: state=%s; last exit code=%s; properties=%s", state, exit, props)
+	return fmt.Sprintf("launchctl print: state=%s; last exit code=%s; properties=%s",
+		orDefault(s.state, "<unknown>"),
+		orDefault(s.lastExit, "<unknown>"),
+		orDefault(s.properties, "<unknown>"))
 }
 
 func launchdRecoveryCommand(s launchdSnapshot) string {
@@ -195,9 +182,7 @@ func launchdRecoveryCommand(s launchdSnapshot) string {
 	return fmt.Sprintf("launchctl bootout %s/%s && launchctl bootstrap %s %s", s.domain, macLabel, s.domain, s.plistPath)
 }
 
-// recoverLaunchd performs exactly one bootout/bootstrap pair. A failed
-// bootout is terminal: bootstrap must never be attempted against an unknown
-// service state.
+// recoverLaunchd performs one bootout/bootstrap pair; a failed bootout aborts before bootstrap.
 func recoverLaunchd(s launchdSnapshot) error {
 	if _, err := launchctlRun("bootout", s.domain+"/"+macLabel); err != nil {
 		return fmt.Errorf("launchctl bootout: %w", err)

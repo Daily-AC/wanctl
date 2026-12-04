@@ -2,12 +2,8 @@ package portal
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
 	"sort"
@@ -21,36 +17,17 @@ import (
 )
 
 const (
-	larkReconcileInterval = 30 * time.Second
-	larkApprovalWait      = 180 * time.Second
-	larkPairingWait       = 5 * time.Minute
-	larkRetryMin          = time.Second
-	larkRetryMax          = 30 * time.Second
-	larkHealthErrorRunes  = 512
-	// A failed dial still retries at the bounded backoff, but each device gets at
-	// most one follow-up log line per window after its immediate first failure.
-	// This replaces the older count-based throttle, which was unbounded over
-	// unbounded time and is how one unregistered device reached 17700 attempts.
+	larkHealthErrorRunes = 512
+	// Rate-limit follow-up dial failure logs per device by elapsed time after
+	// logging the immediate first failure.
 	larkDialLogInterval = time.Hour
 )
 
-// cardSender is the complete outbound Feishu surface used by the orchestrator.
+// cardSender is the outbound Feishu surface used by the orchestrator.
 type cardSender interface {
 	SendCard(ctx context.Context, email string, card any) (messageID, chatID string, err error)
 	UpdateCard(ctx context.Context, messageID string, card any) error
 }
-
-// deviceSession is deliberately limited to the resident-session operations the
-// Feishu workflow needs. *deviceConn satisfies it directly.
-type deviceSession interface {
-	subscribe() (<-chan console.State, func())
-	decide(id, verdict, approver string) error
-	pairDecide(fp, verdict string) error
-	setApprovalTimeout(sec int) (int, error)
-}
-
-type sessionForFunc func(ctx context.Context, ns, device string) (deviceSession, error)
-type adminRequestFunc func(method, path string, query url.Values, body any) (*http.Response, error)
 
 type larkSupervisor struct {
 	sender       cardSender
@@ -115,23 +92,17 @@ type larkDeliveryHealth struct {
 }
 
 type larkWatcher struct {
+	watchHandle
 	sup    *larkSupervisor
 	ns     string
 	device string
 
 	mu     sync.RWMutex
 	config deviceLarkApproval
-	cancel context.CancelFunc
-	done   chan struct{}
 }
 
-// larkWatcherStopped is the internal record of a watcher that gave up on a
-// permanent error. It is deliberately separate from larkDeliveryHealth: that one
-// is the outward-facing record of the last delivery attempt and is serialized to
-// clients, whereas this one exists so reconcile can tell "stopped on purpose,
-// leave it stopped" from "not running yet", and holds the config snapshot that
-// decides when a stop is no longer valid. The user-visible consequence of a stop
-// is published through larkDeliveryHealth, not from here.
+// larkWatcherStopped records a watcher stopped on a permanent dial error so
+// reconcile leaves it stopped until its config or device registration changes.
 type larkWatcherStopped struct {
 	StopReason string
 	StoppedAt  time.Time
@@ -168,9 +139,9 @@ func newLarkSupervisor(s *Server, sender cardSender, grants *lark.Grants) *larkS
 		adminReq:       s.adminReq,
 		portalOrigin:   s.publicOrigin,
 		logf:           log.Printf,
-		reconcileEvery: larkReconcileInterval,
-		retryMin:       larkRetryMin,
-		retryMax:       larkRetryMax,
+		reconcileEvery: approvalReconcileInterval,
+		retryMin:       approvalRetryMin,
+		retryMax:       approvalRetryMax,
 		now:            time.Now,
 		waitRetryFn:    waitContext,
 		watchers:       make(map[string]*larkWatcher),
@@ -182,10 +153,8 @@ func newLarkSupervisor(s *Server, sender cardSender, grants *lark.Grants) *larkS
 	}
 }
 
-// Start runs the resident approval workflows: the approval phone whenever the
-// console dialer is configured, and Feishu when both wanctl-scoped credentials
-// are present. Missing credentials and an untagged binary are deployment
-// choices, not reasons for the portal's existing HTTP surface to fail.
+// Start runs the resident approval workflows: approval phone whenever the
+// console dialer is configured, and Feishu when both app credentials are set.
 func (s *Server) Start(parent context.Context) {
 	s.larkMu.Lock()
 	if s.larkStarted {
@@ -193,8 +162,6 @@ func (s *Server) Start(parent context.Context) {
 		return
 	}
 	s.larkStarted = true
-	// The approval phone needs no credentials of its own, only the console
-	// dialer every device page already uses.
 	if s.dialer != nil && s.phone == nil {
 		s.phone = newPhoneSupervisor(s)
 		s.phone.start(parent)
@@ -208,8 +175,7 @@ func (s *Server) Start(parent context.Context) {
 	}
 
 	ctx, cancel := context.WithCancel(parent)
-	sender := lark.NewClient(appID, appSecret)
-	supervisor := newLarkSupervisor(s, sender, lark.NewGrants())
+	supervisor := newLarkSupervisor(s, lark.NewClient(appID, appSecret), lark.NewGrants())
 	runtime := &larkRuntime{cancel: cancel, supervisor: supervisor}
 	consumer, consumerErr := lark.NewConsumer(appID, appSecret, supervisor.actionHandler)
 	supervisor.start(ctx)
@@ -231,14 +197,11 @@ func (s *Server) Start(parent context.Context) {
 	}()
 }
 
-// Close stops every Feishu goroutine and closes pooled console sessions. It is
-// safe to call when Feishu was disabled or after the parent context was canceled.
+// Close stops resident approval goroutines and closes pooled console sessions.
 func (s *Server) Close() {
 	s.larkMu.Lock()
-	runtime := s.larkRuntime
-	s.larkRuntime = nil
-	phone := s.phone
-	s.phone = nil
+	runtime, phone := s.larkRuntime, s.phone
+	s.larkRuntime, s.phone = nil, nil
 	s.larkMu.Unlock()
 	if phone != nil {
 		phone.stop()
@@ -272,7 +235,8 @@ func (s *larkSupervisor) start(parent context.Context) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runReconciler()
+		runReconcileLoop(s.ctx, s.reconcileEvery, s.wake, s.reconcile,
+			func(err error) { s.logf("lark approval reconcile: %v", err) }, s.cancelAllWatchers)
 	}()
 }
 
@@ -285,35 +249,8 @@ func (s *larkSupervisor) stop() {
 	}
 }
 
-func (s *larkSupervisor) wait() { s.wg.Wait() }
-
-func (s *larkSupervisor) triggerReconcile() {
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (s *larkSupervisor) runReconciler() {
-	ticker := time.NewTicker(s.reconcileEvery)
-	defer ticker.Stop()
-	defer s.cancelAllWatchers()
-
-	if err := s.reconcile(); err != nil {
-		s.logf("lark approval reconcile: %v", err)
-	}
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-		case <-s.wake:
-		}
-		if err := s.reconcile(); err != nil {
-			s.logf("lark approval reconcile: %v", err)
-		}
-	}
-}
+func (s *larkSupervisor) wait()             { s.wg.Wait() }
+func (s *larkSupervisor) triggerReconcile() { signalWake(s.wake) }
 
 func (s *larkSupervisor) reconcile() error {
 	configs, err := s.loadConfigs()
@@ -324,22 +261,13 @@ func (s *larkSupervisor) reconcile() error {
 	return nil
 }
 
-// loadConfigs first enumerates namespaces because the relay's lark endpoint is
-// intentionally namespace-scoped and omits the namespace from its JSON rows.
+// loadConfigs enumerates namespaces because /admin/devices/lark is namespace-scoped.
 func (s *larkSupervisor) loadConfigs() ([]deviceLarkApproval, error) {
-	resp, err := s.adminReq(http.MethodGet, "/admin/users", nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("list namespaces: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, responseError("list namespaces", resp)
-	}
 	var users struct {
 		Namespaces []string `json:"namespaces"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&users); err != nil {
-		return nil, fmt.Errorf("decode namespaces: %w", err)
+	if err := adminDecodeGet(s.adminReq, "list namespaces", "/admin/users", nil, &users); err != nil {
+		return nil, err
 	}
 	sort.Strings(users.Namespaces)
 
@@ -347,25 +275,15 @@ func (s *larkSupervisor) loadConfigs() ([]deviceLarkApproval, error) {
 	for _, ns := range users.Namespaces {
 		var registered map[string]string
 		if s.hasStoppedWatcher(ns) {
-			registered, err = s.loadRegisteredDevices(ns)
-			if err != nil {
+			var err error
+			if registered, err = s.loadRegisteredDevices(ns); err != nil {
 				return nil, err
 			}
-		}
-		resp, err := s.adminReq(http.MethodGet, "/admin/devices/lark", url.Values{"namespace": {ns}}, nil)
-		if err != nil {
-			return nil, fmt.Errorf("list lark devices for %q: %w", ns, err)
 		}
 		var out struct {
 			Devices []deviceLarkApproval `json:"devices"`
 		}
-		if resp.StatusCode == http.StatusOK {
-			err = json.NewDecoder(resp.Body).Decode(&out)
-		} else {
-			err = responseError("list lark devices for "+ns, resp)
-		}
-		resp.Body.Close()
-		if err != nil {
+		if err := adminDecodeGet(s.adminReq, "list lark devices for "+ns, "/admin/devices/lark", url.Values{"namespace": {ns}}, &out); err != nil {
 			return nil, err
 		}
 		for i := range out.Devices {
@@ -383,7 +301,7 @@ func (s *larkSupervisor) hasStoppedWatcher(ns string) bool {
 	prefix := ns + "/"
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for key := range s.health {
+	for key := range s.stopped {
 		if strings.HasPrefix(key, prefix) {
 			return true
 		}
@@ -392,60 +310,32 @@ func (s *larkSupervisor) hasStoppedWatcher(ns string) bool {
 }
 
 func (s *larkSupervisor) loadRegisteredDevices(ns string) (map[string]string, error) {
-	resp, err := s.adminReq(http.MethodGet, "/admin/devices", url.Values{"namespace": {ns}}, nil)
+	devices, err := fetchNamespaceDevices(s.adminReq, "list registered devices for "+ns, ns)
 	if err != nil {
-		return nil, fmt.Errorf("list registered devices for %q: %w", ns, err)
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, responseError("list registered devices for "+ns, resp)
-	}
-	var out struct {
-		Devices []struct {
-			Name        string `json:"name"`
-			Owner       string `json:"owner"`
-			Fingerprint string `json:"fingerprint"`
-		} `json:"devices"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode registered devices for %q: %w", ns, err)
-	}
-	registered := make(map[string]string, len(out.Devices))
-	for _, device := range out.Devices {
-		owner := device.Owner
-		if owner == "" {
-			owner = ns
-		}
-		if owner == ns && device.Name != "" && device.Fingerprint != "" {
-			registered[device.Name] = device.Fingerprint
+	registered := make(map[string]string, len(devices))
+	for _, d := range devices {
+		if orDefault(d.Owner, ns) == ns && d.Name != "" && d.Fingerprint != "" {
+			registered[d.Name] = d.Fingerprint
 		}
 	}
 	return registered, nil
 }
 
-func responseError(op string, resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("%s: relay returned %d: %s", op, resp.StatusCode, string(body))
-}
-
-func larkDeviceKey(ns, device string) string { return ns + "/" + device }
-
 func (s *larkSupervisor) recordHealth(ns, device, kind string, err error) {
 	key := larkDeviceKey(ns, device)
 	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
 	health := s.health[key]
-	// A successful reconnect only resolves a dial failure. It must not make a
-	// failed card delivery look healthy before another card is actually sent.
+	// Reconnecting only clears a dial failure; do not mask a failed card delivery.
 	if kind == "dial" && err == nil && health.Kind != "" && health.Kind != "dial" {
-		s.healthMu.Unlock()
 		return
 	}
 	health.AttemptedAt = time.Now().UTC()
 	health.Kind = kind
 	if err == nil {
-		health.Result = "success"
-		health.Error = ""
-		health.ConsecutiveFailures = 0
+		health.Result, health.Error, health.ConsecutiveFailures = "success", "", 0
 	} else {
 		health.Result = "failure"
 		health.Error = truncateLarkHealthError(err.Error())
@@ -455,7 +345,6 @@ func (s *larkSupervisor) recordHealth(ns, device, kind string, err error) {
 		s.health = make(map[string]larkDeliveryHealth)
 	}
 	s.health[key] = health
-	s.healthMu.Unlock()
 }
 
 func (s *larkSupervisor) deliveryHealth(ns, device string) *larkDeliveryHealth {
@@ -493,8 +382,7 @@ func (s *larkSupervisor) applyConfigs(configs []deviceLarkApproval) {
 	s.mu.Lock()
 	var stopping []*larkWatcher
 	var stoppingKeys []string
-	// A watcher stopped on a permanent error stays stopped until its config
-	// changes or the device registers — a timer must not resurrect it.
+	// Keep permanently stopped watchers stopped until config or registration changes.
 	for key, stop := range s.stopped {
 		cfg, ok := desired[key]
 		if !ok {
@@ -524,8 +412,7 @@ func (s *larkSupervisor) applyConfigs(configs []deviceLarkApproval) {
 	s.mu.Unlock()
 
 	for i, watcher := range stopping {
-		watcher.cancel()
-		<-watcher.done
+		watcher.stop()
 		s.clearHealth(stoppingKeys[i])
 	}
 	s.pruneActions(time.Now())
@@ -534,8 +421,8 @@ func (s *larkSupervisor) applyConfigs(configs []deviceLarkApproval) {
 func (s *larkSupervisor) startWatcherLocked(key string, cfg deviceLarkApproval) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	watcher := &larkWatcher{
-		sup: s, ns: cfg.Namespace, device: cfg.Device,
-		config: cfg, cancel: cancel, done: make(chan struct{}),
+		watchHandle: watchHandle{cancel: cancel, done: make(chan struct{})},
+		sup:         s, ns: cfg.Namespace, device: cfg.Device, config: cfg,
 	}
 	s.watchers[key] = watcher
 	s.wg.Add(1)
@@ -554,27 +441,21 @@ func (s *larkSupervisor) watcherDone(key string, watcher *larkWatcher, err error
 		return
 	}
 	delete(s.watchers, key)
-	if isPermanentLarkDialError(err) {
-		var stop *larkWatcherStop
-		config := watcher.getConfig()
-		if errors.As(err, &stop) {
-			config = stop.config
-		}
-		current := watcher.getConfig()
-		if current != config {
-			s.startWatcherLocked(key, current)
-			return
-		}
-		s.stopped[key] = larkWatcherStopped{
-			StopReason: err.Error(),
-			StoppedAt:  s.currentTime(),
-			config:     config,
-		}
-		// Publish the stop through the outward-facing health record too, so the
-		// portal shows "stopped: device not registered" instead of a switch that
-		// silently reads "on" forever. This is where the two halves meet.
-		s.recordHealth(watcher.ns, watcher.device, "dial", err)
+	if !isPermanentLarkDialError(err) {
+		return
 	}
+	var stop *larkWatcherStop
+	cfg := watcher.getConfig()
+	if errors.As(err, &stop) {
+		cfg = stop.config
+	}
+	if current := watcher.getConfig(); current != cfg {
+		s.startWatcherLocked(key, current)
+		return
+	}
+	s.stopped[key] = larkWatcherStopped{StopReason: err.Error(), StoppedAt: s.currentTime(), config: cfg}
+	// Publish through delivery health so the portal surfaces the stop reason.
+	s.recordHealth(watcher.ns, watcher.device, "dial", err)
 }
 
 func (s *larkSupervisor) cancelAllWatchers() {
@@ -585,11 +466,11 @@ func (s *larkSupervisor) cancelAllWatchers() {
 		watchers = append(watchers, watcher)
 	}
 	s.mu.Unlock()
-	for _, watcher := range watchers {
-		watcher.cancel()
+	for _, w := range watchers {
+		w.cancel()
 	}
-	for _, watcher := range watchers {
-		<-watcher.done
+	for _, w := range watchers {
+		<-w.done
 	}
 }
 
@@ -610,11 +491,11 @@ func (w *larkWatcher) run(ctx context.Context) error {
 	seenPairings := make(map[string]seenPairing)
 	dialFailures := 0
 	return residentWatch{
-		ns: w.ns, device: w.device, wait: larkApprovalWait,
+		ns: w.ns, device: w.device, wait: approvalWait,
 		sessionFor: w.sup.sessionFor,
 		retryMin:   w.sup.retryMin,
 		retryMax:   w.sup.retryMax,
-		waitRetry:  w.sup.waitRetry,
+		waitRetry:  w.sup.waitRetryFn,
 		logf:       w.sup.logf,
 		logPrefix:  "lark approval",
 		onDial: func(err error) error {
@@ -623,16 +504,8 @@ func (w *larkWatcher) run(ctx context.Context) error {
 				dialFailures = 0
 				return nil
 			}
-			// Say something. An agent started without the portal's admin
-			// fingerprint refuses the console dial, and this loop would then
-			// retry forever in complete silence: the switch reads "on", no card
-			// is ever sent, and nothing anywhere names the cause. Log the first
-			// failure immediately — that is the one somebody is waiting for —
-			// then rate-limit by elapsed time per device, so a device that stays
-			// unreachable cannot produce an unbounded attempt-count log stream.
 			dialFailures++
-			now := w.sup.currentTime()
-			if w.sup.shouldLogDial(larkDeviceKey(w.ns, w.device), now) {
+			if w.sup.shouldLogDial(larkDeviceKey(w.ns, w.device), w.sup.currentTime()) {
 				w.sup.logf("lark approval cannot reach %s (dial attempt %d): %v",
 					larkDeviceKey(w.ns, w.device), dialFailures, err)
 			}
@@ -642,8 +515,6 @@ func (w *larkWatcher) run(ctx context.Context) error {
 			return nil
 		},
 		onState: func(ctx context.Context, _ deviceSession, state console.State, wait time.Duration) {
-			// Both seen maps live across re-dials: a dropped session means
-			// visibility was lost, not that the pending work disappeared.
 			w.reconcileState(ctx, state, seenPending, seenPairings, wait)
 		},
 	}.run(ctx)
@@ -661,13 +532,6 @@ func (s *larkSupervisor) currentTime() time.Time {
 	return time.Now()
 }
 
-func (s *larkSupervisor) waitRetry(ctx context.Context, delay time.Duration) bool {
-	if s.waitRetryFn != nil {
-		return s.waitRetryFn(ctx, delay)
-	}
-	return waitContext(ctx, delay)
-}
-
 func (s *larkSupervisor) shouldLogDial(key string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -681,110 +545,93 @@ func (s *larkSupervisor) shouldLogDial(key string, now time.Time) bool {
 	return true
 }
 
+func (w *larkWatcher) sendCard(ctx context.Context, email, kind, itemID, pendingID, pairingFP string, ttl time.Duration, build func(nonce string) any, pending *console.Pending, pairing *console.PendingPairing) (nonce, messageID string, sent bool) {
+	key := larkDeviceKey(w.ns, w.device)
+	grant, err := w.sup.grants.Issue(w.ns, w.device, pendingID, pairingFP, "", ttl)
+	if err != nil {
+		w.sup.recordHealth(w.ns, w.device, kind, err)
+		w.sup.logf("lark %s issue grant for %s/%s: %v", kind, key, itemID, err)
+		return "", "", false
+	}
+	messageID, chatID, err := w.sup.sender.SendCard(ctx, email, build(grant.Nonce))
+	if err != nil {
+		w.sup.recordHealth(w.ns, w.device, kind, err)
+		w.sup.logf("lark %s send card for %s/%s: %v", kind, key, itemID, err)
+		return "", "", false
+	}
+	w.sup.recordHealth(w.ns, w.device, kind, nil)
+	if _, err := w.sup.grants.BindChat(grant.Nonce, chatID); err != nil {
+		w.sup.logf("lark %s bind card for %s/%s: %v", kind, key, itemID, err)
+		_ = w.sup.sender.UpdateCard(ctx, messageID, lark.ActionFailedCard("卡片授权绑定失败，请返回门户处理"))
+		return grant.Nonce, messageID, true
+	}
+	w.sup.storeAction(grant.Nonce, larkActionRecord{
+		ns: w.ns, device: w.device, email: email, messageID: messageID,
+		expiresAt: grant.ExpiresAt, pending: pending, pairing: pairing,
+	})
+	return grant.Nonce, messageID, true
+}
+
+func (w *larkWatcher) resolveCard(ctx context.Context, kind, itemID, nonce, messageID string, card any) {
+	if !w.sup.claimNaturalUpdate(nonce) {
+		return
+	}
+	err := w.sup.sender.UpdateCard(ctx, messageID, card)
+	w.sup.finishNaturalUpdate(nonce)
+	if err != nil {
+		w.sup.logf("lark %s resolve card for %s/%s: %v", kind, larkDeviceKey(w.ns, w.device), itemID, err)
+	}
+}
+
 func (w *larkWatcher) reconcileState(ctx context.Context, state console.State, pendingSeen map[string]seenPending, pairingSeen map[string]seenPairing, wait time.Duration) {
 	cfg := w.getConfig()
-	currentPending := make(map[string]console.Pending, len(state.Pending))
-	for _, pending := range state.Pending {
-		currentPending[pending.ID] = pending
-		if _, ok := pendingSeen[pending.ID]; ok {
+	currentPending := make(map[string]struct{}, len(state.Pending))
+	for _, p := range state.Pending {
+		currentPending[p.ID] = struct{}{}
+		if _, ok := pendingSeen[p.ID]; ok {
 			continue
 		}
-		grant, err := w.sup.grants.Issue(w.ns, w.device, pending.ID, "", "", wait)
-		if err != nil {
-			w.sup.recordHealth(w.ns, w.device, "approval", err)
-			w.sup.logf("lark approval issue grant for %s/%s: %v", larkDeviceKey(w.ns, w.device), pending.ID, err)
-			continue
+		cp := p
+		if nonce, msgID, sent := w.sendCard(ctx, cfg.NotifyEmail, "approval", p.ID, p.ID, "", wait,
+			func(nonce string) any { return lark.ApprovalCard(w.device, p, nonce, w.sup.deviceURL(w.device), wait) },
+			&cp, nil); sent {
+			pendingSeen[p.ID] = seenPending{pending: p, nonce: nonce, messageID: msgID}
 		}
-		messageID, chatID, err := w.sup.sender.SendCard(ctx, cfg.NotifyEmail,
-			lark.ApprovalCard(w.device, pending, grant.Nonce, w.sup.deviceURL(w.device), wait))
-		if err != nil {
-			w.sup.recordHealth(w.ns, w.device, "approval", err)
-			w.sup.logf("lark approval send card for %s/%s: %v", larkDeviceKey(w.ns, w.device), pending.ID, err)
-			continue
-		}
-		w.sup.recordHealth(w.ns, w.device, "approval", nil)
-		pendingSeen[pending.ID] = seenPending{pending: pending, nonce: grant.Nonce, messageID: messageID}
-		if _, err := w.sup.grants.BindChat(grant.Nonce, chatID); err != nil {
-			w.sup.logf("lark approval bind card for %s/%s: %v", larkDeviceKey(w.ns, w.device), pending.ID, err)
-			_ = w.sup.sender.UpdateCard(ctx, messageID, lark.ActionFailedCard("卡片授权绑定失败，请返回门户处理"))
-			continue
-		}
-		copy := pending
-		w.sup.storeAction(grant.Nonce, larkActionRecord{
-			ns: w.ns, device: w.device, email: cfg.NotifyEmail, messageID: messageID,
-			expiresAt: grant.ExpiresAt, pending: &copy,
-		})
 	}
 	for id, seen := range pendingSeen {
-		if _, ok := currentPending[id]; ok {
-			continue
-		}
-		if w.sup.claimNaturalUpdate(seen.nonce) {
-			err := w.sup.sender.UpdateCard(ctx, seen.messageID,
+		if _, ok := currentPending[id]; !ok {
+			w.resolveCard(ctx, "approval", id, seen.nonce, seen.messageID,
 				lark.ResolvedCard(w.device, seen.pending, "已结束（已处理或超时）", "设备"))
-			w.sup.finishNaturalUpdate(seen.nonce)
-			if err != nil {
-				w.sup.logf("lark approval resolve card for %s/%s: %v", larkDeviceKey(w.ns, w.device), id, err)
-			}
+			delete(pendingSeen, id)
 		}
-		delete(pendingSeen, id)
 	}
 
-	currentPairings := make(map[string]console.PendingPairing, len(state.PendingPairings))
-	for _, pairing := range state.PendingPairings {
-		currentPairings[pairing.FP] = pairing
-		if _, ok := pairingSeen[pairing.FP]; ok {
+	currentPairings := make(map[string]struct{}, len(state.PendingPairings))
+	for _, p := range state.PendingPairings {
+		currentPairings[p.FP] = struct{}{}
+		if _, ok := pairingSeen[p.FP]; ok {
 			continue
 		}
-		grant, err := w.sup.grants.Issue(w.ns, w.device, "", pairing.FP, "", larkPairingWait)
-		if err != nil {
-			w.sup.recordHealth(w.ns, w.device, "pairing", err)
-			w.sup.logf("lark pairing issue grant for %s/%s: %v", larkDeviceKey(w.ns, w.device), pairing.FP, err)
-			continue
+		cp := p
+		if nonce, msgID, sent := w.sendCard(ctx, cfg.NotifyEmail, "pairing", p.FP, "", p.FP, approvalPairingWait,
+			func(nonce string) any {
+				return lark.PairingCard(w.device, p, nonce, w.sup.deviceURL(w.device), cfg.PairingFromCard)
+			}, nil, &cp); sent {
+			pairingSeen[p.FP] = seenPairing{pairing: p, nonce: nonce, messageID: msgID}
 		}
-		messageID, chatID, err := w.sup.sender.SendCard(ctx, cfg.NotifyEmail,
-			lark.PairingCard(w.device, pairing, grant.Nonce, w.sup.deviceURL(w.device), cfg.PairingFromCard))
-		if err != nil {
-			w.sup.recordHealth(w.ns, w.device, "pairing", err)
-			w.sup.logf("lark pairing send card for %s/%s: %v", larkDeviceKey(w.ns, w.device), pairing.FP, err)
-			continue
-		}
-		w.sup.recordHealth(w.ns, w.device, "pairing", nil)
-		pairingSeen[pairing.FP] = seenPairing{pairing: pairing, nonce: grant.Nonce, messageID: messageID}
-		if _, err := w.sup.grants.BindChat(grant.Nonce, chatID); err != nil {
-			w.sup.logf("lark pairing bind card for %s/%s: %v", larkDeviceKey(w.ns, w.device), pairing.FP, err)
-			_ = w.sup.sender.UpdateCard(ctx, messageID, lark.ActionFailedCard("卡片授权绑定失败，请返回门户处理"))
-			continue
-		}
-		copy := pairing
-		w.sup.storeAction(grant.Nonce, larkActionRecord{
-			ns: w.ns, device: w.device, email: cfg.NotifyEmail, messageID: messageID,
-			expiresAt: grant.ExpiresAt, pairing: &copy,
-		})
 	}
 	for fp, seen := range pairingSeen {
-		if _, ok := currentPairings[fp]; ok {
-			continue
-		}
-		if w.sup.claimNaturalUpdate(seen.nonce) {
-			err := w.sup.sender.UpdateCard(ctx, seen.messageID,
+		if _, ok := currentPairings[fp]; !ok {
+			w.resolveCard(ctx, "pairing", fp, seen.nonce, seen.messageID,
 				lark.ResolvedPairingCard(w.device, seen.pairing, "已结束（已处理或超时）", "设备"))
-			w.sup.finishNaturalUpdate(seen.nonce)
-			if err != nil {
-				w.sup.logf("lark pairing resolve card for %s/%s: %v", larkDeviceKey(w.ns, w.device), fp, err)
-			}
+			delete(pairingSeen, fp)
 		}
-		delete(pairingSeen, fp)
 	}
 	w.sup.pruneActions(time.Now())
 }
 
-// deviceURL builds the absolute link a Lark card's "open in portal" button
-// carries. It must be absolute: the card is rendered inside someone's Lark
-// client, which has no origin to resolve a path against, so a relative URL makes
-// the button silently do nothing when tapped. PORTAL_PUBLIC_ORIGIN is optional
-// (it only matters when TLS terminates upstream), so fall back to the optional
-// build-time portal address. With neither configured, retain the path-only form.
+// deviceURL builds an absolute portal link for Lark cards (clients cannot
+// resolve relative URLs); falls back to config.DefaultPortal or path-only.
 func (s *larkSupervisor) deviceURL(device string) string {
 	origin := s.portalOrigin
 	if origin == "" {
@@ -800,10 +647,8 @@ func (s *larkSupervisor) storeAction(nonce string, record larkActionRecord) {
 	s.actionMu.Unlock()
 }
 
-// claimNaturalUpdate arbitrates the only card-update race in this workflow.
-// A callback already driving the decision owns the terminal update; otherwise
-// the watcher claims it and a concurrent callback waits for that generic update
-// before replacing it with the precise decision result.
+// claimNaturalUpdate arbitrates the card-update race between a callback driving
+// the decision and the watcher resolving a disappeared request.
 func (s *larkSupervisor) claimNaturalUpdate(nonce string) bool {
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
@@ -850,13 +695,7 @@ func (s *larkSupervisor) pruneActions(now time.Time) {
 func (s *larkSupervisor) actionHandler(ctx context.Context, action lark.CardAction) lark.CardReply {
 	grant, err := s.grants.Consume(action.Nonce, action.ChatID, action.EventID)
 	if err != nil {
-		// Toast only, deliberately no card update. The message ID would have to
-		// come from the callback itself (we have no verified record for a nonce
-		// that failed authorization), and the tenant token can edit *any*
-		// message this Feishu app ever sent — including other systems' messages,
-		// since this app is shared. Rewriting an arbitrary message on the
-		// strength of an unauthorized callback is not a trade worth making for
-		// cosmetics; the toast already tells the person what happened.
+		// Toast only: never update an attacker-supplied message ID on an unauthorized callback.
 		return lark.CardReply{ToastText: grantFailureToast(err)}
 	}
 
@@ -871,8 +710,6 @@ func (s *larkSupervisor) actionHandler(ctx context.Context, action lark.CardActi
 	}
 	s.actionMu.Unlock()
 	if !ok {
-		// Same reasoning as above: no verified record, so no message ID we are
-		// willing to write to.
 		return lark.CardReply{ToastText: "该审批已失效，请返回门户查看当前状态"}
 	}
 
@@ -922,30 +759,27 @@ func (s *larkSupervisor) launch(fn func(context.Context)) bool {
 
 func (s *larkSupervisor) resolveAction(ctx context.Context, action lark.CardAction, grant lark.Grant, record larkActionRecord) {
 	session, err := s.sessionFor(ctx, grant.NS, grant.Device)
-	actor := "lark:" + record.email
-	result := "已处理"
+	actor, result := "lark:"+record.email, "已处理"
 	if err == nil {
-		if grant.PendingID != "" {
+		switch {
+		case grant.PendingID != "":
 			err = session.decide(grant.PendingID, action.Verdict, actor)
+			result = "已允许"
 			if action.Verdict == "n" {
 				result = "已拒绝"
-			} else {
-				result = "已允许"
 			}
-		} else if grant.PairingFP != "" {
+		case grant.PairingFP != "":
 			err = session.pairDecide(grant.PairingFP, action.Verdict)
+			result = "已拒绝"
 			if action.Verdict == "y" {
 				result = "已信任"
-			} else {
-				result = "已拒绝"
 			}
-		} else {
+		default:
 			err = errors.New("callback target is missing")
 		}
 	}
 	if err != nil {
-		result = "请求已失效（设备未接受决策）"
-		actor = "系统"
+		result, actor = "请求已失效（设备未接受决策）", "系统"
 		s.logf("lark callback decision for %s: %v", larkDeviceKey(grant.NS, grant.Device), err)
 	}
 	if record.waitNatural != nil {
@@ -962,28 +796,9 @@ func (s *larkSupervisor) resolveAction(ctx context.Context, action lark.CardActi
 	} else {
 		card = lark.ResolvedPairingCard(grant.Device, *record.pairing, result, actor)
 	}
-	// record.messageID, not action.MessageID: the target of a write must come
-	// from what we recorded when we sent the card, never from the callback.
+	// Use record.messageID (from our send), never callback-supplied action.MessageID.
 	if err := s.sender.UpdateCard(ctx, record.messageID, card); err != nil {
 		s.logf("lark callback result card update for %s: %v", larkDeviceKey(grant.NS, grant.Device), err)
 	}
 	s.forgetAction(action.Nonce)
-}
-
-func waitContext(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func nextBackoff(current, maximum time.Duration) time.Duration {
-	if current >= maximum/2 {
-		return maximum
-	}
-	return current * 2
 }

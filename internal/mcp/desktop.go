@@ -15,52 +15,48 @@ import (
 )
 
 func mcpScreenshot(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallToolResult, error) {
-	sess := sessions.get(ctx)
-	c, hint := sess.client()
-	if hint != nil {
-		return hint, nil
-	}
-	shot := protocol.DesktopRequest{ScreenshotID: reqStr(req, "screenshot_id", "")}
-	if raw, ok := req.GetArguments()["region"]; ok {
-		encoded, err := json.Marshal(raw)
+	return withClient(ctx, false, func(sess sessionAPI, c *client.Client) *mcpapi.CallToolResult {
+		shot := protocol.DesktopRequest{ScreenshotID: reqStr(req, "screenshot_id", "")}
+		if raw, ok := req.GetArguments()["region"]; ok {
+			encoded, err := json.Marshal(raw)
+			if err != nil {
+				return mcpapi.NewToolResultError("region must be [x,y,width,height]")
+			}
+			var values []float64
+			if json.Unmarshal(encoded, &values) != nil || len(values) != 4 {
+				return mcpapi.NewToolResultError("region must be [x,y,width,height]")
+			}
+			for _, v := range values {
+				if v != math.Trunc(v) || v < 0 || v > 100000 {
+					return mcpapi.NewToolResultError("region needs four nonnegative integers")
+				}
+			}
+			shot.Region = &protocol.Rect{X: int(values[0]), Y: int(values[1]), Width: int(values[2]), Height: int(values[3])}
+		}
+		res, err := c.Screenshot(ctx, reqStr(req, "target", ""), reqStr(req, "via", ""), shot)
+		return desktopToolResponse(sess, res, err)
+	})
+}
+
+func mcpAct(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallToolResult, error) {
+	return withClient(ctx, false, func(sess sessionAPI, c *client.Client) *mcpapi.CallToolResult {
+		actions, err := desktopActions(req.GetArguments()["actions"])
 		if err != nil {
-			return mcpapi.NewToolResultError("region must be [x,y,width,height]"), nil
+			return mcpapi.NewToolResultError(err.Error())
 		}
-		var values []float64
-		if json.Unmarshal(encoded, &values) != nil || len(values) != 4 {
-			return mcpapi.NewToolResultError("region must be [x,y,width,height]"), nil
+		request := protocol.DesktopRequest{
+			ScreenshotID: reqStr(req, "screenshot_id", ""), Actions: actions,
+			Tool: reqStr(req, "tool", ""), Discover: reqBool(req, "discover"),
 		}
-		for _, v := range values {
-			if v != math.Trunc(v) || v < 0 || v > 100000 {
-				return mcpapi.NewToolResultError("region needs four nonnegative integers"), nil
+		if raw, ok := req.GetArguments()["arguments"]; ok {
+			request.Arguments, err = json.Marshal(raw)
+			if err != nil {
+				return mcpapi.NewToolResultError("invalid arguments object")
 			}
 		}
-		shot.Region = &protocol.Rect{X: int(values[0]), Y: int(values[1]), Width: int(values[2]), Height: int(values[3])}
-	}
-	res, err := c.Screenshot(ctx, reqStr(req, "target", ""), reqStr(req, "via", ""), shot)
-	return desktopToolResponse(sess, res, err), nil
-}
-func mcpAct(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallToolResult, error) {
-	sess := sessions.get(ctx)
-	c, hint := sess.client()
-	if hint != nil {
-		return hint, nil
-	}
-	actions, err := desktopActions(req.GetArguments()["actions"])
-	if err != nil {
-		return mcpapi.NewToolResultError(err.Error()), nil
-	}
-	request := protocol.DesktopRequest{ScreenshotID: reqStr(req, "screenshot_id", ""), Actions: actions, Tool: reqStr(req, "tool", "")}
-	request.Discover, _ = req.GetArguments()["discover"].(bool)
-	if raw, ok := req.GetArguments()["arguments"]; ok {
-		request.Arguments, err = json.Marshal(raw)
-		if err != nil {
-			return mcpapi.NewToolResultError("invalid arguments object"), nil
-		}
-	}
-	target := reqStr(req, "target", "")
-	res, err := c.Act(ctx, target, request)
-	return desktopToolResponse(sess, res, err), nil
+		res, err := c.Act(ctx, reqStr(req, "target", ""), request)
+		return desktopToolResponse(sess, res, err)
+	})
 }
 func desktopActions(raw any) ([]protocol.DesktopAction, error) {
 	data, err := json.Marshal(raw)

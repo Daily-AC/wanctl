@@ -49,13 +49,30 @@ type workspaceExchangeError struct{ cause error }
 func (e *workspaceExchangeError) Error() string { return e.cause.Error() }
 func (e *workspaceExchangeError) Unwrap() error { return e.cause }
 
-func (l *WorkspaceLink) exchange(ctx context.Context, c *Client, ref WorkspaceRef, req protocol.Message) (protocol.Message, error) {
+func (l *WorkspaceLink) clearConn(conn *tls.Conn) {
+	l.mu.Lock()
+	if l.conn == conn {
+		l.conn = nil
+	}
+	l.mu.Unlock()
+	conn.Close()
+}
+
+func (l *WorkspaceLink) acquireGate(ctx context.Context) (func(), error) {
 	select {
 	case l.gate <- struct{}{}:
+		return func() { <-l.gate }, nil
 	case <-ctx.Done():
-		return protocol.Message{}, ctx.Err()
+		return nil, ctx.Err()
 	}
-	defer func() { <-l.gate }()
+}
+
+func (l *WorkspaceLink) exchange(ctx context.Context, c *Client, ref WorkspaceRef, req protocol.Message) (protocol.Message, error) {
+	release, err := l.acquireGate(ctx)
+	if err != nil {
+		return protocol.Message{}, err
+	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return protocol.Message{}, err
 	}
@@ -63,47 +80,30 @@ func (l *WorkspaceLink) exchange(ctx context.Context, c *Client, ref WorkspaceRe
 	if err != nil {
 		return protocol.Message{}, err
 	}
-	// Join a firing cancellation before another request can reuse this conn.
-	// Merely stopping the callback can let request A close request B's socket.
+	// Join a firing cancellation before another request can reuse this conn,
+	// closing NetConn so TLS close_notify cannot stall on an unresponsive peer.
 	done := make(chan struct{})
-	// The transport, not the TLS conn: closing that first waits up to five
-	// seconds to send close_notify to a peer that may be the thing stalled.
 	stop := context.AfterFunc(ctx, func() { conn.NetConn().Close(); close(done) })
 	defer func() {
 		if !stop() {
 			<-done
 		}
 	}()
-	failed := func(err error) (protocol.Message, error) {
-		l.mu.Lock()
-		if l.conn == conn {
-			l.conn = nil
-		}
-		l.mu.Unlock()
-		conn.Close()
-		return protocol.Message{}, &workspaceExchangeError{err}
-	}
 	if err := protocol.WriteMessage(conn, req); err != nil {
-		return failed(err)
+		l.clearConn(conn)
+		return protocol.Message{}, &workspaceExchangeError{err}
 	}
 	res, err := protocol.ReadMessage(conn)
 	if err != nil {
-		return failed(err)
+		l.clearConn(conn)
+		return protocol.Message{}, &workspaceExchangeError{err}
 	}
 	if res.Kind == protocol.KindReject || ctx.Err() != nil {
-		l.mu.Lock()
-		if l.conn == conn {
-			l.conn = nil
-		}
-		l.mu.Unlock()
-		conn.Close()
+		l.clearConn(conn)
 	}
 	return res, nil
 }
 
-// connFor returns the link's connection for ref, dialing one when there is
-// none or the one there was opened for a different scope. The caller holds
-// the gate.
 func (l *WorkspaceLink) connFor(ctx context.Context, c *Client, ref WorkspaceRef) (*tls.Conn, error) {
 	pin, _ := c.known.GetByName(ref.Target)
 	b, _ := json.Marshal([]string{c.relayURL, c.transport, c.token, c.id.Fingerprint, c.label, pin.Fingerprint, ref.String()})
@@ -113,8 +113,7 @@ func (l *WorkspaceLink) connFor(ctx context.Context, c *Client, ref WorkspaceRef
 		l.mu.Unlock()
 		return nil, fmt.Errorf("workspace connection is closed")
 	}
-	conn := l.conn
-	generation := l.generation
+	conn, generation := l.conn, l.generation
 	if conn != nil && l.key != key {
 		l.conn = nil
 		l.mu.Unlock()
@@ -145,17 +144,13 @@ func (l *WorkspaceLink) connFor(ctx context.Context, c *Client, ref WorkspaceRef
 	return conn, nil
 }
 
-// Warm dials the link's connection for ref so the handshake can overlap other
-// work before the first request. Only the hello goes out, and the device does
-// no more with it than check this controller's trust, as for any connection;
-// nothing reaches its policy until a request does.
+// Warm pre-dials the link's connection for ref (hello + trust check only).
 func (l *WorkspaceLink) Warm(ctx context.Context, c *Client, ref WorkspaceRef) error {
-	select {
-	case l.gate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := l.acquireGate(ctx)
+	if err != nil {
+		return err
 	}
-	defer func() { <-l.gate }()
-	_, err := l.connFor(ctx, c, ref)
+	defer release()
+	_, err = l.connFor(ctx, c, ref)
 	return err
 }

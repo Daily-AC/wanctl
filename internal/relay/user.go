@@ -1,9 +1,7 @@
 package relay
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -12,10 +10,10 @@ import (
 
 func (r *Relay) registerUser(mux *http.ServeMux) {
 	mux.HandleFunc("/u/friends", r.userFriends)
-	mux.HandleFunc("/u/friends/request", r.userFriendRequest)
-	mux.HandleFunc("/u/friends/accept", r.userFriendAccept)
-	mux.HandleFunc("/u/friends/decline", r.userFriendDecline)
-	mux.HandleFunc("/u/friends/remove", r.userFriendRemove)
+	mux.HandleFunc("/u/friends/request", r.userFriendHandler("request"))
+	mux.HandleFunc("/u/friends/accept", r.userFriendHandler("accept"))
+	mux.HandleFunc("/u/friends/decline", r.userFriendHandler("decline"))
+	mux.HandleFunc("/u/friends/remove", r.userFriendHandler("remove"))
 	mux.HandleFunc("/u/users/lookup", r.userLookup)
 	mux.HandleFunc("/u/shares", r.userShares)
 	mux.HandleFunc("/u/shares/grant", r.userShareGrant)
@@ -45,20 +43,6 @@ func (r *Relay) requireUserStore(w http.ResponseWriter, req *http.Request) (stri
 	return namespace, true
 }
 
-func requireMethod(w http.ResponseWriter, req *http.Request, method string) bool {
-	if req.Method == method {
-		return true
-	}
-	w.Header().Set("Allow", method)
-	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	return false
-}
-
-func writeErrorToken(w http.ResponseWriter, status int, token string) {
-	w.WriteHeader(status)
-	_, _ = io.WriteString(w, token)
-}
-
 func friendError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrNoSuchUser):
@@ -72,20 +56,6 @@ func friendError(w http.ResponseWriter, err error) {
 	}
 }
 
-func decodeNamespace(req *http.Request) (string, error) {
-	var body struct {
-		Namespace string `json:"namespace"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		return "", err
-	}
-	body.Namespace = strings.TrimSpace(body.Namespace)
-	if body.Namespace == "" {
-		return "", errors.New("namespace required")
-	}
-	return body.Namespace, nil
-}
-
 func (r *Relay) userFriends(w http.ResponseWriter, req *http.Request) {
 	namespace, ok := r.requireUserStore(w, req)
 	if !ok || !requireMethod(w, req, http.MethodGet) {
@@ -96,60 +66,27 @@ func (r *Relay) userFriends(w http.ResponseWriter, req *http.Request) {
 
 func (r *Relay) listFriends(w http.ResponseWriter, namespace string) {
 	friends, err := r.admin.ListFriends(namespace)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, map[string]any{"friends": friends})
+	writeJSONOrError(w, map[string]any{"friends": friends}, err)
 }
 
-func (r *Relay) userFriendRequest(w http.ResponseWriter, req *http.Request) {
-	namespace, ok := r.requireUserStore(w, req)
-	if !ok || !requireMethod(w, req, http.MethodPost) {
-		return
+func (r *Relay) userFriendHandler(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		namespace, ok := r.requireUserStore(w, req)
+		if !ok || !requireMethod(w, req, http.MethodPost) {
+			return
+		}
+		if peer, ok := decodeNamespace(w, req); ok {
+			r.applyFriendAction(w, namespace, peer, action)
+		}
 	}
-	peer, err := decodeNamespace(req)
-	if err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	status, err := r.admin.FriendRequest(namespace, peer, r.portalNS)
-	if err != nil {
-		friendError(w, err)
-		return
-	}
-	if status == "pending" {
-		r.emitAccountEvent(peer, notify.Event{
-			Event: "friend.requested", Peer: namespace,
-			Message: namespace + " sent you a friend request",
-		})
-	}
-	writeJSON(w, map[string]string{"status": status})
 }
 
-func (r *Relay) userFriendAccept(w http.ResponseWriter, req *http.Request) {
-	r.userFriendDecision(w, req, "accept")
-}
-
-func (r *Relay) userFriendDecline(w http.ResponseWriter, req *http.Request) {
-	r.userFriendDecision(w, req, "decline")
-}
-
-func (r *Relay) userFriendRemove(w http.ResponseWriter, req *http.Request) {
-	r.userFriendDecision(w, req, "remove")
-}
-
-func (r *Relay) userFriendDecision(w http.ResponseWriter, req *http.Request, action string) {
-	namespace, ok := r.requireUserStore(w, req)
-	if !ok || !requireMethod(w, req, http.MethodPost) {
-		return
-	}
-	peer, err := decodeNamespace(req)
-	if err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
+func (r *Relay) applyFriendAction(w http.ResponseWriter, namespace, peer, action string) {
+	var status string
+	var err error
 	switch action {
+	case "request":
+		status, err = r.admin.FriendRequest(namespace, peer, r.portalNS)
 	case "accept":
 		err = r.admin.FriendAccept(namespace, peer)
 	case "decline":
@@ -162,23 +99,31 @@ func (r *Relay) userFriendDecision(w http.ResponseWriter, req *http.Request, act
 		return
 	}
 	if action == "remove" {
-		// Removing a friend revokes the shares between the two, both ways.
 		r.closeRevokedShares(namespace, peer)
+	}
+	if action == "request" {
+		if status == "pending" {
+			r.emitAccountEvent(peer, notify.Event{
+				Event: "friend.requested", Peer: namespace,
+				Message: namespace + " sent you a friend request",
+			})
+		}
+		writeJSON(w, map[string]string{"status": status})
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
 func (r *Relay) userLookup(w http.ResponseWriter, req *http.Request) {
-	_, ok := r.requireUserStore(w, req)
-	if !ok || !requireMethod(w, req, http.MethodGet) {
+	if _, ok := r.requireUserStore(w, req); !ok || !requireMethod(w, req, http.MethodGet) {
 		return
 	}
-	r.lookupUser(w, strings.TrimSpace(req.URL.Query().Get("namespace")))
+	r.lookupUser(w, req)
 }
 
-func (r *Relay) lookupUser(w http.ResponseWriter, namespace string) {
-	if namespace == "" {
-		http.Error(w, "namespace required", http.StatusBadRequest)
+func (r *Relay) lookupUser(w http.ResponseWriter, req *http.Request) {
+	namespace, ok := requireQueryParam(w, req, "namespace")
+	if !ok {
 		return
 	}
 	exists, err := r.admin.LookupUser(namespace)
@@ -211,11 +156,27 @@ func (r *Relay) userShares(w http.ResponseWriter, req *http.Request) {
 		})
 	}
 	received, err := r.admin.ListReceivedACL(namespace)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	writeJSONOrError(w, map[string]any{"given": given, "received": received}, err)
+}
+
+type userShareBody struct {
+	Device  string `json:"device"`
+	Grantee string `json:"grantee"`
+	Manage  bool   `json:"manage"`
+}
+
+func decodeUserShareBody(w http.ResponseWriter, req *http.Request) (userShareBody, bool) {
+	var body userShareBody
+	if !decodeJSON(w, req, &body) {
+		return body, false
 	}
-	writeJSON(w, map[string]any{"given": given, "received": received})
+	body.Device = strings.TrimSpace(body.Device)
+	body.Grantee = strings.TrimSpace(body.Grantee)
+	if body.Device == "" || body.Grantee == "" {
+		http.Error(w, "device and grantee required", http.StatusBadRequest)
+		return body, false
+	}
+	return body, true
 }
 
 func (r *Relay) userShareGrant(w http.ResponseWriter, req *http.Request) {
@@ -223,80 +184,32 @@ func (r *Relay) userShareGrant(w http.ResponseWriter, req *http.Request) {
 	if !ok || !requireMethod(w, req, http.MethodPost) {
 		return
 	}
-	// A "perms" field sent by an older client or the portal is accepted and
-	// ignored: a share inherits the owner's use of the device. "manage" is the
-	// one thing it varies, and it is off unless asked for.
-	var body struct {
-		Device  string `json:"device"`
-		Grantee string `json:"grantee"`
-		Manage  bool   `json:"manage"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	body.Device = strings.TrimSpace(body.Device)
-	body.Grantee = strings.TrimSpace(body.Grantee)
-	if body.Device == "" || body.Grantee == "" {
-		http.Error(w, "device and grantee required", http.StatusBadRequest)
+	body, ok := decodeUserShareBody(w, req)
+	if !ok {
 		return
 	}
 	device, ok := r.resolveOwnedDevice(w, namespace, body.Device)
 	if !ok {
 		return
 	}
-	body.Device = device
-	id, err := r.admin.GrantACL(namespace, body.Device, body.Grantee, body.Manage)
+	id, err := r.admin.GrantACL(namespace, device, body.Grantee, body.Manage)
 	if errors.Is(err, ErrNotFriends) {
 		writeErrorToken(w, http.StatusForbidden, ErrNotFriends.Error())
 		return
 	}
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, map[string]int{"id": id})
+	writeJSONOrError(w, map[string]int{"id": id}, err)
 }
 
-// userShareManage lets an owner turn management on or off for a share they
-// already made, without revoking it and making the grantee pair again.
 func (r *Relay) userShareManage(w http.ResponseWriter, req *http.Request) {
 	namespace, ok := r.requireUserStore(w, req)
 	if !ok || !requireMethod(w, req, http.MethodPost) {
 		return
 	}
-	var body struct {
-		Device  string `json:"device"`
-		Grantee string `json:"grantee"`
-		Manage  bool   `json:"manage"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	body.Device = strings.TrimSpace(body.Device)
-	body.Grantee = strings.TrimSpace(body.Grantee)
-	if body.Device == "" || body.Grantee == "" {
-		http.Error(w, "device and grantee required", http.StatusBadRequest)
-		return
-	}
-	device, ok := r.resolveOwnedDevice(w, namespace, body.Device)
+	body, ok := decodeUserShareBody(w, req)
 	if !ok {
 		return
 	}
-	changed, err := r.admin.SetACLManage(namespace, device, body.Grantee, body.Manage)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if !changed {
-		http.Error(w, "no live share of that device with that namespace", http.StatusNotFound)
-		return
-	}
-	if !body.Manage {
-		r.closeRevokedShares(namespace)
-	}
-	writeJSON(w, map[string]any{"device": device, "grantee": body.Grantee, "manage": body.Manage})
+	r.setShareManage(w, namespace, body.Device, body.Grantee, body.Manage)
 }
 
 func (r *Relay) userShareRevoke(w http.ResponseWriter, req *http.Request) {
@@ -309,8 +222,7 @@ func (r *Relay) userShareRevoke(w http.ResponseWriter, req *http.Request) {
 		Device  string `json:"device"`
 		Grantee string `json:"grantee"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if !decodeJSON(w, req, &body) {
 		return
 	}
 	body.Device = strings.TrimSpace(body.Device)
@@ -319,19 +231,11 @@ func (r *Relay) userShareRevoke(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "id or device and grantee required", http.StatusBadRequest)
 		return
 	}
-	if body.Device != "" {
-		if store, ok := r.aliases.(interface {
-			ResolveDeviceTargetStrict(string, string) (string, error)
-		}); ok {
-			target, err := store.ResolveDeviceTargetStrict(namespace, body.Device)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusConflict)
-				return
-			}
-			body.Device = target
-		}
+	device, ok := r.resolveOwnedDevice(w, namespace, body.Device)
+	if !ok {
+		return
 	}
-	revoked, err := r.admin.RevokeACLMatch(namespace, body.ID, body.Device, body.Grantee)
+	revoked, err := r.admin.RevokeACLMatch(namespace, body.ID, device, body.Grantee)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -344,89 +248,42 @@ func (r *Relay) userShareRevoke(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-type adminFriendBody struct {
-	Namespace string `json:"namespace"`
-	Peer      string `json:"peer"`
-}
-
 func (r *Relay) adminFriends(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodGet) {
 		return
 	}
-	namespace := strings.TrimSpace(req.URL.Query().Get("namespace"))
-	if namespace == "" {
-		http.Error(w, "namespace required", http.StatusBadRequest)
+	namespace, ok := requireQueryParam(w, req, "namespace")
+	if !ok {
 		return
 	}
 	r.listFriends(w, namespace)
 }
 
-func (r *Relay) adminFriendRequest(w http.ResponseWriter, req *http.Request) {
-	r.adminFriendAction(w, req, "request")
-}
-
-func (r *Relay) adminFriendAccept(w http.ResponseWriter, req *http.Request) {
-	r.adminFriendAction(w, req, "accept")
-}
-
-func (r *Relay) adminFriendDecline(w http.ResponseWriter, req *http.Request) {
-	r.adminFriendAction(w, req, "decline")
-}
-
-func (r *Relay) adminFriendRemove(w http.ResponseWriter, req *http.Request) {
-	r.adminFriendAction(w, req, "remove")
-}
-
-func (r *Relay) adminFriendAction(w http.ResponseWriter, req *http.Request, action string) {
-	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
-		return
-	}
-	var body adminFriendBody
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	body.Namespace = strings.TrimSpace(body.Namespace)
-	body.Peer = strings.TrimSpace(body.Peer)
-	if body.Namespace == "" || body.Peer == "" {
-		http.Error(w, "namespace and peer required", http.StatusBadRequest)
-		return
-	}
-	var status string
-	var err error
-	switch action {
-	case "request":
-		status, err = r.admin.FriendRequest(body.Namespace, body.Peer, r.portalNS)
-	case "accept":
-		err = r.admin.FriendAccept(body.Namespace, body.Peer)
-	case "decline":
-		err = r.admin.FriendDecline(body.Namespace, body.Peer)
-	case "remove":
-		err = r.admin.FriendRemove(body.Namespace, body.Peer)
-	}
-	if err != nil {
-		friendError(w, err)
-		return
-	}
-	if action == "remove" {
-		r.closeRevokedShares(body.Namespace, body.Peer)
-	}
-	if action == "request" {
-		if status == "pending" {
-			r.emitAccountEvent(body.Peer, notify.Event{
-				Event: "friend.requested", Peer: body.Namespace,
-				Message: body.Namespace + " sent you a friend request",
-			})
+func (r *Relay) adminFriendHandler(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
+			return
 		}
-		writeJSON(w, map[string]string{"status": status})
-		return
+		var body struct {
+			Namespace string `json:"namespace"`
+			Peer      string `json:"peer"`
+		}
+		if !decodeJSON(w, req, &body) {
+			return
+		}
+		body.Namespace = strings.TrimSpace(body.Namespace)
+		body.Peer = strings.TrimSpace(body.Peer)
+		if body.Namespace == "" || body.Peer == "" {
+			http.Error(w, "namespace and peer required", http.StatusBadRequest)
+			return
+		}
+		r.applyFriendAction(w, body.Namespace, body.Peer, action)
 	}
-	w.WriteHeader(http.StatusOK)
 }
 
 func (r *Relay) adminUserLookup(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodGet) {
 		return
 	}
-	r.lookupUser(w, strings.TrimSpace(req.URL.Query().Get("namespace")))
+	r.lookupUser(w, req)
 }

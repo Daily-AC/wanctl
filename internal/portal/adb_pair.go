@@ -7,7 +7,6 @@ import (
 )
 
 // Pair only the owner's installation, over its pinned console connection.
-// Neither a destination host nor a shell command is accepted from the browser.
 func (s *Server) handleDeviceADBPair(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Device string `json:"device"`
@@ -44,6 +43,5 @@ func (s *Server) handleDeviceADBPair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, strings.ReplaceAll(err.Error(), body.Code, "[redacted]"), http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]bool{"paired": true})
+	writeJSON(w, map[string]bool{"paired": true})
 }

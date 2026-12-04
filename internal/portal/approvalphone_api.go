@@ -7,8 +7,8 @@ import (
 	"net/url"
 )
 
-// handleApprovalPhone reads (GET) or sets (POST {device}; an empty device
-// withdraws it) the signed-in owner's approval phone (ADR 0015).
+// handleApprovalPhone reads (GET) or sets (POST {device}; empty withdraws) the
+// signed-in owner's approval phone (ADR 0015).
 func (s *Server) handleApprovalPhone(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -27,7 +27,7 @@ func (s *Server) handleApprovalPhone(w http.ResponseWriter, r *http.Request) {
 				online = up
 			}
 		}
-		writePortalJSON(w, map[string]any{"device": device, "online": online})
+		writeJSON(w, map[string]any{"device": device, "online": online})
 	case http.MethodPost:
 		s.handleApprovalPhoneWrite(w, r)
 	default:
@@ -60,11 +60,7 @@ func (s *Server) handleApprovalPhoneWrite(w http.ResponseWriter, r *http.Request
 			http.Error(w, "portal console not wired (set WANCTL_RELAY, WANCTL_PORTAL_TOKEN)", http.StatusServiceUnavailable)
 			return
 		}
-		// The test card is both the owner's first look at a real
-		// notification and the proof that this device can take approvals:
-		// only an agent hosted by the Android app accepts one.
 		if err := phone.testPush(r.Context(), ns, body.Device, body.Device); err != nil {
-			// Tokens, not sentences: the page words them in its own language.
 			if errors.Is(err, errPhoneIncapable) {
 				http.Error(w, "approval_phone_incapable", http.StatusUnprocessableEntity)
 				return
@@ -73,18 +69,13 @@ func (s *Server) handleApprovalPhoneWrite(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	resp, err := s.adminReq(http.MethodPost, "/admin/approval-phone", nil, map[string]any{
+	if status := s.proxyAdmin(w, http.MethodPost, "/admin/approval-phone", nil, map[string]any{
 		"namespace": ns, "device": body.Device,
-	})
-	if err != nil {
-		http.Error(w, "relay unreachable", http.StatusBadGateway)
-		return
+	}); status >= 200 && status < 300 {
+		if phone := s.phoneSupervisor(); phone != nil {
+			phone.triggerReconcile()
+		}
 	}
-	defer resp.Body.Close()
-	if phone := s.phoneSupervisor(); resp.StatusCode >= 200 && resp.StatusCode < 300 && phone != nil {
-		phone.triggerReconcile()
-	}
-	copyResp(w, resp)
 }
 
 func (s *Server) phoneSupervisor() *phoneSupervisor {
@@ -94,24 +85,9 @@ func (s *Server) phoneSupervisor() *phoneSupervisor {
 }
 
 func (s *Server) storedApprovalPhone(ns string) (string, error) {
-	resp, err := s.adminReq(http.MethodGet, "/admin/approval-phone", url.Values{"namespace": {ns}}, nil)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", responseError("read approval phone", resp)
-	}
 	var out struct {
 		Device string `json:"device"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	return out.Device, nil
-}
-
-func writePortalJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	err := adminDecodeGet(s.adminReq, "read approval phone", "/admin/approval-phone", url.Values{"namespace": {ns}}, &out)
+	return out.Device, err
 }

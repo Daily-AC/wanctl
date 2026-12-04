@@ -29,18 +29,22 @@ func personStopped(c OpenCUConnection) bool {
 	return ok && r.StoppedByPerson()
 }
 
-// closeConn closes e's connection and keeps any stop it announced, so the
-// stop outlives the connection (idle close, update, install) and the next
+// closeConn closes e's connection and keeps any stop it announced so the next
 // call needs fresh explicit approval.
 func (e *openCUSession) closeConn() {
-	if e.conn == nil {
-		return
+	if e.conn != nil {
+		e.closeIfSame(e.conn)
 	}
-	e.conn.Close()
-	if personStopped(e.conn) {
+}
+
+func (e *openCUSession) closeIfSame(conn OpenCUConnection) {
+	conn.Close()
+	if personStopped(conn) {
 		e.stopped = true
 	}
-	e.conn = nil
+	if e.conn == conn {
+		e.conn = nil
+	}
 }
 
 const openCUStoppedMessage = "The person stopped OpenCU. Fresh explicit approval is required; no connection was opened. Ask the person; do not retry automatically."
@@ -59,24 +63,21 @@ type openCUSession struct {
 // approve(true) MUST ask a person directly, ignoring rules and bypass.
 func (s *Service) DoOpenCU(ctx context.Context, key, requestID string, req protocol.DesktopRequest, approve func(bool) bool, start OpenCUStart) protocol.DesktopResult {
 	res := protocol.DesktopResult{RequestID: requestID, Status: "rejected", FailedIndex: -1}
+	reject := func(msg string) protocol.DesktopResult { res.Error = msg; return res }
 	if err := Validate("act", &req); err != nil {
-		res.Error = err.Error()
-		return res
+		return reject(err.Error())
 	}
 	if len(requestID) != 32 || !validID(requestID) {
-		res.Error = "act needs a random 32-digit hexadecimal request_id"
-		return res
+		return reject("act needs a random 32-digit hexadecimal request_id")
 	}
 	if !s.busy.TryLock() {
-		res.Error = "desktop busy; this request was not queued or replayed"
-		return res
+		return reject("desktop busy; this request was not queued or replayed")
 	}
 	defer s.busy.Unlock()
 	s.cuMu.Lock()
 	if s.cuClosed {
 		s.cuMu.Unlock()
-		res.Error = "OpenCU service closed"
-		return res
+		return reject("OpenCU service closed")
 	}
 	if s.cu == nil {
 		s.cu = map[string]*openCUSession{}
@@ -117,32 +118,27 @@ func (s *Service) DoOpenCU(ctx context.Context, key, requestID string, req proto
 		})
 	}()
 	if !approve(stopped) {
-		res.Error = "command denied by device policy"
 		if stopped {
 			res.OpenCU = &protocol.OpenCUResult{Code: "OPENCU_STOPPED", Message: openCUStoppedMessage}
 		}
-		return res
+		return reject("command denied by device policy")
 	}
 	if ctx.Err() != nil {
-		res.Error = "OpenCU request cancelled before execution"
-		return res
+		return reject("OpenCU request cancelled before execution")
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	s.cuMu.Lock()
 	if s.cuClosed || s.cu[key] != e {
 		s.cuMu.Unlock()
-		res.Error = "OpenCU service closed"
-		return res
+		return reject("OpenCU service closed")
 	}
 	if !stopped && e.conn != nil && personStopped(e.conn) {
-		// The stop arrived while approval was pending; that approval was not
-		// a fresh one, so the connection is not reused.
+		// Stop arrived while approval was pending; that approval was not fresh.
 		e.stopped = true
 		s.cuMu.Unlock()
-		res.Error = openCUStoppedMessage
 		res.OpenCU = &protocol.OpenCUResult{Code: "OPENCU_STOPPED", Message: openCUStoppedMessage}
-		return res
+		return reject(openCUStoppedMessage)
 	}
 	if stopped {
 		if e.conn != nil {
@@ -155,12 +151,11 @@ func (s *Service) DoOpenCU(ctx context.Context, key, requestID string, req proto
 		conn, err := start(callCtx)
 		if err != nil {
 			s.cuMu.Unlock()
-			res.Error = err.Error()
 			var startup *openCUStartError
 			if errors.As(err, &startup) {
 				res.OpenCU = &protocol.OpenCUResult{Code: startup.code, Message: startup.message}
 			}
-			return res
+			return reject(err.Error())
 		}
 		e.conn = conn
 	}
@@ -171,21 +166,12 @@ func (s *Service) DoOpenCU(ctx context.Context, key, requestID string, req proto
 	s.cuMu.Lock()
 	defer s.cuMu.Unlock()
 	if err != nil {
-		conn.Close()
-		if personStopped(conn) {
-			e.stopped = true
-		}
-		if e.conn == conn {
-			e.conn = nil
-		}
+		e.closeIfSame(conn)
 		if errors.Is(err, opencu.ErrNotSent) {
-			// Known not executed; never resent automatically.
-			res.Error = err.Error()
-			return res
+			return reject(err.Error())
 		}
 		res.Status = "unknown"
-		res.Error = opencu.ErrUnknown.Error()
-		return res
+		return reject(opencu.ErrUnknown.Error())
 	}
 	code := opencu.ErrorCode(reply.Result)
 	if code == "USER_STOPPED" || code == "STOPPED_BY_PERSON" || personStopped(conn) {
@@ -193,13 +179,7 @@ func (s *Service) DoOpenCU(ctx context.Context, key, requestID string, req proto
 	}
 	// RPC failure is known; retain its exact error object and do not replay it.
 	if reply.Code == "OPENCU_NOT_INSTALLED" || reply.Code == "OPENCU_START_FAILED" {
-		conn.Close()
-		if personStopped(conn) {
-			e.stopped = true
-		}
-		if e.conn == conn {
-			e.conn = nil
-		}
+		e.closeIfSame(conn)
 	}
 	res.Status = "completed"
 	res.OpenCU = &reply
@@ -388,14 +368,7 @@ func openCUHelperMainUsing(in io.Reader, out io.Writer, first Job, checkSession 
 // binary. The returned release also allows recovery after a failed update.
 func (s *Service) PauseForUpdate() func() {
 	s.busy.Lock()
-	s.cuMu.Lock()
-	for _, e := range s.cu {
-		if e.timer != nil {
-			e.timer.Stop()
-		}
-		e.closeConn()
-	}
-	s.cuMu.Unlock()
+	s.CloseIdleOpenCU()
 	return s.busy.Unlock
 }
 

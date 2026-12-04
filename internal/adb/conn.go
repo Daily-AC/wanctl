@@ -26,34 +26,20 @@ type Conn struct {
 	nextID uint32
 }
 
-// hostBanner is what this side reports in CNXN. The feature list is the part
-// adbd acts on: shell_v2 is what makes an exit code available at all, and
-// without it a failed command is indistinguishable from a successful one.
-const hostBanner = "host::features=shell_v2,cmd,stat_v2"
+const (
+	hostBanner     = "host::features=shell_v2,cmd,stat_v2"
+	publicKeyGrace = 3 * time.Second // short wait for "Allow USB debugging?" dialog before returning ErrPublicKeyPending
+)
 
-// ErrPublicKeyPending means adbd has been handed this agent's public key and is
-// waiting for a human to accept it on the device. It is not a failure: the same
-// call succeeds once someone taps Allow, and callers should say so rather than
-// reporting a generic auth error.
+// ErrPublicKeyPending means adbd is showing an "Allow USB debugging?" prompt for our key.
 var ErrPublicKeyPending = errors.New("adb: the device is showing an \"Allow USB debugging?\" dialog for wanctl's key; accept it on the device screen")
 
-// publicKeyGrace is how long to wait for someone to answer that dialog before
-// reporting it. Short on purpose: the caller (elevate.ADB.Probe) is on a five
-// second budget, and "there is a dialog waiting" is a more useful answer than a
-// connection that hangs.
-const publicKeyGrace = 3 * time.Second
-
-// isTimeout reports whether err is a network read timeout.
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// Dial connects to an adbd and completes CNXN/AUTH.
-//
-// tlsConfig, when non-nil, is used if the device demands STLS (Android 11+
-// wireless debugging always does). A plain `adb tcpip` port does not, and
-// passing nil there is correct.
+// Dial connects to adbd and completes CNXN/AUTH (and STLS when demanded).
 func Dial(ctx context.Context, addr string, key *Key, tlsConfig TLSConfigFunc) (*Conn, error) {
 	var d net.Dialer
 	nc, err := d.DialContext(ctx, "tcp", addr)
@@ -62,9 +48,7 @@ func Dial(ctx context.Context, addr string, key *Key, tlsConfig TLSConfigFunc) (
 	}
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
-	// Start permissive: the very first packet a modern adbd sends already
-	// carries a zero checksum, so there is no window in which insisting on it
-	// would be correct.
+	// Modern adbd sends checksum=0 even on its initial CNXN; start permissive.
 	c := &Conn{c: nc, limit: maxPayload, features: map[string]bool{}, nextID: 1}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = nc.SetDeadline(deadline)
@@ -82,14 +66,12 @@ func (c *Conn) handshake(key *Key, tlsConfig TLSConfigFunc) error {
 		Data: []byte(hostBanner + "\x00")}); err != nil {
 		return err
 	}
-	sentPublicKey := false
-	upgraded := false
+	sentPublicKey, upgraded := false, false
 	for {
 		m, err := c.recv()
 		if err != nil {
 			if upgraded && isPeerAlert(err) {
-				// TLS 1.3 delivers adbd's verdict on our certificate here,
-				// after Handshake has already returned (see startTLS).
+				// TLS 1.3 delivers adbd's client-cert rejection on the first post-handshake read.
 				return keyRejected(err)
 			}
 			return err
@@ -107,33 +89,13 @@ func (c *Conn) handshake(key *Key, tlsConfig TLSConfigFunc) error {
 				return err
 			}
 			upgraded = true
-			// Nothing is sent here, and that silence is load-bearing. adbd
-			// calls handle_online() and send_connect() itself the instant the
-			// handshake succeeds (daemon/adb_wifi.cpp,
-			// adbd_wifi_secure_connect), so its CNXN is already on the way and
-			// the loop only has to keep reading.
-			//
-			// A second CNXN from this side reads as a brand-new connection:
-			// handle_new_connection() opens with handle_offline(), and for a
-			// use_tls transport it answers with another STLS request instead of
-			// coming back online. Everything still looks perfect — the banner
-			// parses, the features negotiate — and then every stream is dropped
-			// without a reply, because adb.cpp's A_OPEN case begins
-			// `if (!t->online || p->msg.arg0 == 0) break;`, a bare break with
-			// no CLSE and no log line.
-			//
-			// Measured on an OPPO PGBM10 (Android 14) on 2026-08-14: the extra
-			// CNXN put "host-32: offline" in logcat one millisecond after
-			// "adbd_wifi_secure_connect: connected host-32", and shell opens
-			// timed out from there on.
+			// Do NOT send a second CNXN: adbd immediately calls handle_online()+send_connect();
+			// a second CNXN takes the transport offline and drops all subsequent A_OPENs.
 		case cmdAuth:
 			if m.Arg0 != authToken {
 				return fmt.Errorf("adb: unexpected AUTH subtype %d", m.Arg0)
 			}
 			if sentPublicKey {
-				// adbd re-issued a token after being given the key, which means
-				// the human has not decided yet. Reporting a signature failure
-				// here would send someone hunting for a bug that is a dialog.
 				return ErrPublicKeyPending
 			}
 			sig, err := key.Sign(m.Data)
@@ -143,8 +105,6 @@ func (c *Conn) handshake(key *Key, tlsConfig TLSConfigFunc) error {
 			if err := c.send(message{Command: cmdAuth, Arg0: authSignature, Data: sig}); err != nil {
 				return err
 			}
-			// If the signature is not recognized adbd sends another token; the
-			// next iteration answers it with the public key instead.
 			next, err := c.recv()
 			if err != nil {
 				return err
@@ -160,17 +120,7 @@ func (c *Conn) handshake(key *Key, tlsConfig TLSConfigFunc) error {
 				return err
 			}
 			sentPublicKey = true
-			// From here adbd sends NOTHING until a human answers the "Allow USB
-			// debugging?" dialog it just raised — it does not re-issue a token
-			// and does not close the connection. Measured on a Xiaomi Mi 10
-			// Ultra (Android 11) on 2026-08-14: the dialog appears with this
-			// key's fingerprint and the socket simply goes quiet.
-			//
-			// Waiting for the caller's own deadline would surface that as a
-			// bare "i/o timeout", which says nothing about the dialog now
-			// waiting on the device's screen. Give it a short grace period —
-			// enough for someone already holding the phone — and otherwise
-			// report what is actually happening.
+			// adbd stays silent while showing the approval dialog; bound the wait.
 			if err := c.c.SetReadDeadline(time.Now().Add(publicKeyGrace)); err != nil {
 				return err
 			}
@@ -184,10 +134,6 @@ func (c *Conn) handshake(key *Key, tlsConfig TLSConfigFunc) error {
 			if err := c.c.SetReadDeadline(time.Time{}); err != nil {
 				return err
 			}
-			// After the key is offered, CNXN is the only signal that means
-			// accepted. Anything else — typically yet another token — means it
-			// was not, and looping back to wait for more would hang until the
-			// caller's deadline for no new information.
 			if m.Command != cmdCnxn {
 				return ErrPublicKeyPending
 			}

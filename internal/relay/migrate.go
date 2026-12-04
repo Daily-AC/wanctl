@@ -23,24 +23,16 @@ func runMigrations(db *sql.DB, files fs.FS) error {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
-	applied := make(map[int]bool)
-	rows, err := db.Query(`SELECT version FROM schema_migrations`)
+	versions, err := scanRows(db, func(r rowScanner) (int, error) {
+		var version int
+		return version, r.Scan(&version)
+	}, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return fmt.Errorf("list schema migrations: %w", err)
 	}
-	for rows.Next() {
-		var version int
-		if err := rows.Scan(&version); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan schema migration: %w", err)
-		}
-		applied[version] = true
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close schema migrations: %w", err)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("list schema migrations: %w", err)
+	applied := make(map[int]bool, len(versions))
+	for _, v := range versions {
+		applied[v] = true
 	}
 
 	entries, err := fs.Glob(files, "migrations/*.sql")

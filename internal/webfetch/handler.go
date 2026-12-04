@@ -36,62 +36,33 @@ const (
 	MaxURLBytes    = 8192
 	MaxOutputBytes = 32 << 10
 	MaxWriteBytes  = 2048
+	maxReadLines   = 1 << 20
+	maxLineNumber  = 1<<31 - 1
 )
 
-// Line bounds for read_text. maxReadLines is the device's own line budget, so
-// asking for more is a mistake worth naming here rather than silently clamping
-// on the far side. maxLineNumber is only an overflow guard: a caller may
-// legitimately start at line four million of a log.
-const (
-	maxReadLines  = 1 << 20
-	maxLineNumber = 1<<31 - 1
-)
-
-// Per-tool time budgets. An exec is whatever the device's own policy already
-// allows, and that includes builds and renders: the first real caller's job was
-// a ten-minute Blender run that a sixty-second ceiling turned into an unknown
-// outcome, and four hours is what a grant long enough to be walked away from
-// can actually spend on one operation. A file transfer is bounded by MaxWriteBytes / MaxOutputBytes, so a
-// slow one is a stuck one and must not hold a slot for half an hour. The
-// defaults are variables so a test can prove that changing one does not change
-// the replay identity of a call that never sent timeout_seconds.
+// Tunable budgets and caps (vars so tests can compress scales and verify
+// replay-hash stability across default changes).
 var (
-	MaxExecSeconds     = 14400
-	DefaultExecSeconds = 300
-	MaxFileSeconds     = 60
-	DefaultFileSeconds = 30
-)
-
-// Long jobs hold a slot for as long as they run, so these caps are what keeps
-// one grant from owning the adapter. They are variables so a test can compress
-// the scale.
-var (
+	MaxExecSeconds        = 14400
+	DefaultExecSeconds    = 300
+	MaxFileSeconds        = 60
+	DefaultFileSeconds    = 30
 	maxOperationsPerGrant = 4
 	maxOperations         = 64
+	staleGrace            = 90 * time.Second
 )
 
-// staleGrace is how long after a job's own deadline the adapter still expects to
-// write an outcome. Past that the result is genuinely unknown. It is a variable
-// so tests can compress the time scale instead of sleeping through a deadline.
-var staleGrace = 90 * time.Second
+var (
+	ticketPattern      = regexp.MustCompile(`^[0-9]{10}-[a-f0-9]{48}$`)
+	clientNoncePattern = regexp.MustCompile(`^[a-f0-9]{48}$`)
+	ridPattern         = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	sha256Pattern      = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
+)
 
-var ticketPattern = regexp.MustCompile(`^[0-9]{10}-[a-f0-9]{48}$`)
-var clientNoncePattern = regexp.MustCompile(`^[a-f0-9]{48}$`)
-
-// ticketFresh bounds the self-describing timestamp a browser ticket carries.
-// The envelope has to cover the longest life the ticket's own grant can have,
-// or the session URL would stop resolving while the grant it names is still
-// approved — the long-task case exactly. So it is the request window plus the
-// longest approvable grant, one value derived in delegation, never a literal
-// here. The future bound stays at 30 seconds of clock skew: a ticket claiming
-// to come from later than now is not a long job, it is a forged timestamp.
-// now is a parameter so the boundary can be tested without sleeping.
+// ticketFresh bounds a ticket's timestamp to [-delegation.TicketLifetime, +30s].
 func ticketFresh(issued, now time.Time) bool {
 	return !issued.After(now.Add(30*time.Second)) && now.Before(issued.Add(delegation.TicketLifetime))
 }
-
-var ridPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-var sha256Pattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 
 type Config struct {
 	Store        delegation.Store
@@ -124,31 +95,22 @@ type work struct {
 	operation Operation
 }
 
+// Operation is the canonical hashed replay payload; optional fields stay nil
+// when omitted so default changes never break replay hashes.
 type Operation struct {
-	Tool    string `json:"tool"`
-	Target  string `json:"target"`
-	Command string `json:"command,omitempty"`
-	Cwd     string `json:"cwd,omitempty"`
-	Path    string `json:"path,omitempty"`
-	Content string `json:"content,omitempty"`
-	// read_text paging. Nil for the same reason as Timeout: a default that the
-	// caller never sent must not become part of what the URL hashes to.
-	Offset *int `json:"offset,omitempty"`
-	Limit  *int `json:"limit,omitempty"`
-	// edit_text. New is required but may be empty, which deletes Old, so an
-	// empty replacement has one canonical form rather than being an omission.
-	Old string `json:"old,omitempty"`
-	New string `json:"new,omitempty"`
-	// Nil when the caller did not send all. An explicit all=false is a
-	// different URL from no all at all and has to stay one, or a caller that
-	// spells the default out cannot tell a replay from a fresh operation.
+	Tool        string `json:"tool"`
+	Target      string `json:"target"`
+	Command     string `json:"command,omitempty"`
+	Cwd         string `json:"cwd,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Content     string `json:"content,omitempty"`
+	Offset      *int   `json:"offset,omitempty"`
+	Limit       *int   `json:"limit,omitempty"`
+	Old         string `json:"old,omitempty"`
+	New         string `json:"new,omitempty"`
 	All         *bool  `json:"all,omitempty"`
 	ExpectedSHA string `json:"expected_sha256,omitempty"`
-	// Nil when the caller did not send timeout_seconds. The default is applied
-	// at dispatch and never written into the canonical payload: a replay of an
-	// identical URL must keep hashing the same way across a deploy that changes
-	// a default, or a lost-response retry turns into a 409.
-	Timeout *int `json:"timeout_seconds,omitempty"`
+	Timeout     *int   `json:"timeout_seconds,omitempty"`
 }
 
 func (o Operation) timeout() int {
@@ -159,10 +121,7 @@ func (o Operation) timeout() int {
 	return fallback
 }
 
-// effectiveDeadline is the moment after which this job cannot still be running:
-// its own timeout, or the end of the grant, whichever comes first. One value
-// drives execution, the advertised deadline_at and the stale-state inference,
-// so a client is never told to wait past the point where a result can arrive.
+// effectiveDeadline returns min(created+timeout, grantExpiry).
 func effectiveDeadline(created time.Time, timeout int, grantExpiry time.Time) time.Time {
 	deadline := created.Add(time.Duration(timeout) * time.Second)
 	if !grantExpiry.IsZero() && grantExpiry.Before(deadline) {
@@ -267,26 +226,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
-		h.respond(w, r, 405, map[string]any{"error": "GET required; HEAD never creates requests or runs tools"})
+		h.respondErr(w, r, 405, "GET required; HEAD never creates requests or runs tools")
 		return
 	}
 	if len(r.URL.RequestURI()) > MaxURLBytes {
-		h.respond(w, r, 414, map[string]any{"error": "URL exceeds 8192 bytes"})
+		h.respondErr(w, r, 414, "URL exceeds 8192 bytes")
 		return
 	}
 	if r.Header.Get("Origin") != "" {
-		h.respond(w, r, 403, map[string]any{"error": "cross-origin browser requests are not supported"})
+		h.respondErr(w, r, 403, "cross-origin browser requests are not supported")
 		return
 	}
 	if r.URL.Path == "/webfetch" || r.URL.Path == "/webfetch/" || r.URL.Path == "/webfetch/v1" {
 		h.respond(w, r, 200, discovery(h.cfg.PublicOrigin, h.cfg.PortalOrigin))
 		return
 	}
-	// A public, commonly fetched discovery URL must never carry a live ticket:
-	// extractors may reuse responses despite Cache-Control: no-store. The caller
-	// creates a unique fetch URL first; the server still generates the actual
-	// secret ticket independently. Repeating a nonce at the origin cannot recover
-	// an existing ticket or approved grant.
+	// Unique caller nonce avoids cached discovery pages; server still mints the secret ticket.
 	clientNonce := ""
 	if strings.HasPrefix(r.URL.Path, "/webfetch/new/") {
 		clientNonce = strings.TrimPrefix(r.URL.Path, "/webfetch/new/")
@@ -307,7 +262,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(parts) < 3 || parts[0] != "webfetch" || parts[1] != "s" || !ticketPattern.MatchString(parts[2]) {
-		h.respond(w, r, 404, map[string]any{"error": "not found"})
+		h.respondErr(w, r, 404, "not found")
 		return
 	}
 	ticket := parts[2]
@@ -319,12 +274,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		h.respond(w, r, 400, map[string]any{"error": "invalid URL encoding"})
+		h.respondErr(w, r, 400, "invalid URL encoding")
 		return
 	}
 	for _, values := range query {
 		if len(values) != 1 {
-			h.respond(w, r, 400, map[string]any{"error": "duplicate query parameter"})
+			h.respondErr(w, r, 400, "duplicate query parameter")
 			return
 		}
 	}
@@ -334,7 +289,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.rateAllowed("grant:"+id, 120) {
-		h.respond(w, r, 429, map[string]any{"error": "request rate exceeded"})
+		h.respondErr(w, r, 429, "request rate exceeded")
 		return
 	}
 	request, err := h.cfg.Store.GetDelegationByTicket(r.Context(), id, digest([]byte(ticket)))
@@ -343,10 +298,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, r, delegation.ErrExpired)
 			return
 		}
-		// Per client, not per TCP peer: behind the reverse proxy every
-		// request has the same peer, and one caller could spend everyone's.
 		if !h.rateAllowed("new:"+clientip.Key(r), 10) {
-			h.respond(w, r, 429, map[string]any{"error": "too many access requests"})
+			h.respondErr(w, r, 429, "too many access requests")
 			return
 		}
 		label := query.Get("label")
@@ -354,7 +307,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			label = "WebFetch AI"
 		}
 		if len(label) > 120 || strings.ContainsAny(label, "\r\n\x00") || !utf8.ValidString(label) {
-			h.respond(w, r, 400, map[string]any{"error": "invalid client label"})
+			h.respondErr(w, r, 400, "invalid client label")
 			return
 		}
 		request, err = h.cfg.Store.CreateDelegation(r.Context(), delegation.NewRequest{ID: id, TicketHash: digest([]byte(ticket)), TokenHash: digest([]byte(token)), Label: label, ControllerFingerprint: identity.Fingerprint, RequestExpiresAt: issued.Add(delegation.RequestWindow)})
@@ -395,21 +348,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 4 && parts[3] == "call":
 		op, err := parseOperation(query)
 		if err != nil {
-			log.Printf("webfetch: call rejected grant=%s reason=invalid_parameters", id)
-			h.respond(w, r, 400, map[string]any{"error": err.Error(), "error_code": "invalid_parameters", "status_url": h.statusURL(ticket), "instruction": "No job was created. Read status_url and correct the reported parameter. Copy a devices[].target exactly; do not guess device names or enumerate target formats."})
+			h.rejectCall(w, r, 400, ticket, id, "invalid_parameters", err.Error(), "No job was created. Read status_url and correct the reported parameter. Copy a devices[].target exactly; do not guess device names or enumerate target formats.", false)
 			return
 		}
 		if !access.Allows(op.Target) {
-			log.Printf("webfetch: call rejected grant=%s reason=target_not_allowed", id)
-			h.respond(w, r, 403, map[string]any{"error": "target is not in this delegation's allowed devices", "error_code": "target_not_allowed", "status_url": h.statusURL(ticket), "instruction": "No job was created. Only exact devices[].target values in status_url are allowed. Do not guess targets or try other devices."})
+			h.rejectCall(w, r, 403, ticket, id, "target_not_allowed", "target is not in this delegation's allowed devices", "No job was created. Only exact devices[].target values in status_url are allowed. Do not guess targets or try other devices.", false)
 			return
 		}
 		payload, _ := json.Marshal(op)
 		rid, hash := query.Get("rid"), digest(payload)
-		// Look the rid up before deciding anything about capacity. A client
-		// recovering a lost response replays the identical URL, and telling it
-		// "nothing ran, use a new rid" because the adapter happens to be full
-		// would run the same operation a second time.
+		// Check existing rid before capacity so replay recovery succeeds even when busy.
 		switch existing, err := h.cfg.Jobs.FindJob(r.Context(), id, rid); {
 		case err == nil && existing.PayloadHash != hash:
 			h.conflict(w, r, ticket, id)
@@ -421,20 +369,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, r, err)
 			return
 		}
-		// Only a genuinely new operation can be refused for capacity, and that
-		// refusal writes nothing: a job row spent on something that never ran
-		// would eat the caller's 64-job ledger allowance.
 		if !h.reserve(id) {
-			log.Printf("webfetch: call rejected grant=%s reason=adapter_busy", id)
-			h.respond(w, r, 429, map[string]any{
-				"error": "too many operations are already running; this one did not start", "error_code": "adapter_busy",
-				"execution_started": false, "status_url": h.statusURL(ticket),
-				"instruction": "No job was created and nothing ran under this rid. Read your running jobs' next_url until one finishes, then send this same URL again.",
-			})
+			h.rejectCall(w, r, 429, ticket, id, "adapter_busy", "too many operations are already running; this one did not start", "No job was created and nothing ran under this rid. Read your running jobs' next_url until one finishes, then send this same URL again.", true)
 			return
 		}
-		// Held until the dispatch goroutine takes ownership, so that an error or
-		// a panic anywhere between here and there still returns the slot.
+		// Held until dispatch takes ownership so errors/panics never leak a slot.
 		held := true
 		defer func() {
 			if held {
@@ -469,12 +408,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.jobResponse(w, r, ticket, job, false, op, access.ExpiresAt)
 	default:
-		h.respond(w, r, 404, map[string]any{"error": "not found"})
+		h.respondErr(w, r, 404, "not found")
 	}
 }
 
-// timeoutBounds is the per-tool ceiling and default, in seconds. exec may be a
-// build or a render; a file transfer of at most 32 KiB may not.
 func timeoutBounds(tool string) (ceiling, fallback int) {
 	if tool == "exec" {
 		return MaxExecSeconds, DefaultExecSeconds
@@ -482,10 +419,6 @@ func timeoutBounds(tool string) (ceiling, fallback int) {
 	return MaxFileSeconds, DefaultFileSeconds
 }
 
-// lineParam reads an optional 1-based line parameter. An absent one stays
-// absent for the same reason an absent timeout does: materializing today's
-// default into the canonical payload would make an identical URL hash
-// differently after a deploy that changes that default.
 func lineParam(q url.Values, key string, ceiling int) (*int, error) {
 	if !q.Has(key) {
 		return nil, nil
@@ -582,15 +515,10 @@ func parseOperation(q url.Values) (Operation, error) {
 	return op, nil
 }
 
-// unknownInstruction says what "unknown" means without naming a cause. The
-// adapter records that state for a lost transport, an overflowing output, a
-// recovered panic and an elapsed deadline alike; naming only the deadline told
-// the reader something false in three of the four cases.
+// unknownInstruction intentionally avoids naming a single cause (lost
+// transport, overflow, panic, or deadline all map to "unknown").
 const unknownInstruction = "The adapter lost track of this job before a result was recorded. It may have run on the device. Do not repeat it automatically: ask the human to check the device before you create a new request."
 
-// jobState downgrades a still-running job to "unknown" only once its effective
-// deadline has passed and the adapter has had staleGrace on top of that to write
-// an outcome. A fixed 90-second window reported healthy long jobs as unknown.
 func jobState(state string, now, deadline time.Time) string {
 	if state != "running" && state != "queued" {
 		return state
@@ -625,12 +553,7 @@ func (h *Handler) jobResponse(w http.ResponseWriter, r *http.Request, ticket str
 	h.respond(w, r, 200, data)
 }
 
-// dispatch runs one operation on its own goroutine, on a slot the caller has
-// already reserved. A long exec therefore cannot block another grant's short
-// call behind it, which a fixed worker pool did as soon as operations were
-// allowed to outlive a minute. The release is deferred here rather than inside
-// execute so that every exit — a result, a transport failure, a store write
-// that fails, a recovered panic — gives the slot back.
+// dispatch runs one operation on its own goroutine and always releases its slot.
 func (h *Handler) dispatch(task work) {
 	h.wg.Add(1)
 	go func() {
@@ -744,10 +667,7 @@ func (h *Handler) execute(task work) {
 	state = "done"
 }
 
-// recordFailure turns one operation's error into the result a model reads and
-// the state the ledger keeps. It is a method of its own so that each
-// classification can be tested without a device on the other end, which is the
-// only way to exercise the ones a healthy device never produces.
+// recordFailure classifies an operation error into ledger state and response fields.
 func (h *Handler) recordFailure(tool string, err error, result map[string]any) string {
 	result["error"] = boundedText(err.Error(), 4096)
 	var rejected *client.RejectError
@@ -755,17 +675,9 @@ func (h *Handler) recordFailure(tool string, err error, result map[string]any) s
 	var refused *client.FileOpError
 	var unsupported *client.UnsupportedError
 
-	// An UnsupportedError is not only a device saying it has never heard of this
-	// verb. internal/client raises the same error when the session simply ends
-	// after the request went out, and an edit committed a moment before the
-	// connection dropped is then indistinguishable from one that never started.
-	// A read pays nothing for that confusion — neither case wrote anything — but
-	// for an edit it is the difference between "send it again" and "a file may
-	// already have changed", so an edit keeps the cause-neutral unknown until
-	// the client can tell the two apart.
+	// client.UnsupportedError also fires on a mid-reply disconnect, so edit_text
+	// stays "unknown" rather than claiming nothing ran.
 	tooOld := errors.As(err, &unsupported) && tool != "edit_text"
-	// The device answered and said what it did. Anything else is a lost outcome,
-	// and for a tool that can change the device that is unknown.
 	decided := errors.As(err, &rejected) || errors.As(err, &untrusted) ||
 		errors.As(err, &refused) || tooOld
 
@@ -775,16 +687,9 @@ func (h *Handler) recordFailure(tool string, err error, result map[string]any) s
 		result["instruction"] = unknownInstruction
 	}
 	if errors.As(err, &unsupported) && !tooOld {
-		// The client's own sentence names a cause it cannot know. Replace it
-		// rather than let a model read "run wanctl update" as "nothing ran".
 		result["error"] = "the device session ended without an answer to this edit. An agent too old to know edit_text ends it that way, and so does an edit that was applied just before its reply was lost; the adapter cannot tell those apart."
 	}
 	if errors.As(err, &refused) {
-		// A refused read or edit did not replace the target file, and the
-		// caller's way out is a corrected operation — which is a different
-		// operation, so it needs a new rid. Saying only "failed" would strand
-		// it: the rules forbid reusing a rid with new arguments and forbid a new
-		// rid after a failure whose effect is unknown. This one is not unknown.
 		result["error_code"], result["execution_started"] = "file_refused", false
 		if r := refused.Result; r != nil {
 			if r.SHA256 != "" {
@@ -919,17 +824,26 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-// conflict answers a rid that already names a different operation. It carries
-// no execution_started and no invitation to pick a new rid: the earlier
-// operation under this rid may well have run, and a model that reads "nothing
-// ran" here will happily run the work twice.
+// conflict answers a rid already bound to different arguments; deliberately
+// omits execution_started so the caller inspects status_url before retrying.
 func (h *Handler) conflict(w http.ResponseWriter, r *http.Request, ticket, grant string) {
-	log.Printf("webfetch: call rejected grant=%s reason=rid_conflict", grant)
-	h.respond(w, r, 409, map[string]any{
-		"error":      "this rid already names a different operation; its arguments do not match the ones recorded",
-		"error_code": "rid_conflict", "status_url": h.statusURL(ticket),
-		"instruction": "Stop here. Nothing ran just now, but the earlier operation recorded under this rid may have. Read status_url and find out what it did before you decide anything else. Do not resend this URL, and do not move the same work to another rid until you know.",
-	})
+	h.rejectCall(w, r, 409, ticket, grant, "rid_conflict",
+		"this rid already names a different operation; its arguments do not match the ones recorded",
+		"Stop here. Nothing ran just now, but the earlier operation recorded under this rid may have. Read status_url and find out what it did before you decide anything else. Do not resend this URL, and do not move the same work to another rid until you know.",
+		false)
+}
+
+func (h *Handler) rejectCall(w http.ResponseWriter, r *http.Request, status int, ticket, grant, code, msg, instruction string, notStarted bool) {
+	log.Printf("webfetch: call rejected grant=%s reason=%s", grant, code)
+	body := map[string]any{"error": msg, "error_code": code, "status_url": h.statusURL(ticket), "instruction": instruction}
+	if notStarted {
+		body["execution_started"] = false
+	}
+	h.respond(w, r, status, body)
+}
+
+func (h *Handler) respondErr(w http.ResponseWriter, r *http.Request, status int, message string) {
+	h.respond(w, r, status, map[string]any{"error": message})
 }
 
 func (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error) {
@@ -946,7 +860,7 @@ func (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, delegation.ErrLimit):
 		status, message = 429, "request or job limit exceeded"
 	}
-	h.respond(w, r, status, map[string]any{"error": message})
+	h.respondErr(w, r, status, message)
 }
 
 var responseTemplate = template.Must(template.New("response").Parse(`<!doctype html>

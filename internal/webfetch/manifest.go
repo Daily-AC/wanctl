@@ -9,28 +9,17 @@ import (
 	"wanctl/internal/protocol"
 )
 
-// The two file tools are the ones a model has to be taught, because the habit
-// they replace — cat and sed over exec — looks like it works. These read as
-// instructions to follow rather than as feature descriptions: when to reach for
-// the tool, what the reply means, and what to do about each way it can refuse.
 var (
 	readDescription = "Read a line range of a UTF-8 text file, natively on the device: no shell parses anything, so it behaves the same on Linux, macOS, Windows and Android. Use this, not exec with cat/head/sed/Get-Content, whenever you want to LOOK at a file. Without offset and limit you get lines 1-2000. The reply says exactly what you got — first_line, last_line, the file's total_lines and size_bytes, and sha256 OF THE WHOLE FILE: keep that sha and pass it to edit_text as expected_sha256, which is how you prove you are patching the text you read. Paging: while last_line is below total_lines, read on with offset=last_line+1 under a NEW rid. truncated=true means the response cap cut the range on a line boundary and next_offset names the line to resume at, so nothing is lost and nothing repeats. long_line names a single line too large to return whole — do not ask for that line again, read it with exec (sed/cut). A file that is not UTF-8 text is refused; do not retry it here. Replaying a read URL under its original rid returns that job's STORED content, not a fresh look at the file — read again under a new rid when you need the file as it is now."
 
 	editDescription = "Replace an exact string inside a text file, in place, natively on the device. This is how you CHANGE a file that already exists: nothing you send is parsed by a shell, so $, quotes and newlines arrive literally; the rest of the file is preserved byte for byte, CRLF stays CRLF and the mode is kept; and the write is atomic, so a reader never sees half a file. Prefer it over write_text, which replaces the whole file and silently discards anything written since you last read it. Workflow: read_text the file, copy its sha256 into expected_sha256, and put enough surrounding text in old that it matches exactly once. Every refusal leaves the file untouched and carries execution_started: false, so fix the input and send the corrected edit under a NEW rid: 'not found' means your old text does not appear (read the file again rather than guessing at whitespace), 'occurs N times' means add context or pass all=true, and 'changed since it was read' carries the file's current sha256. old and new travel inside the URL, which is capped at " + strconv.Itoa(MaxURLBytes) + " bytes in total, so edit one span at a time rather than rewriting a whole file. An edit needs the device's WRITE permission, exactly like write_text."
 )
 
-// The adapter publishes the exact transport target. Clients must not need
-// knowledge of wanctl's internal namespace conventions to address a device.
 type manifestDevice struct {
 	delegation.Device
 	Target string `json:"target"`
 }
 
-// The reader is a capable model with one URL-reading tool, so this document is a
-// procedure, not an argument. Everything here is either a step it must take, a
-// rule it must not break, or a sentence it must relay to the human. The two
-// moments a human has to act are named, because the model has to say which one
-// it is asking for.
 func humanCheckpoints() []map[string]any {
 	return []map[string]any{
 		{
@@ -50,9 +39,6 @@ func humanCheckpoints() []map[string]any {
 	}
 }
 
-// Security rules keep their meaning from the previous revision; only the wording
-// is shorter. They are keyed so a client (or a test) can read a specific rule
-// instead of matching prose.
 func securityRules() map[string]any {
 	return map[string]any{
 		"client_nonce_per_conversation":         "Generate a fresh client_nonce for every conversation. Never reuse a sample, another conversation's value, or anything you did not generate randomly.",
@@ -71,20 +57,13 @@ func securityRules() map[string]any {
 func discovery(publicOrigin, portalOrigin string) map[string]any {
 	return map[string]any{
 		"title": "wanctl WebFetch", "status": "start",
-		"entry_url":          publicOrigin + "/webfetch/v1",
-		"start_url_template": publicOrigin + "/webfetch/new/{client_nonce}",
-		"owner_start_url":    portalOrigin + "/webfetch/connect",
-		// The same instructions as an Agent Skill file, for a client whose host
-		// can load one once instead of being told the protocol every conversation.
+		"entry_url":           publicOrigin + "/webfetch/v1",
+		"start_url_template":  publicOrigin + "/webfetch/new/{client_nonce}",
+		"owner_start_url":     portalOrigin + "/webfetch/connect",
 		"skill_url":           portalOrigin + "/webfetch/skill",
 		"client_nonce_format": "48 lowercase hexadecimal characters from 24 fresh cryptographically random bytes",
 		"summary":             "Run commands and read or write text files on the human's own devices, using only your URL-reading tool. You lead; the human acts twice.",
-		// The primitives and the dev loop are not written here. They are
-		// rendered from the same catalog the CLI's `wanctl help --instructions`
-		// and the MCP server's instructions field render from, narrowed to the
-		// four tools a delegated session actually has, so a rule cannot be
-		// fixed on one surface and stay wrong on this one (issue #100).
-		"instructions": catalog.DelegatedInstructions(),
+		"instructions":        catalog.DelegatedInstructions(),
 		"procedure": []string{
 			"1. Generate a client_nonce in client_nonce_format and substitute it into start_url_template. Never fetch the literal template.",
 			"2. GET that complete URL. Check that the response echoes your client_nonce; a different value means you read a cached response, so start over with a new nonce.",
@@ -106,9 +85,6 @@ func (h *Handler) statusURL(ticket string) string {
 	return h.sessionURL(ticket) + "?check=" + strconv.FormatInt(time.Now().UnixNano(), 10)
 }
 
-// continuationPrompt is the text to put in front of the human right now: one
-// sentence they act on, one sentence that lets any later turn resume from the
-// URL alone. Both languages ship, because both portal pages already do.
 func (h *Handler) continuationPrompt(statusURL string) string {
 	return "Read " + statusURL + " to continue: it carries the current status, devices[].target, call_endpoint, tools[].call_url_template and the security rules, including retrying a lost response on the identical URL under the same rid. Keep that URL and the exec call_url_template in your reply so a later turn can pick up from here; do not create a second authorization request or approve anything yourself."
 }

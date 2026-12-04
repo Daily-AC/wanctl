@@ -259,9 +259,7 @@ func (w *workspace) finishLocked(id string, code int, err error) {
 	if j.done {
 		return
 	}
-	if !j.done {
-		close(j.finished)
-	}
+	close(j.finished)
 	j.code, j.done, j.state = code, true, "done"
 	if err != nil {
 		j.err = err.Error()
@@ -296,12 +294,7 @@ func (a *Agent) startWorkspaceCommand(w *workspace, fp, peer string, m protocol.
 			return err
 		}
 	} else {
-		// Without a cwd the command runs wherever the shell is now, and an
-		// earlier command may have moved it away from the root. The policy
-		// decision, the approval card and the audit line have to name that
-		// directory: a directory-scoped rule is a statement about where a
-		// command runs. The shell cannot move before this command starts —
-		// this request is the workspace's active one until it finishes.
+		// Policy, approval, and audit must see the shell's actual cwd.
 		cwd = w.currentDir()
 	}
 	stillPending := func() bool {
@@ -309,8 +302,6 @@ func (a *Agent) startWorkspaceCommand(w *workspace, fp, peer string, m protocol.
 		defer w.mu.Unlock()
 		return w.stateLocked() == "open" && w.active == m.RequestID && !w.jobs[m.RequestID].done
 	}
-	// The gate canonicalizes this actual shell directory for late approvals;
-	// existing directory rules and audit entries retain the shell's spelling.
 	ok, decision := a.gate(policy.Request{Kind: policy.KindExec, Cmd: m.Command, Cwd: cwd, Peer: fp}, stillPending, audit.workspaceCheck)
 	if ok && audit.workspaceCheck != nil && !audit.workspaceCheck() {
 		ok, decision = false, "workspace access inactive"
@@ -337,10 +328,6 @@ func (a *Agent) startWorkspaceCommand(w *workspace, fp, peer string, m protocol.
 			changeDir = cwd
 		}
 		code, runErr := w.shell.ExecInDirContext(ctx, source, changeDir, workspaceWriter{w, m.RequestID})
-		// Reported with the result so a caller that shows the directory, as
-		// `wanctl shell` does in its prompt, needs no second command for it.
-		// Asked before the job counts as finished: the shell cannot move in
-		// between, because this request is still the workspace's active one.
 		dirAfter := ""
 		if runErr == nil {
 			dirAfter = w.currentDir()
@@ -354,13 +341,9 @@ func (a *Agent) startWorkspaceCommand(w *workspace, fp, peer string, m protocol.
 	return nil
 }
 
-// workspaceDirTimeout bounds asking the shell where it is. A shell that cannot
-// print its directory in this long is not going to run the command either.
 const workspaceDirTimeout = 10 * time.Second
 
-// currentDir is the directory the workspace shell is in, or "" when the shell
-// cannot say. "" is the safe unknown: no directory-scoped rule matches it, so
-// the command needs a global rule, bypass mode or a human's approval.
+// currentDir returns the shell's cwd or "" (never matches directory-scoped rules).
 func (w *workspace) currentDir() string {
 	ctx, cancel := context.WithTimeout(w.ctx, workspaceDirTimeout)
 	defer cancel()
@@ -371,9 +354,7 @@ func (w *workspace) currentDir() string {
 	return dir
 }
 
-// Scripts must execute in the existing shell to preserve cd/export. Keep the
-// exact encoded command for the existing policy/hash contract, and verify on
-// the DEVICE that it authorizes precisely the source we are about to submit.
+// workspaceSource verifies on the device that m.Command authorizes m.Script.
 func (a *Agent) workspaceSource(m protocol.Message) (string, error) {
 	if m.Script == "" {
 		if m.Interp != "" || m.Action == "exec_script" {
@@ -405,9 +386,6 @@ func (a *Agent) workspaceSource(m protocol.Message) (string, error) {
 	return script.SessionSource(in, []byte(m.Script))
 }
 
-// Wait beside the process, not by reconnecting from the controller. This
-// removes an entire network handshake/poll from normal short commands while
-// preserving asynchronous execution and reconnection for longer work.
 func (w *workspace) wait(id string, milliseconds int) {
 	if milliseconds <= 0 {
 		return
@@ -446,15 +424,8 @@ func (a *Agent) closeWorkspaces() {
 	}
 }
 
-// workspacesBusy reports whether restarting would cut off workspace work: a
-// command waiting for approval or running in a workspace shell, or a
-// controller connected over a reusable workspace link.
-//
-// An idle workspace is not work. Nothing reaps workspaces, so counting every
-// open one kept a device that had used `wanctl workspace` off every later
-// release (found 2026-10-02). A restart costs an idle workspace its shell state; the
-// controller's next request is told the workspace is unknown and opens a new
-// one.
+// workspacesBusy reports active workspace commands or open workspace links;
+// idle workspaces do not block updates.
 func (a *Agent) workspacesBusy() bool {
 	a.workspaceMu.Lock()
 	defer a.workspaceMu.Unlock()

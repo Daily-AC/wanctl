@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"image/jpeg"
 	"io"
@@ -26,6 +25,26 @@ import (
 
 func cmdScreenshot(ctx context.Context, args []string) error { return cmdDesktop(ctx, args, false) }
 func cmdAct(ctx context.Context, args []string) error        { return cmdDesktop(ctx, args, true) }
+
+func readInlineOrFile(name, inline, path string, maxBytes int64) ([]byte, error) {
+	if inline != "" && path != "" {
+		return nil, fmt.Errorf("use either --%s or --%s-file", name, name)
+	}
+	if path == "" {
+		return []byte(inline), nil
+	}
+	var r io.Reader = os.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		r = f
+	}
+	return io.ReadAll(io.LimitReader(r, maxBytes))
+}
+
 func cmdDesktop(ctx context.Context, args []string, act bool) error {
 	ctx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -33,7 +52,7 @@ func cmdDesktop(ctx context.Context, args []string, act bool) error {
 	if act {
 		name = "act"
 	}
-	fs := withHelp(flag.NewFlagSet(name, flag.ContinueOnError))
+	fs := contFlagSet(name)
 	target := fs.String("target", "", "device ID or unique name")
 	output := fs.String("o", "", "legacy image file or OpenCU output directory; - writes the complete result to stdout")
 	id := fs.String("screenshot-id", "", "screenshot coordinate reference")
@@ -70,47 +89,16 @@ func cmdDesktop(ctx context.Context, args []string, act bool) error {
 		if actions != "" || actionsFile != "" {
 			return errors.New("OpenCU mode is mutually exclusive with actions")
 		}
-		var err error
-		if arguments != "" && argumentsFile != "" {
-			return errors.New("use either --arguments or --arguments-file")
+		raw, err := readInlineOrFile("arguments", arguments, argumentsFile, 1<<20)
+		if err != nil {
+			return err
 		}
-		req.Arguments = json.RawMessage(arguments)
-		if argumentsFile != "" {
-			var r io.Reader = os.Stdin
-			if argumentsFile != "-" {
-				f, err := os.Open(argumentsFile)
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				r = f
-			}
-			req.Arguments, err = io.ReadAll(io.LimitReader(r, 1<<20))
-			if err != nil {
-				return err
-			}
-		}
+		req.Arguments = raw
 	}
 	if act && !openCU {
-		if actions != "" && actionsFile != "" {
-			return errors.New("use either --actions or --actions-file")
-		}
-		raw := []byte(actions)
-		if actionsFile != "" {
-			var r io.Reader = os.Stdin
-			if actionsFile != "-" {
-				f, err := os.Open(actionsFile)
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				r = f
-			}
-			var err error
-			raw, err = io.ReadAll(io.LimitReader(r, 1<<20))
-			if err != nil {
-				return err
-			}
+		raw, err := readInlineOrFile("actions", actions, actionsFile, 1<<20)
+		if err != nil {
+			return err
 		}
 		if err := decodeActions(raw, &req.Actions); err != nil {
 			return err
@@ -125,46 +113,45 @@ func cmdDesktop(ctx context.Context, args []string, act bool) error {
 	if err := desktop.Validate(name, &req); err != nil {
 		return err
 	}
-	c, err := client.New()
-	if err != nil {
-		return err
-	}
-	var res *client.DesktopResponse
-	if act {
-		res, err = c.Act(ctx, *target, req)
-	} else {
-		res, err = c.Screenshot(ctx, *target, via, req)
-	}
-	if res != nil {
-		// A lost image after an act header still contains useful completed-action
-		// evidence. Preserve it, but never disguise an incomplete exchange as done.
+	return withClient(func(c *client.Client) error {
+		var res *client.DesktopResponse
+		var err error
+		if act {
+			res, err = c.Act(ctx, *target, req)
+		} else {
+			res, err = c.Screenshot(ctx, *target, via, req)
+		}
+		if res != nil {
+			// Preserve partial act evidence when the trailing image transfer fails, without reporting completed.
+			if err != nil {
+				res.Result.Status = "unknown"
+				res.Result.Error = err.Error()
+			}
+			if outputErr := writeDesktopOutput(res, *target, *output, os.Stdout, os.Stderr); outputErr != nil {
+				return outputErr
+			}
+		}
 		if err != nil {
-			res.Result.Status = "unknown"
-			res.Result.Error = err.Error()
+			return err
 		}
-		if outputErr := writeDesktopOutput(res, *target, *output, os.Stdout, os.Stderr); outputErr != nil {
-			return outputErr
+		if res.Result.OpenCU != nil && len(res.Result.OpenCU.Result) > 0 {
+			var r struct {
+				IsError bool `json:"isError"`
+			}
+			_ = json.Unmarshal(res.Result.OpenCU.Result, &r)
+			if r.IsError {
+				return errors.New("OpenCU tool returned isError; inspect the result; do not retry automatically")
+			}
 		}
-	}
-	if err != nil {
-		return err
-	}
-	if res.Result.OpenCU != nil && len(res.Result.OpenCU.Result) > 0 {
-		var r struct {
-			IsError bool `json:"isError"`
+		if res.Result.Status != "completed" {
+			return errors.New(res.Result.Error)
 		}
-		_ = json.Unmarshal(res.Result.OpenCU.Result, &r)
-		if r.IsError {
-			return errors.New("OpenCU tool returned isError; inspect the result; do not retry automatically")
-		}
-	}
-	if res.Result.Status != "completed" {
-		return errors.New(res.Result.Error)
-	}
-	return nil
+		return nil
+	})
 }
+
 func decodeActions(raw []byte, actions *[]protocol.DesktopAction) error {
-	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if err := d.Decode(actions); err != nil {
 		return errors.New("invalid actions JSON; see wanctl help act")
@@ -174,21 +161,22 @@ func decodeActions(raw []byte, actions *[]protocol.DesktopAction) error {
 	}
 	return nil
 }
+
 func parseDesktopRegion(s string) (protocol.Rect, error) {
 	fields := strings.Split(s, ",")
-	var n [4]int
 	if len(fields) != 4 {
 		return protocol.Rect{}, errors.New("region must be x,y,width,height")
 	}
+	var n [4]int
 	for i, v := range fields {
 		var err error
-		n[i], err = strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
+		if n[i], err = strconv.Atoi(strings.TrimSpace(v)); err != nil {
 			return protocol.Rect{}, errors.New("region needs four integers")
 		}
 	}
 	return protocol.Rect{X: n[0], Y: n[1], Width: n[2], Height: n[3]}, nil
 }
+
 func writeDesktopOutput(res *client.DesktopResponse, target, path string, stdout, stderr io.Writer) error {
 	if res.Result.OpenCU != nil {
 		return writeOpenCUOutput(res.Result, path, stdout, stderr)
@@ -211,13 +199,9 @@ func writeDesktopOutput(res *client.DesktopResponse, target, path string, stdout
 			if res.Legacy {
 				ext = "png"
 			}
-			if target == "" {
-				target = "device"
-			}
-			target = strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(target)
+			target = strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(orDefault(target, "device"))
 			path = fmt.Sprintf("screenshot-%s-%s.%s", target, time.Now().Format("20060102-150405.000"), ext)
 		}
-		// Captured screens can contain personal information. Keep them private.
 		if err := os.WriteFile(path, res.Image, 0o600); err != nil {
 			return err
 		}
@@ -229,8 +213,6 @@ func writeDesktopOutput(res *client.DesktopResponse, target, path string, stdout
 	return json.NewEncoder(stdout).Encode(out)
 }
 
-// Keep the raw result and decode every image into its own private PNG or JPEG file.
-// Text and metadata stay in stdout JSON, with paths replacing base64 payloads.
 func writeOpenCUOutput(res protocol.DesktopResult, dir string, stdout, stderr io.Writer) error {
 	r := res.OpenCU
 	if opencu.ErrorCode(r.Result) == "PERSON_ACTIVE" {
@@ -253,7 +235,7 @@ func writeOpenCUOutput(res protocol.DesktopResult, dir string, stdout, stderr io
 	if dir == "" {
 		dir, err = os.MkdirTemp("", "wanctl-opencu-")
 	} else {
-		err = os.MkdirAll(dir, 0700)
+		err = os.MkdirAll(dir, 0o700)
 	}
 	if err != nil {
 		return err
@@ -285,18 +267,14 @@ func writeOpenCUOutput(res protocol.DesktopResult, dir string, stdout, stderr io
 			return fmt.Errorf("invalid OpenCU PNG/JPEG content; raw result saved to %s", resultPath)
 		}
 		data, err := base64.StdEncoding.DecodeString(encoded)
-		ext := "png"
+		ext, format := "png", "PNG"
 		valid := err == nil && len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n"
 		if mime == "image/jpeg" {
-			ext = "jpg"
+			ext, format = "jpg", "JPEG"
 			_, decodeErr := jpeg.DecodeConfig(bytes.NewReader(data))
 			valid = err == nil && decodeErr == nil
 		}
 		if !valid {
-			format := "PNG"
-			if mime == "image/jpeg" {
-				format = "JPEG"
-			}
 			return fmt.Errorf("invalid OpenCU %s data; raw result saved to %s", format, resultPath)
 		}
 		imagePath, err := writeOpenCUFile(dir, "opencu-image-*."+ext, data)
@@ -312,8 +290,7 @@ func writeOpenCUOutput(res protocol.DesktopResult, dir string, stdout, stderr io
 	return json.NewEncoder(stdout).Encode(result)
 }
 
-// CreateTemp provides unique names and 0600 permissions even in an existing
-// output directory. Never overwrite an earlier call's image or follow a symlink.
+// writeOpenCUFile uses CreateTemp for unique 0600 files without overwriting or following symlinks.
 func writeOpenCUFile(dir, pattern string, data []byte) (string, error) {
 	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {

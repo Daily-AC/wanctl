@@ -22,21 +22,17 @@ import (
 	"wanctl/internal/versionmeta"
 )
 
-const AndroidURLEnv = "WANCTL_OPENCU_ANDROID_URL"
-const AndroidReleaseURL = "https://github.com/Daily-AC/opencu/releases/latest/download/"
-const MaxAndroidJar = 64 << 20
-const AndroidRefresh = 24 * time.Hour
+const (
+	AndroidURLEnv        = "WANCTL_OPENCU_ANDROID_URL"
+	AndroidReleaseURL    = "https://github.com/Daily-AC/opencu/releases/latest/download/"
+	MaxAndroidJar        = 64 << 20
+	AndroidRefresh       = 24 * time.Hour
+	androidRefreshBudget = 10 * time.Second // bounds refresh when an engine is already cached/built-in
+	maxAndroidFailure    = 512
+	AndroidNeedsApp      = "OpenCU on Android needs the wanctl app (APK); Termux and plain binaries are not supported"
+)
 
-// androidRefreshBudget bounds a refresh when an engine is already available.
-// A network that cannot reach the release must not stall the call that happens
-// to be first in a 24-hour interval for the HTTP client's full 90 seconds.
-const androidRefreshBudget = 10 * time.Second
-
-// errBuiltInCurrent ends a refresh whose manifest offers nothing newer than the
-// engine built into this binary, so there is no jar to download.
 var errBuiltInCurrent = errors.New("the built-in Android engine is current")
-
-const AndroidNeedsApp = "OpenCU on Android needs the wanctl app (APK); Termux and plain binaries are not supported"
 
 type AndroidManifest struct {
 	Name    string `json:"name"`
@@ -304,8 +300,7 @@ func (c *AndroidCache) verify(m AndroidManifest) error {
 	return err
 }
 
-// load reads a cached jar into memory and returns it only if its size and
-// SHA-256 match m. The returned bytes, not the file, are what gets placed.
+// load reads a cached jar into memory and verifies its size and SHA-256.
 func (c *AndroidCache) load(m AndroidManifest) (string, error) {
 	if err := m.validate(); err != nil {
 		return "", err
@@ -317,22 +312,27 @@ func (c *AndroidCache) load(m AndroidManifest) (string, error) {
 	defer f.Close()
 	var jar strings.Builder
 	jar.Grow(int(m.Size))
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(&jar, h), io.LimitReader(f, m.Size+1))
+	n, sum, err := copyHashed(&jar, f, m.Size)
 	if err != nil {
 		return "", err
 	}
 	if n != m.Size {
 		return "", errors.New("cached jar size mismatch")
 	}
-	if hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
+	if sum != m.SHA256 {
 		return "", errors.New("cached jar SHA-256 mismatch")
 	}
 	return jar.String(), nil
 }
 
-// maxAndroidFailure bounds the diagnostic kept with the cache state.
-const maxAndroidFailure = 512
+func copyHashed(dst io.Writer, src io.Reader, limit int64) (int64, string, error) {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, limit+1))
+	if err != nil {
+		return n, "", err
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
 
 func boundFailure(s string) string {
 	if len(s) <= maxAndroidFailure {
@@ -459,15 +459,14 @@ func (c *AndroidCache) fetch(ctx context.Context) (AndroidManifest, error) {
 	}
 	defer res.Body.Close()
 	err = atomicCacheFile(c.dir, filepath.Base(c.path(m)), func(f *os.File) error {
-		h := sha256.New()
-		n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(res.Body, m.Size+1))
+		n, sum, err := copyHashed(f, res.Body, m.Size)
 		if err != nil {
 			return downloadError("opencu-android.jar", responseURL(res, nil), 0, err)
 		}
 		if n != m.Size {
 			return fmt.Errorf("jar size mismatch: got %d, want %d", n, m.Size)
 		}
-		if hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
+		if sum != m.SHA256 {
 			return errors.New("jar SHA-256 mismatch")
 		}
 		return nil

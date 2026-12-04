@@ -12,16 +12,14 @@ type TokenStore interface {
 	Resolve(token string) (namespace string, ok bool)
 }
 
-// restrictedToken reports a credential kind that carries limits a namespace-only
-// lookup cannot express: a WebFetch delegation or a scoped command token. Every
-// legacy path that maps a token to a bare namespace refuses these by prefix.
+// restrictedToken identifies delegated/scoped credentials that namespace-only
+// lookups must refuse by prefix.
 func restrictedToken(token string) bool {
 	return strings.HasPrefix(token, "wfd_") || strings.HasPrefix(token, delegation.ScopedTokenPrefix)
 }
 
-// ResolveAccess preserves device scope when a store supports delegation. The
-// legacy Resolve method must never resolve delegated credentials: callers of
-// that method are agent and account-management endpoints.
+// ResolveAccess preserves device scope when a store supports delegation. Legacy
+// Resolve must never accept restricted credentials.
 func ResolveAccess(store TokenStore, token string) (delegation.Access, bool) {
 	if scoped, ok := store.(interface {
 		ResolveAccess(string) (delegation.Access, bool)
@@ -33,16 +31,13 @@ func ResolveAccess(store TokenStore, token string) (delegation.Access, bool) {
 		if restrictedToken(token) && !a.Delegated {
 			return delegation.Access{}, false
 		}
-		// A scoped command token and its prefix are the same fact: one never
-		// appears without the other, whichever store vouched for it.
 		if (a.ExecOnly != "") != strings.HasPrefix(token, delegation.ScopedTokenPrefix) {
 			return delegation.Access{}, false
 		}
 		if a.CredentialID == "" {
 			a.CredentialID = HashToken(token)
 		}
-		// A scoped token is held by whichever controller the owner gave it to,
-		// so it has no controller binding; every other delegation has one.
+		// Scoped tokens have no controller binding; all other delegations require one.
 		if a.Delegated && (a.GrantID == "" || (a.ControllerFingerprint == "" && a.ExecOnly == "") || len(a.Devices) == 0 || a.ExpiresAt.IsZero() || !time.Now().Before(a.ExpiresAt)) {
 			return delegation.Access{}, false
 		}
@@ -51,7 +46,6 @@ func ResolveAccess(store TokenStore, token string) (delegation.Access, bool) {
 		}
 		return a, true
 	}
-	// A legacy store cannot express a restricted credential's limits.
 	if restrictedToken(token) {
 		return delegation.Access{}, false
 	}
@@ -61,8 +55,7 @@ func ResolveAccess(store TokenStore, token string) (delegation.Access, bool) {
 
 type envTokenStore map[string]string
 
-// EnvTokenStore builds a static store from "token:ns,token:ns" (used for the
-// foundation milestone; later replaced by a Postgres-backed implementation).
+// EnvTokenStore builds a static store from "token:ns,token:ns".
 func EnvTokenStore(spec string) TokenStore {
 	m := envTokenStore{}
 	for _, pair := range strings.Split(spec, ",") {

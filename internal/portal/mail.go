@@ -15,16 +15,12 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
-	"net/url"
 	"strings"
 	"time"
 )
 
 const approvalMailSubject = "wanctl 访问申请已通过 · Access approved"
 
-// mailContent is one message in both forms a mail client may show: the HTML
-// where it renders HTML, the text where it does not. Notification previews
-// often read the text part even in clients that render the HTML.
 type mailContent struct {
 	subject, text, html string
 }
@@ -39,20 +35,10 @@ type smtpSender struct {
 
 func (s *Server) mailEnabled() bool { return s.mail != nil }
 
-// The approval mail is a file under web/ for the reasons the auth pages are
-// (see pages.go): tools/portalpreview renders the exact bytes that are sent,
-// and html/template escapes the GitHub login by context. handleAsset never
-// serves .html, so the template is not reachable as a URL.
 var approvalMailPage = template.Must(template.ParseFS(assets, "web/mail-approved.html"))
 
-// approvalMail tells an applicant they are in. It says three things: they
-// were approved, where to sign in (the one link, once), and why this mail
-// reached them. Both languages, because the address is all we know of them.
 func approvalMail(login, origin string) (mailContent, error) {
-	host := origin
-	if u, err := url.Parse(origin); err == nil && u.Host != "" {
-		host = u.Host
-	}
+	host := urlHost(origin, origin)
 	link := origin + "/"
 	var page bytes.Buffer
 	if err := approvalMailPage.Execute(&page, struct{ Login, Host, Link string }{login, host, link}); err != nil {
@@ -67,8 +53,7 @@ func approvalMail(login, origin string) (mailContent, error) {
 	return mailContent{subject: approvalMailSubject, text: text, html: page.String()}, nil
 }
 
-// mailMessage is multipart/alternative, text first: a client shows the last
-// part it can render.
+// mailMessage builds multipart/alternative (text first, HTML second).
 func mailMessage(from, to *mail.Address, m mailContent) []byte {
 	var body bytes.Buffer
 	parts := multipart.NewWriter(&body)
@@ -154,15 +139,11 @@ func (s *smtpSender) sendConn(conn net.Conn, host, port string, config *tls.Conf
 	if err := writer.Close(); err != nil {
 		return smtpStep("data", err)
 	}
-	// The server accepted the message when DATA closed with 250. A server that
-	// hangs up on QUIT has still taken it, and reporting that as a failure
-	// would withdraw a confirmation link that is already in someone's inbox.
+	// Message is accepted once DATA closes; ignore QUIT hangups.
 	_ = client.Quit()
 	return nil
 }
 
-// smtpStepError names the SMTP step that failed: "EOF" alone does not say
-// whether the server hung up on the greeting or after accepting the message.
 type smtpStepError struct {
 	step string
 	err  error
@@ -178,7 +159,7 @@ func smtpStep(step string, err error) error {
 	return &smtpStepError{step, err}
 }
 
-// SMTP reply text may echo mailbox addresses; retain the status, not the text.
+// mailError redacts recipient addresses and SMTP reply prose from logs.
 func mailError(err error, recipient string) string {
 	prefix := ""
 	var step *smtpStepError

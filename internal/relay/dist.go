@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,9 +21,8 @@ import (
 //go:embed skill.md
 var skillMD []byte
 
-// registerDist exposes only artifacts named by a valid, offline-signed release
-// manifest. A missing trust anchor, manifest, signature, or artifact disables
-// distribution instead of falling back to unsigned files.
+// registerDist serves only artifacts named by a valid offline-signed release
+// manifest; any missing/invalid signature or artifact disables /dl/.
 func (r *Relay) registerDist(mux *http.ServeMux) {
 	dir := os.Getenv("WANCTL_DIST_DIR")
 	if dir == "" {
@@ -41,9 +39,6 @@ func (r *Relay) registerDist(mux *http.ServeMux) {
 		r.latestStable = signed.version
 	}
 	mux.Handle("/dl/", http.StripPrefix("/dl/", handler))
-	// Resolved once at startup rather than per request: the value cannot change
-	// under a running relay, and a bad one should be reported on boot instead of
-	// silently degrading every installer download.
 	origin := installerOrigin()
 	if origin == "" && os.Getenv("WANCTL_PUBLIC_ORIGIN") != "" {
 		fmt.Fprintf(os.Stderr, "wanctl relay: WANCTL_PUBLIC_ORIGIN is not a plain http(s) origin; "+
@@ -54,42 +49,21 @@ func (r *Relay) registerDist(mux *http.ServeMux) {
 	mux.HandleFunc("/skills", r.handleSkills)
 }
 
-// Each installer ships this marker for the serving relay to fill in. An
-// installer built before the marker existed simply keeps its baked-in base.
 const (
 	shellRelaySelf      = `RELAY_SELF=""`
 	powershellRelaySelf = `$relaySelf = ''`
 )
 
-// installerOrigin returns the origin to bake into served installers, or "" to
-// serve them untouched.
-//
-// The value comes from WANCTL_PUBLIC_ORIGIN, never from the request: a Host or
-// X-Forwarded-Proto header would let one poisoned cache entry redirect every
-// subsequent install to an attacker's mirror. (That mirror could not forge a
-// release — the installers verify the manifest against the RSA key they embed
-// — but it could stall or downgrade installs.)
+// installerOrigin returns WANCTL_PUBLIC_ORIGIN (never request headers) when it
+// is safe to splice into shell and PowerShell scripts.
 func installerOrigin() string {
-	origin := strings.TrimRight(os.Getenv("WANCTL_PUBLIC_ORIGIN"), "/")
-	if origin == "" {
-		return ""
-	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return ""
-	}
-	// This string is spliced into a shell script and a PowerShell script, so
-	// only characters a URL genuinely needs may survive: a quote, backtick,
-	// dollar sign, backslash or whitespace would stop being data and start
-	// being code. A deployment sets this variable itself, so the guard is
-	// against a typo becoming an execution bug, not against an outside attacker.
-	if strings.ContainsAny(origin, "'\"`$\\ \t\r\n;|&<>()") {
+	origin := publicOrigin()
+	if origin == "" || strings.ContainsAny(origin, "'\"`$\\ \t\r\n;|&<>()") {
 		return ""
 	}
 	return origin
 }
 
-// localizeInstaller points an installer at the relay serving it.
 func localizeInstaller(body []byte, name, origin string) []byte {
 	if origin == "" {
 		return body
@@ -116,9 +90,7 @@ func newSignedDistHandler(dir string) (http.Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("verify manifest: %w", err)
 	}
-	// Every artifact is hashed against the signed manifest here, once, and
-	// only a directory that passes whole is served at all.
-	artifacts := make(map[string]verifiedArtifact)
+	artifacts := make(map[string]verifiedArtifact, len(manifest.Artifacts))
 	for _, artifact := range manifest.Artifacts {
 		file, err := verifyArtifactFile(dir, artifact)
 		if err != nil {
@@ -126,12 +98,7 @@ func newSignedDistHandler(dir string) (http.Handler, error) {
 		}
 		artifacts[artifact.Name] = verifiedArtifact{Artifact: artifact, file: file}
 	}
-	// The install scripts verify this signature instead of the Ed25519 one, which
-	// neither macOS's LibreSSL nor PowerShell 5.1 can check. Serving it is not a
-	// trust decision — the scripts verify it against the key they embed — but
-	// without it they abort before downloading anything. A release directory from
-	// before v0.1.3 has no such file; distribution still works for `wanctl
-	// update`, so warn rather than disable it.
+	// RSA signature is required by shell/PowerShell installers (no Ed25519 in LibreSSL/PS 5.1).
 	rsaSignatureRaw, err := os.ReadFile(filepath.Join(dir, wanrelease.RSASignatureName))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wanctl relay: %s is missing; the one-line installers will not work: %v\n",
@@ -140,14 +107,10 @@ func newSignedDistHandler(dir string) (http.Handler, error) {
 	}
 	return &signedDistHandler{
 		version: manifest.Version, dir: dir, manifestRaw: manifestRaw, signatureRaw: signatureRaw,
-		rsaSignatureRaw: rsaSignatureRaw,
-		artifacts:       artifacts,
+		rsaSignatureRaw: rsaSignatureRaw, artifacts: artifacts,
 	}, nil
 }
 
-// verifyArtifactFile hashes one artifact against its manifest entry and
-// returns the identity of the file it hashed, taken from the same open file,
-// so that what was checked is exactly what later requests are compared with.
 func verifyArtifactFile(dir string, artifact wanrelease.Artifact) (os.FileInfo, error) {
 	f, err := os.Open(filepath.Join(dir, artifact.Name))
 	if err != nil {
@@ -174,27 +137,17 @@ type signedDistHandler struct {
 	downloads       downloadSlots
 }
 
-// verifiedArtifact is a manifest entry and the file that was hashed against it
-// when the relay started.
 type verifiedArtifact struct {
 	wanrelease.Artifact
 	file os.FileInfo
 }
 
-// A download streams from the file, so each one costs a connection, a file
-// handle and a few small buffers — never a copy of the artifact. These bound
-// how many run at once, overall and per client. A download is held for as long
-// as its reader takes (up to the server's write timeout), so a per-client share
-// is what stops a few stalled readers from one address from taking every slot,
-// the failure the old two-slot design had while it held its slots through the
-// transfer (audit 2026-08-28, SEC-F-07). An installer or `wanctl update` fetches
-// one artifact at a time; four leaves room for a retry beside it.
+// Per-client cap prevents slow readers from one address exhausting global slots (SEC-F-07).
 const (
 	maxDownloads          = 64
 	maxDownloadsPerClient = 4
 )
 
-// downloadSlots counts downloads in progress. The zero value is ready to use.
 type downloadSlots struct {
 	mu       sync.Mutex
 	total    int
@@ -225,12 +178,10 @@ func (s *downloadSlots) release(client string) {
 }
 
 func (h *signedDistHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, req, http.MethodGet, http.MethodHead) {
 		return
 	}
-	// A deployment changing underneath a running relay is not served partially.
-	// The new directory becomes visible only after a relay restart re-verifies it.
+	// Refuse serving if the release directory changed on disk; restart to re-verify.
 	manifestNow, manifestErr := os.ReadFile(filepath.Join(h.dir, wanrelease.ManifestName))
 	signatureNow, signatureErr := os.ReadFile(filepath.Join(h.dir, wanrelease.SignatureName))
 	if manifestErr != nil || signatureErr != nil || !bytes.Equal(manifestNow, h.manifestRaw) || !bytes.Equal(signatureNow, h.signatureRaw) {
@@ -283,8 +234,6 @@ func (h *signedDistHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
-	// Straight from the file: Range works, and memory does not grow with the
-	// artifact or with how slowly the client reads.
 	http.ServeContent(w, req, name, time.Time{}, f)
 }
 
@@ -293,13 +242,7 @@ var (
 	errArtifactChanged     = errors.New("signed artifact changed; restart relay to re-verify")
 )
 
-// openVerified opens an artifact only if it is still the very file that was
-// hashed at startup: same file, same size, same modification time. A
-// deployment that replaces or rewrites the directory under a running relay
-// then gets 503 rather than a mix of old and new, until a restart verifies the
-// new release. This is a consistency check, not the trust decision — clients
-// verify the signed manifest and its hashes themselves — which is why it no
-// longer re-hashes the artifact on every request.
+// openVerified confirms the file identity/size/mtime matches what was hashed at startup.
 func (h *signedDistHandler) openVerified(artifact verifiedArtifact) (*os.File, error) {
 	f, err := os.Open(filepath.Join(h.dir, artifact.Name))
 	if err != nil {
@@ -314,22 +257,12 @@ func (h *signedDistHandler) openVerified(artifact verifiedArtifact) (*os.File, e
 	return f, nil
 }
 
-// installerHandler serves the bootstrap installer that ships inside the signed
-// release directory, rewritten to install from this relay's own /dl mirror.
-// Users who won't visit the upstream release page have no other way to obtain
-// it, so the relay serves it again — and for them a script that then downloads
-// from that same unreachable page would be useless.
-//
-// TRUST LIMITATION: unlike /dl/*, this file is NOT covered by the signed
-// manifest, and the public key it embeds is the one this same relay hands out.
-// A compromised relay could therefore serve a malicious installer together with
-// a matching key. Recipients should still prefer the independently hosted
-// release page, and anyone can confirm what they downloaded out-of-band by
-// comparing its SHA-256 against the checksum published with the release.
+// installerHandler serves the localized bootstrap installer.
+// TRUST LIMITATION: installers are not covered by the signed manifest; prefer
+// the independently hosted release page or verify SHA-256 out-of-band.
 func installerHandler(dir, name, contentType, origin string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		if req.Method != http.MethodGet && req.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		if !requireMethod(w, req, http.MethodGet, http.MethodHead) {
 			return
 		}
 		body, err := os.ReadFile(filepath.Join(dir, name))
@@ -337,9 +270,6 @@ func installerHandler(dir, name, contentType, origin string) http.HandlerFunc {
 			http.Error(w, "installer unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		// Whoever fetched this script from this relay is, by construction,
-		// someone for whom this relay is reachable — and often someone for whom
-		// the upstream release page is not.
 		body = localizeInstaller(body, name, origin)
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -351,9 +281,7 @@ func installerHandler(dir, name, contentType, origin string) http.HandlerFunc {
 func (r *Relay) handleSkills(w http.ResponseWriter, req *http.Request) {
 	origin := strings.TrimRight(os.Getenv("WANCTL_PUBLIC_ORIGIN"), "/")
 	if origin == "" {
-		// Never turn an untrusted Host/X-Forwarded-Proto pair into controller
-		// instructions. Behind a shared cache that let one request poison the
-		// served SKILL.md with an attacker-controlled relay endpoint.
+		// Never derive the relay URL from untrusted Host/X-Forwarded-Proto headers.
 		http.Error(w, "WANCTL_PUBLIC_ORIGIN is required to serve /skills", http.StatusServiceUnavailable)
 		return
 	}

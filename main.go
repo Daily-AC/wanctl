@@ -1,14 +1,11 @@
-// Command wanctl is a cross-internet remote-control CLI. The same binary runs as
-// the relay (`wanctl relay`), the controlled device
-// (`wanctl agent`), and the controller (`wanctl exec/push/pull`). Endpoints meet
-// through the relay's WebSocket broker and speak end-to-end mutual TLS, so the
-// relay only sees ciphertext.
+// Command wanctl is a cross-internet remote-control CLI that runs as the relay
+// (`wanctl relay`), controlled device (`wanctl agent`), or controller
+// (`wanctl exec/push/pull`) over end-to-end mutual TLS through the relay broker.
 package main
 
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,9 +16,7 @@ import (
 	"time"
 
 	"wanctl/internal/agent"
-	// Android has no /etc/resolv.conf, so a CGO_ENABLED=0 binary resolves
-	// nothing until this package's init points the Go resolver somewhere real.
-	// Imported for that side effect; it compiles to nothing elsewhere.
+	// Initializes the Go DNS resolver on Android where /etc/resolv.conf is absent.
 	_ "wanctl/internal/androiddns"
 	"wanctl/internal/catalog"
 	"wanctl/internal/client"
@@ -35,56 +30,24 @@ import (
 	"wanctl/internal/transport"
 )
 
-// usage is the short index bare `wanctl` prints. It used to be sixty lines of
-// every flag of every subcommand, which is the same as printing nothing: the
-// reader who needed one command scrolled past it. The index names each command
-// in one line and points at `wanctl help <command>`, which renders that
-// command's full entry from internal/catalog — the same text the MCP server
-// registers as its tool description.
-var usage = catalog.Index(defaultRelay, defaultPortal)
+// Deployment defaults live in internal/config (injectable via -ldflags; env overrides at runtime).
+var (
+	defaultRelay  = settingValue("relay")
+	defaultPortal = settingValue("portal")
+	usage         = catalog.Index(defaultRelay, defaultPortal)
+)
 
-// withHelp points a FlagSet's -h at its catalog entry instead of Go's raw flag
-// dump. A subcommand whose FlagSet is named after it ("exec") resolves
-// directly; a nested one ("docs ls") falls back to its parent's entry, which is
-// where the subcommand's own syntax is written.
-func withHelp(fs *flag.FlagSet) *flag.FlagSet {
-	name := fs.Name()
-	c, ok := catalog.Lookup(name)
-	if !ok {
-		if i := strings.Index(name, " "); i > 0 {
-			c, ok = catalog.Lookup(name[:i])
-		}
-	}
-	if !ok {
-		return fs
-	}
-	fs.Usage = func() { fmt.Fprint(fs.Output(), catalog.Entry(c)) }
-	return fs
-}
-
-// isHelpFlag reports whether an argument is a request for help rather than
-// input. `help` itself is deliberately absent: it is a plausible thing to run
-// on a device, and `wanctl exec help` must stay a command.
-func isHelpFlag(arg string) bool {
-	return arg == "-h" || arg == "-help" || arg == "--help"
-}
-
-// cmdHelp renders the contract: the index, one command's entry, or the whole
-// catalog as Markdown (which is what docs/contract.md is generated from).
-// Either spelling resolves, so an AI that only knows the MCP tool name can run
-// `wanctl help wanctl_read`.
+// cmdHelp renders the index, a single command/MCP-tool entry, or the full catalog.
 func cmdHelp(args []string) error {
-	if len(args) > 0 && (args[0] == "--markdown" || args[0] == "-markdown") {
-		fmt.Print(catalog.Markdown())
-		return nil
-	}
-	// The same text an MCP host is handed in its initialize response. Printing
-	// it here is how anything that is not an MCP client — the discovery page, a
-	// person deciding what this thing will do to their machine — reads the
-	// instructions the agent is working from, without a second copy existing.
-	if len(args) > 0 && (args[0] == "--instructions" || args[0] == "-instructions") {
-		fmt.Print(catalog.Instructions())
-		return nil
+	if len(args) > 0 {
+		switch args[0] {
+		case "--markdown", "-markdown":
+			fmt.Print(catalog.Markdown())
+			return nil
+		case "--instructions", "-instructions":
+			fmt.Print(catalog.Instructions())
+			return nil
+		}
 	}
 	if len(args) == 0 {
 		fmt.Print(usage)
@@ -93,29 +56,11 @@ func cmdHelp(args []string) error {
 	name := strings.Join(args, " ")
 	c, ok := catalog.Lookup(name)
 	if !ok {
-		// Exiting non-zero matters: `wanctl help typo` in a script should fail
-		// rather than look like it documented something.
 		fmt.Fprintf(os.Stderr, "wanctl: no such command %q\n\n%s", name, usage)
 		os.Exit(2)
 	}
 	fmt.Print(catalog.Entry(c))
 	return nil
-}
-
-// Deployment defaults live in internal/config so they can be injected with
-// -ldflags while environment variables still take precedence at runtime.
-var (
-	defaultRelay  = settingValue("relay")
-	defaultPortal = settingValue("portal")
-)
-
-const defaultTransport = config.DefaultTransport
-
-func configuredDisplay(value, empty string) string {
-	if value == "" {
-		return empty
-	}
-	return value
 }
 
 func main() {
@@ -126,24 +71,16 @@ func main() {
 		os.Exit(desktop.HelperMain(os.Stdin, os.Stdout))
 	}
 	if len(os.Args) < 2 {
-		// Bare `wanctl` explains itself and does nothing else. It used to
-		// enroll and start an agent, so someone on a controller-only machine
-		// who ran it to see what it does turned that machine into a controlled
-		// device. `wanctl start` is the device command; `wanctl login` is the
-		// controller one.
+		// Bare `wanctl` prints help and local status without enrolling or starting an agent.
 		fmt.Print(usage)
 		fmt.Println(localStatusLine())
 		return
 	}
 	ctx := context.Background()
-	var err error
-	// `wanctl exec -h` is a question about wanctl, not a use of it, so it is
-	// answered before the relay gate below: a binary that does not yet know
-	// which instance it talks to must still be able to explain itself. It also
-	// reaches the commands that read a subcommand before any FlagSet exists,
-	// where a -h would otherwise land as a bad argument.
-	if len(os.Args) == 3 && isHelpFlag(os.Args[2]) {
-		if _, ok := catalog.Lookup(os.Args[1]); ok {
+	cmd, rest := os.Args[1], os.Args[2:]
+	// Answer `<cmd> -h` before the first-run relay gate so unconfigured binaries can explain themselves.
+	if len(rest) == 1 && isHelpFlag(rest[0]) {
+		if _, ok := catalog.Lookup(cmd); ok {
 			if err := cmdHelp(os.Args[1:2]); err != nil {
 				fmt.Fprintln(os.Stderr, "wanctl: "+err.Error())
 				os.Exit(1)
@@ -151,97 +88,59 @@ func main() {
 			return
 		}
 	}
-	if relayCommands[os.Args[1]] {
-		// The first-run question happens before the command's own work, so a
-		// binary that does not know where to connect asks instead of failing
-		// deep inside a dial (GitHub issue #11).
+	if relayCommands[cmd] {
 		if gateErr := ensureRelayConfigured(""); gateErr != nil {
 			fmt.Fprintln(os.Stderr, "wanctl: "+gateErr.Error())
 			os.Exit(1)
 		}
 	}
-	switch os.Args[1] {
-	case "relay":
-		err = cmdRelay(os.Args[2:])
-	case "portal":
-		err = cmdPortal(os.Args[2:])
-	case "agent":
-		err = cmdAgent(ctx, os.Args[2:])
-	case "exec":
-		err = cmdExec(ctx, os.Args[2:])
-	case "workspace":
-		err = cmdWorkspace(ctx, os.Args[2:])
-	case "shell":
-		err = cmdShell(ctx, os.Args[2:])
-	case "screenshot":
-		err = cmdScreenshot(ctx, os.Args[2:])
-	case "act":
-		err = cmdAct(ctx, os.Args[2:])
-	case "push":
-		err = cmdPush(ctx, os.Args[2:])
-	case "pull":
-		err = cmdPull(ctx, os.Args[2:])
-	case "read":
-		err = cmdRead(ctx, os.Args[2:])
-	case "edit":
-		err = cmdEdit(ctx, os.Args[2:])
-	case "write":
-		err = cmdWrite(ctx, os.Args[2:])
-	case "peers":
-		err = cmdPeers(ctx)
-	case "id":
-		err = cmdID()
-	case "pair":
-		err = cmdPair(ctx, os.Args[2:])
-	case "trust":
-		err = cmdTrust(os.Args[2:])
-	case "portal-admins":
-		err = cmdPortalAdmins(os.Args[2:])
-	case "rules":
-		err = cmdRules(os.Args[2:])
-	case "logs":
-		err = cmdLogs(ctx, os.Args[2:])
-	case "label":
-		err = cmdLabel(os.Args[2:])
-	case "login":
-		err = cmdLogin(ctx, os.Args[2:])
-	case "config":
-		err = cmdConfig(os.Args[2:])
-	case "docs":
-		err = cmdDocs(ctx, os.Args[2:])
-	case "friends":
-		err = cmdFriends(ctx, os.Args[2:])
-	case "share":
-		err = cmdShare(ctx, os.Args[2:])
-	case "scoped-token":
-		err = cmdScopedToken(ctx, os.Args[2:])
-	case "start":
-		err = cmdStart(ctx)
-	case "stop":
-		err = cmdStop()
-	case "status":
-		err = cmdStatus(ctx, os.Args[2:])
-	case "logout":
-		err = cmdLogout()
-	case "update":
-		err = cmdUpdate(ctx, os.Args[2:])
-	case "__restart-managed":
-		err = cmdRestartManaged(os.Args[2:])
-	case "__supervise":
-		err = cmdSupervise(ctx, os.Args[2:])
-	case "version":
-		fmt.Println(buildVersion)
-		return
-	case "admin":
-		err = cmdAdmin(os.Args[2:])
-	case "service":
-		err = cmdService(ctx, os.Args[2:])
-	case "mcp":
-		err = cmdMCP(ctx, os.Args[2:])
-	case "-h", "--help", "help":
-		err = cmdHelp(os.Args[2:])
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+	var err error
+	if fn, ok := map[string]func() error{
+		"relay":             func() error { return cmdRelay(rest) },
+		"portal":            func() error { return cmdPortal(rest) },
+		"agent":             func() error { return cmdAgent(ctx, rest) },
+		"exec":              func() error { return cmdExec(ctx, rest) },
+		"workspace":         func() error { return cmdWorkspace(ctx, rest) },
+		"shell":             func() error { return cmdShell(ctx, rest) },
+		"screenshot":        func() error { return cmdScreenshot(ctx, rest) },
+		"act":               func() error { return cmdAct(ctx, rest) },
+		"push":              func() error { return cmdPush(ctx, rest) },
+		"pull":              func() error { return cmdPull(ctx, rest) },
+		"read":              func() error { return cmdRead(ctx, rest) },
+		"edit":              func() error { return cmdEdit(ctx, rest) },
+		"write":             func() error { return cmdWrite(ctx, rest) },
+		"peers":             func() error { return cmdPeers(ctx) },
+		"id":                cmdID,
+		"pair":              func() error { return cmdPair(ctx, rest) },
+		"trust":             func() error { return cmdTrust(rest) },
+		"portal-admins":     func() error { return cmdPortalAdmins(rest) },
+		"rules":             func() error { return cmdRules(rest) },
+		"logs":              func() error { return cmdLogs(ctx, rest) },
+		"label":             func() error { return cmdLabel(rest) },
+		"login":             func() error { return cmdLogin(ctx, rest) },
+		"config":            func() error { return cmdConfig(rest) },
+		"docs":              func() error { return cmdDocs(ctx, rest) },
+		"friends":           func() error { return cmdFriends(ctx, rest) },
+		"share":             func() error { return cmdShare(ctx, rest) },
+		"scoped-token":      func() error { return cmdScopedToken(ctx, rest) },
+		"start":             func() error { return cmdStart(ctx) },
+		"stop":              cmdStop,
+		"status":            func() error { return cmdStatus(ctx, rest) },
+		"logout":            cmdLogout,
+		"update":            func() error { return cmdUpdate(ctx, rest) },
+		"__restart-managed": func() error { return cmdRestartManaged(rest) },
+		"__supervise":       func() error { return cmdSupervise(ctx, rest) },
+		"version":           func() error { fmt.Println(buildVersion); return nil },
+		"admin":             func() error { return cmdAdmin(rest) },
+		"service":           func() error { return cmdService(ctx, rest) },
+		"mcp":               func() error { return cmdMCP(ctx, rest) },
+		"-h":                func() error { return cmdHelp(rest) },
+		"--help":            func() error { return cmdHelp(rest) },
+		"help":              func() error { return cmdHelp(rest) },
+	}[cmd]; ok {
+		err = fn()
+	} else {
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -250,33 +149,15 @@ func main() {
 	}
 }
 
-// relayCommands cannot do anything without a relay, and take no --relay of
-// their own, so the first-run gate runs for them before dispatch. Deliberately
-// absent: `update` (an official build bakes a release page and needs no
-// relay), `logs` (reads the local device log when no target is given),
-// `service` (has its own --relay, and status/uninstall need none), `status`
-// (a diagnostic that reports the missing relay itself), and the servers
-// `relay`/`portal`. `agent` runs the same gate itself, after parsing --relay.
+// relayCommands require a relay and take no --relay flag of their own, so the
+// first-run gate runs before dispatch. (`agent` checks after parsing --relay;
+// `update`, `logs`, `service`, `status`, `relay`, `portal` work without one.)
 var relayCommands = map[string]bool{
 	"start": true, "login": true,
 	"exec": true, "screenshot": true, "act": true, "push": true, "pull": true,
 	"read": true, "edit": true, "write": true, "workspace": true, "shell": true,
 	"peers": true, "pair": true, "friends": true, "share": true, "scoped-token": true,
 	"docs": true, "admin": true,
-}
-
-// settingValue is config.Setting without the source, for flag defaults and
-// display lines.
-func settingValue(key string) string {
-	v, _ := config.Setting(key)
-	return v
-}
-
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }
 
 func validateAdminSecret(secret string) error {
@@ -287,10 +168,10 @@ func validateAdminSecret(secret string) error {
 }
 
 func cmdAgent(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("agent", flag.ExitOnError))
+	fs := exitFlagSet("agent")
 	name := fs.String("name", "", "display name (default hostname; does not change device ID)")
 	relayURL := fs.String("relay", settingValue("relay"), "relay ws(s) URL")
-	token := fs.String("token", envOr("WANCTL_TOKEN", config.StoredToken()), "access/registration token")
+	token := fs.String("token", config.EnvOr("WANCTL_TOKEN", config.StoredToken()), "access/registration token")
 	shell := fs.String("shell", "", "shell (default powershell on Windows, /bin/sh elsewhere)")
 	yes := fs.Bool("yes", false, "auto-trust new controllers (unattended)")
 	tr := fs.String("transport", config.Transport(), "transport: ws or http (http is proxy-agnostic)")
@@ -322,12 +203,14 @@ func cmdAgent(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	ag, err := agent.New(agent.Options{RelayURL: *relayURL, Token: *token, Name: *name, Shell: *shell, AutoYes: *yes, Transport: *tr, Mode: policy.Mode(*mode), PortalFPs: parsedPortalFPs, Version: buildVersion, ApprovalsStdio: *approvalsStdio})
+	ag, err := agent.New(agent.Options{
+		RelayURL: *relayURL, Token: *token, Name: *name, Shell: *shell, AutoYes: *yes,
+		Transport: *tr, Mode: policy.Mode(*mode), PortalFPs: parsedPortalFPs,
+		Version: buildVersion, ApprovalsStdio: *approvalsStdio,
+	})
 	if err != nil {
 		return err
 	}
-	// Warn on the EFFECTIVE mode (which may be a persisted bypass, not just an
-	// explicit --mode bypass flag).
 	if ag.Mode() == policy.ModeBypass {
 		fmt.Fprintln(os.Stderr, "wanctl: BYPASS mode — every command and file op is auto-allowed. Use only on trusted, isolated devices.")
 	}
@@ -340,9 +223,6 @@ func cmdAgent(ctx context.Context, args []string) error {
 		return err
 	}
 	defer lock.Close()
-	// Self-register the pid so `wanctl status`/`stop` see this agent no matter how
-	// it was launched (bare `wanctl`, a keeper task, a systemd/launchd service),
-	// not just the child that `wanctl start` spawns.
 	pid := os.Getpid()
 	_ = config.WritePID(pid)
 	if *managed {
@@ -350,9 +230,7 @@ func cmdAgent(ctx context.Context, args []string) error {
 	} else {
 		_ = config.RemoveManagedPID(config.ManagedPID())
 	}
-	// handedOver is set when a successor process — the one an auto-update
-	// started — already owns these files. Removing them then would leave the
-	// new agent invisible to `wanctl status` and `wanctl stop`.
+	// Preserve PID files when an auto-update successor already owns them.
 	handedOver := false
 	defer func() {
 		if handedOver {
@@ -364,12 +242,8 @@ func cmdAgent(ctx context.Context, args []string) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Said before the relay is dialled, so a log that starts with a connection
-	// failure still records which build produced it.
 	fmt.Printf("wanctl agent %s 已启动\n", buildVersion)
 
-	// The updater stops this agent by cancelling its context; Run returns, and
-	// the restart below hands the device to the binary now on disk.
 	runCtx, stopRun := context.WithCancel(ctx)
 	defer stopRun()
 	webUpdater := configurePortalUpdate(ag, buildVersion, stopRun)
@@ -391,20 +265,12 @@ func cmdAgent(ctx context.Context, args []string) error {
 	return runErr
 }
 
-// agentLockAttempts/agentLockPoll bound the wait for a predecessor to let go of
-// the config-dir lock. An agent started by `wanctl start` (or by the restart
-// half of `wanctl update`) can arrive while the agent it replaces is still
-// shutting down: the parent signalled it and did not wait. Exiting immediately
-// then left the machine with no agent at all, after the parent had already told
-// the user one was running. Five seconds covers an ordinary shutdown; beyond
-// that something is wrong and saying so beats waiting.
+// Wait up to 5s for a predecessor agent shutting down after start/update restart to release the lock.
 const (
 	agentLockAttempts = 50
 	agentLockPoll     = 100 * time.Millisecond
 )
 
-// awaitAgentLock retries acquisition while the lock is merely held, and returns
-// any other error at once. The clock is injected so the retry is testable.
 func awaitAgentLock(acquire func() (*config.AgentLock, error), attempts int, poll time.Duration, sleep func(time.Duration)) (*config.AgentLock, error) {
 	lock, err := acquire()
 	for attempt := 0; attempt < attempts && err != nil && config.IsAgentLockHeld(err); attempt++ {
@@ -414,12 +280,8 @@ func awaitAgentLock(acquire func() (*config.AgentLock, error), attempts int, pol
 	return lock, err
 }
 
-// lockHeldMessage explains a lock this agent could not take. The pid file is
-// not proof of who holds it: `wanctl start` records the pid of the child it
-// spawned before that child has locked anything, so an agent that lost this
-// race read its *own* pid there and reported "another agent is already running
-// (pid <itself>)" -- which sent the reader looking for a process that was the
-// one printing the message.
+// lockHeldMessage avoids reporting this process's own pid when `wanctl start`
+// recorded it before the child could acquire the config-dir lock.
 func lockHeldMessage(recordedPID, self int) string {
 	if recordedPID == self || recordedPID <= 0 {
 		return "the previous agent has not released this config dir yet; exiting. Run `wanctl start` once it has stopped"
@@ -428,17 +290,11 @@ func lockHeldMessage(recordedPID, self int) string {
 }
 
 func cmdExec(ctx context.Context, args []string) error {
-	// Legacy exec forwards Ctrl-C to the device. Workspace exec only stops
-	// waiting: its device-owned request can be polled or explicitly cancelled.
-	// Both controller paths use the shell's conventional 128+SIGINT exit code.
-	// SIGTERM is treated the same way: it is what a tool that times a command
-	// out sends, and without it the device went on running the command and the
-	// relay held the abandoned session until its sweeper noticed.
+	// SIGINT/SIGTERM cancel legacy exec on the device or stop waiting on workspace exec (exit 130).
 	ctx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	fs := withHelp(flag.NewFlagSet("exec", flag.ExitOnError))
-	target := fs.String("target", "", "device ID or unique name (NS/DEV or DEV)")
-	workspace := workspaceFlag(fs)
+	fs := exitFlagSet("exec")
+	target, workspace := bindTargetWorkspace(fs)
 	requestID := fs.String("request-id", "", "workspace command ID; reuse unchanged after an uncertain result")
 	async := fs.Bool("async", false, "workspace only: return JSON immediately; collect with workspace poll")
 	oneShot := fs.Bool("oneshot", false, "fresh shell, no session state")
@@ -454,9 +310,7 @@ func cmdExec(ctx context.Context, args []string) error {
 	via := fs.String("via", "", "pin the elevation channel: su | adb.\n"+
 		"\tFails if that channel is unavailable rather than falling back.")
 	fs.Parse(args)
-	if *via != "" && !*elevateFlag {
-		// -via without -elevate would otherwise be silently ignored, and the
-		// command would run unprivileged while looking like it asked not to.
+	if *via != "" {
 		*elevateFlag = true
 	}
 	commandArgs := fs.Args()
@@ -471,8 +325,7 @@ func cmdExec(ctx context.Context, args []string) error {
 	var c *client.Client
 	var err error
 	if ref.ID == "" && *target == "" && len(commandArgs) > 0 {
-		c, err = client.New()
-		if err != nil {
+		if c, err = client.New(); err != nil {
 			return err
 		}
 		aliases, err := c.PeerAliases(ctx)
@@ -488,7 +341,6 @@ func cmdExec(ctx context.Context, args []string) error {
 			return fmt.Errorf("give either -script or a command, not both")
 		}
 		if ref.ID == "" {
-			var err error
 			if command, err = buildScriptCommand(*scriptPath, *interp); err != nil {
 				return err
 			}
@@ -497,11 +349,6 @@ func cmdExec(ctx context.Context, args []string) error {
 	if command == "" && *scriptPath == "" {
 		return fmt.Errorf("no command given (pass a command string, or -script <file>)")
 	}
-	// The command is source for the device's shell, so it gets parsed there
-	// before anything else runs. A nested `powershell -Command "...$x..."` is
-	// therefore parsed twice and loses its variables to the outer pass — a
-	// failure that surfaces as a bogus "term is not recognized" from the inner
-	// script. Say so at the moment it would happen rather than in the docs.
 	if *scriptPath == "" && script.NestedPowerShellExpansion(command) {
 		fmt.Fprintln(os.Stderr, "wanctl: warning: this command nests `powershell -Command \"...\"` with a $ inside the double quotes.")
 		fmt.Fprintln(os.Stderr, "        The device's shell expands those variables before the inner PowerShell sees them.")
@@ -510,8 +357,7 @@ func cmdExec(ctx context.Context, args []string) error {
 	warnPOSIXShellQuoteLoss(os.Stderr, *scriptPath, commandArgs)
 
 	if c == nil {
-		c, err = client.New()
-		if err != nil {
+		if c, err = client.New(); err != nil {
 			return err
 		}
 	}
@@ -542,19 +388,12 @@ func cmdExec(ctx context.Context, args []string) error {
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(os.Stderr, "wanctl: interrupted — sent a cancel to the device")
-			os.Exit(130) // 128 + SIGINT, what a shell reports for an interrupted command
+			os.Exit(130)
 		}
 		return err
 	}
 	os.Exit(code)
 	return nil
-}
-
-func firstBytes(b []byte, n int) string {
-	if len(b) > n {
-		b = b[:n]
-	}
-	return strings.ToValidUTF8(string(b), "?")
 }
 
 func warnPOSIXShellQuoteLoss(w io.Writer, scriptPath string, args []string) {
@@ -566,9 +405,7 @@ func warnPOSIXShellQuoteLoss(w io.Writer, scriptPath string, args []string) {
 	fmt.Fprintln(w, "        Use `wanctl exec -script <file.sh>`; it is sent base64-encoded and cannot be re-split.")
 }
 
-// inferExecTarget supports the conventional `exec DEVICE COMMAND` spelling.
-// An explicit -target is authoritative and disables positional inference, which
-// is also the escape hatch for a command whose name matches an online device.
+// inferExecTarget supports `exec DEVICE COMMAND`; an explicit -target disables inference.
 func inferExecTarget(target string, args, peerAliases []string) (string, []string) {
 	if target != "" || len(args) == 0 {
 		return target, args
@@ -581,125 +418,98 @@ func inferExecTarget(target string, args, peerAliases []string) (string, []strin
 	return target, args
 }
 
-// buildScriptCommand turns a local script file into a command string that
-// carries the script without exposing it to shell parsing. See execscript.go for
-// why this exists.
 func buildScriptCommand(path, interpFlag string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("-script expects a local file path; cannot read %q: %w", path, err)
 	}
-	var in script.Interp
-	if interpFlag != "" {
-		in, err = script.ParseInterp(interpFlag)
-	} else {
-		in, err = script.ForPath(path)
+	cmd, _, err := encodeScript(path, interpFlag, data)
+	return cmd, err
+}
+
+func parseTransferArgs(name, usageStr string, args []string) (target, src, dst string, err error) {
+	fs := exitFlagSet(name)
+	t := fs.String("target", "", "device")
+	fs.Parse(args)
+	if fs.NArg() != 2 {
+		return "", "", "", fmt.Errorf("usage: %s", usageStr)
 	}
-	if err != nil {
-		return "", err
-	}
-	return script.Command(in, data)
+	return *t, fs.Arg(0), fs.Arg(1), nil
 }
 
 func cmdPush(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("push", flag.ExitOnError))
-	target := fs.String("target", "", "device")
-	fs.Parse(args)
-	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: wanctl push <local> <remote>")
-	}
-	c, err := client.New()
+	target, localPath, remotePath, err := parseTransferArgs("push", "wanctl push <local> <remote>", args)
 	if err != nil {
 		return err
 	}
-	// push is byte-exact on purpose, so this warns rather than rewrites: a
-	// BOM-less UTF-8 .ps1 is read by Windows PowerShell 5.1 as the ANSI code
-	// page, which mangles non-ASCII text and can eat the closing quote of a
-	// string literal — at which point PowerShell echoes the script instead of
-	// running it.
-	if data, err := os.ReadFile(fs.Arg(0)); err == nil && script.BomlessNonASCIIPowerShell(fs.Arg(1), data) {
-		fmt.Fprintln(os.Stderr, "wanctl: warning: "+fs.Arg(0)+" is a .ps1 with non-ASCII text and no UTF-8 BOM.")
-		fmt.Fprintln(os.Stderr, "        Windows PowerShell 5.1 will read it as the ANSI code page and mangle that text.")
-		fmt.Fprintln(os.Stderr, "        Add a BOM before pushing, or run it with `wanctl exec -script` instead.")
-	}
-	return c.Push(ctx, *target, fs.Arg(0), fs.Arg(1))
+	return withClient(func(c *client.Client) error {
+		// Push is byte-exact, so warn rather than rewrite BOM-less UTF-8 .ps1 files (PowerShell 5.1 reads them as ANSI).
+		if data, err := os.ReadFile(localPath); err == nil && script.BomlessNonASCIIPowerShell(remotePath, data) {
+			fmt.Fprintln(os.Stderr, "wanctl: warning: "+localPath+" is a .ps1 with non-ASCII text and no UTF-8 BOM.")
+			fmt.Fprintln(os.Stderr, "        Windows PowerShell 5.1 will read it as the ANSI code page and mangle that text.")
+			fmt.Fprintln(os.Stderr, "        Add a BOM before pushing, or run it with `wanctl exec -script` instead.")
+		}
+		return c.Push(ctx, target, localPath, remotePath)
+	})
 }
 
 func cmdPull(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("pull", flag.ExitOnError))
-	target := fs.String("target", "", "device")
-	fs.Parse(args)
-	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: wanctl pull <remote> <local>")
-	}
-	c, err := client.New()
+	target, remotePath, localPath, err := parseTransferArgs("pull", "wanctl pull <remote> <local>", args)
 	if err != nil {
 		return err
 	}
-	return c.Pull(ctx, *target, fs.Arg(0), fs.Arg(1))
+	return withClient(func(c *client.Client) error {
+		return c.Pull(ctx, target, remotePath, localPath)
+	})
 }
 
-// cmdRead prints a line range of a remote text file. The content goes to
-// stdout so it can be piped or redirected byte for byte; everything about the
-// read — which lines these are, how many there are in total, the file's hash —
-// goes to stderr, where it does not contaminate that.
+// cmdRead writes remote file lines to stdout and metadata (range, sha256, truncation) to stderr.
 func cmdRead(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("read", flag.ExitOnError))
-	target := fs.String("target", "", "device ID or unique name (NS/DEV or DEV)")
-	workspace := workspaceFlag(fs)
+	fs := exitFlagSet("read")
+	target, workspace := bindTargetWorkspace(fs)
 	offset := fs.Int("offset", 0, "1-based line number to start at (default 1)")
 	limit := fs.Int("limit", 0, "maximum number of lines to return (default 2000)")
 	rest := parseAroundPositionals(fs, args)
 	if len(rest) != 1 {
 		return fmt.Errorf("usage: wanctl read [--target NS/DEV] <path> [--offset N] [--limit N]")
 	}
-	path := rest[0]
-	ref, err := workspaceRoute(*target, *workspace)
-	if err != nil {
-		return err
-	}
-	c, err := client.New()
+	c, ref, err := resolveWorkspaceClient(*target, *workspace)
 	if err != nil {
 		return err
 	}
 	res, err := c.ReadFile(ctx, client.ReadRequest{
-		Target: ref.Target, WorkspaceID: ref.ID, Path: path, Offset: *offset, Limit: *limit,
+		Target: ref.Target, WorkspaceID: ref.ID, Path: rest[0], Offset: *offset, Limit: *limit,
 	})
 	if err != nil {
 		return err
 	}
-	stdout, flushOut := deviceOutput(os.Stdout)
-	_, err = io.WriteString(stdout, res.Content)
-	flushOut()
-	if err != nil {
+	if err := withDeviceOut(os.Stdout, func(out io.Writer) error {
+		_, err := io.WriteString(out, res.Content)
+		return err
+	}); err != nil {
 		return err
 	}
 	truncated := "no"
 	if res.Truncated {
 		truncated = "yes"
 	}
-	stderr, flushErr := deviceOutput(os.Stderr)
-	defer flushErr()
-	fmt.Fprintf(stderr, "lines %d-%d of %d, sha256 %s, truncated=%s\n",
-		res.FirstLine, res.LastLine, res.TotalLines, res.SHA256, truncated)
-	switch {
-	case res.LongLine != 0:
-		// Asking again from the next line would return this same line forever.
-		fmt.Fprintf(os.Stderr, "line %d is larger than %d KiB; only its first part is shown — use exec with sed/cut to inspect it\n",
-			res.LongLine, protocol.MaxReadBytes>>10)
-	case res.Truncated:
-		fmt.Fprintf(os.Stderr, "continue with --offset %d\n", res.LastLine+1)
-	}
-	return nil
+	return withDeviceOut(os.Stderr, func(stderr io.Writer) error {
+		fmt.Fprintf(stderr, "lines %d-%d of %d, sha256 %s, truncated=%s\n",
+			res.FirstLine, res.LastLine, res.TotalLines, res.SHA256, truncated)
+		switch {
+		case res.LongLine != 0:
+			fmt.Fprintf(os.Stderr, "line %d is larger than %d KiB; only its first part is shown — use exec with sed/cut to inspect it\n",
+				res.LongLine, protocol.MaxReadBytes>>10)
+		case res.Truncated:
+			fmt.Fprintf(os.Stderr, "continue with --offset %d\n", res.LastLine+1)
+		}
+		return nil
+	})
 }
 
-// cmdEdit replaces a string inside a remote file. --old/--new take the text
-// directly; --old-file/--new-file read it from a local file, which is how you
-// pass a multi-line block without fighting the shell over quoting.
 func cmdEdit(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("edit", flag.ExitOnError))
-	target := fs.String("target", "", "device ID or unique name (NS/DEV or DEV)")
-	workspace := workspaceFlag(fs)
+	fs := exitFlagSet("edit")
+	target, workspace := bindTargetWorkspace(fs)
 	old := fs.String("old", "", "the exact text to find; must match once unless -all")
 	oldFile := fs.String("old-file", "", "read the text to find from this local file instead of -old")
 	newText := fs.String("new", "", "the text to put in its place (empty deletes)")
@@ -718,11 +528,7 @@ func cmdEdit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	ref, err := workspaceRoute(*target, *workspace)
-	if err != nil {
-		return err
-	}
-	c, err := client.New()
+	c, ref, err := resolveWorkspaceClient(*target, *workspace)
 	if err != nil {
 		return err
 	}
@@ -733,19 +539,15 @@ func cmdEdit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	fmt.Fprintf(out, "replaced %d occurrence(s), sha256 %s\n", res.Replaced, res.SHA256)
-	return nil
+	return withDeviceOut(os.Stdout, func(out io.Writer) error {
+		fmt.Fprintf(out, "replaced %d occurrence(s), sha256 %s\n", res.Replaced, res.SHA256)
+		return nil
+	})
 }
 
-// cmdWrite creates a remote file or replaces one end to end. --content takes
-// the text directly; --content-file reads it from a local file, which is how a
-// whole config or script gets through without the shell touching it.
 func cmdWrite(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("write", flag.ExitOnError))
-	target := fs.String("target", "", "device ID or unique name (NS/DEV or DEV)")
-	workspace := workspaceFlag(fs)
+	fs := exitFlagSet("write")
+	target, workspace := bindTargetWorkspace(fs)
 	content := fs.String("content", "", "the whole new text of the file")
 	contentFile := fs.String("content-file", "", "read the content from this local file instead of -content")
 	rest := parseAroundPositionals(fs, args)
@@ -756,11 +558,7 @@ func cmdWrite(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	ref, err := workspaceRoute(*target, *workspace)
-	if err != nil {
-		return err
-	}
-	c, err := client.New()
+	c, ref, err := resolveWorkspaceClient(*target, *workspace)
 	if err != nil {
 		return err
 	}
@@ -772,33 +570,12 @@ func cmdWrite(ctx context.Context, args []string) error {
 	if res.Created {
 		verb = "created"
 	}
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	fmt.Fprintf(out, "%s %s (%d bytes, sha256 %s)\n", verb, rest[0], res.SizeBytes, res.SHA256)
-	return nil
+	return withDeviceOut(os.Stdout, func(out io.Writer) error {
+		fmt.Fprintf(out, "%s %s (%d bytes, sha256 %s)\n", verb, rest[0], res.SizeBytes, res.SHA256)
+		return nil
+	})
 }
 
-// parseAroundPositionals parses flags that may sit on either side of the
-// positional arguments, which Go's flag package stops at. `wanctl read /path
-// --limit 20` is the order a person types, and reading it as three positionals
-// and no limit would be a silent wrong answer. Each round consumes the flags in
-// front, takes the one positional it stops on, and resumes after it, so a flag's
-// own value is never mistaken for a positional.
-func parseAroundPositionals(fs *flag.FlagSet, args []string) []string {
-	var positional []string
-	for {
-		fs.Parse(args)
-		if fs.NArg() == 0 {
-			return positional
-		}
-		positional = append(positional, fs.Arg(0))
-		args = fs.Args()[1:]
-	}
-}
-
-// editText resolves one of the -X / -X-file pairs. Giving both is an error
-// rather than a precedence rule: the two disagree about what to write, and
-// picking one silently is how the wrong text ends up in the file.
 func editText(name, inline, path string) (string, error) {
 	if inline != "" && path != "" {
 		return "", fmt.Errorf("give either -%s or -%s-file, not both", name, name)
@@ -814,7 +591,7 @@ func editText(name, inline, path string) (string, error) {
 }
 
 func cmdPair(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("pair", flag.ExitOnError))
+	fs := exitFlagSet("pair")
 	target := fs.String("target", "", "device ID or unique name (NS/DEV or DEV); positional <device> also accepted")
 	fs.Parse(args)
 	if *target == "" && fs.NArg() > 0 {
@@ -823,82 +600,70 @@ func cmdPair(ctx context.Context, args []string) error {
 	if *target == "" {
 		return fmt.Errorf("usage: wanctl pair <device>")
 	}
-	c, err := client.New()
-	if err != nil {
-		return err
-	}
-	trusted, pairingURL, err := c.Pair(ctx, *target)
-	if err != nil {
-		return err
-	}
-	if trusted {
-		fmt.Printf("✓ %s 已经信任本机, 无需操作. 直接 `wanctl exec --target %s ...` 即可.\n", *target, *target)
-		return nil
-	}
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	fmt.Fprintf(out, "待审批 — 把下面这条链接交给 %s 的所有者, 他在浏览器打开并点「信任并继续」即可:\n\n  %s\n\n之后再跑 `wanctl exec/push/pull` 就能通了 (链接 5 分钟内有效).\n", *target, pairingURL)
-	return nil
+	return withClient(func(c *client.Client) error {
+		trusted, pairingURL, err := c.Pair(ctx, *target)
+		if err != nil {
+			return err
+		}
+		if trusted {
+			fmt.Printf("✓ %s 已经信任本机, 无需操作. 直接 `wanctl exec --target %s ...` 即可.\n", *target, *target)
+			return nil
+		}
+		return withDeviceOut(os.Stdout, func(out io.Writer) error {
+			fmt.Fprintf(out, "待审批 — 把下面这条链接交给 %s 的所有者, 他在浏览器打开并点「信任并继续」即可:\n\n  %s\n\n之后再跑 `wanctl exec/push/pull` 就能通了 (链接 5 分钟内有效).\n", *target, pairingURL)
+			return nil
+		})
+	})
 }
 
 func cmdPeers(ctx context.Context) error {
-	c, err := client.New()
-	if err != nil {
-		return err
-	}
-	view, err := c.PeersAndShared(ctx)
-	if err != nil {
-		return err
-	}
-	devs, aliases, shared := view.Devices, view.Aliases, view.Shared
-	// Device names and labels are chosen by whoever registered the device,
-	// which for a shared device is someone else.
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	if len(devs) == 0 && len(shared) == 0 {
-		fmt.Fprintln(out, "no devices online for this token")
-		return nil
-	}
-	if len(devs) == 0 {
-		fmt.Fprintln(out, "no devices of your own are online")
-	}
-	for _, d := range devs {
-		if alias := aliases[d]; alias != "" {
-			fmt.Fprintf(out, "%s  (%s)\n", d, alias)
-		} else {
-			fmt.Fprintln(out, d)
+	return withClient(func(c *client.Client) error {
+		view, err := c.PeersAndShared(ctx)
+		if err != nil {
+			return err
 		}
-	}
-	fmt.Fprint(out, sharedPeerLines(shared))
-	return nil
+		devs, aliases, shared := view.Devices, view.Aliases, view.Shared
+		return withDeviceOut(os.Stdout, func(out io.Writer) error {
+			if len(devs) == 0 && len(shared) == 0 {
+				fmt.Fprintln(out, "no devices online for this token")
+				return nil
+			}
+			if len(devs) == 0 {
+				fmt.Fprintln(out, "no devices of your own are online")
+			}
+			for _, d := range devs {
+				if alias := aliases[d]; alias != "" {
+					fmt.Fprintf(out, "%s  (%s)\n", d, alias)
+				} else {
+					fmt.Fprintln(out, d)
+				}
+			}
+			fmt.Fprint(out, sharedPeerLines(shared))
+			return nil
+		})
+	})
 }
 
-// sharedPeerLines lists devices other people shared with this token. They are
-// always printed in their owner/device form, because that is the only spelling
-// --target accepts from anywhere, and a grantee otherwise has no way to learn
-// the owner namespace at all.
+// sharedPeerLines formats shared devices as owner/device targets accepted by --target.
 func sharedPeerLines(shared []client.SharedDevice) string {
 	if len(shared) == 0 {
 		return ""
 	}
-	out := "\nshared with you (pass the whole owner/device to --target):\n"
+	var b strings.Builder
+	b.WriteString("\nshared with you (pass the whole owner/device to --target):\n")
 	for _, s := range shared {
-		line := s.Target
+		b.WriteString(s.Target)
 		if s.Label != "" && s.Label != s.Device {
-			line += "  (" + s.Label + ")"
+			b.WriteString("  (" + s.Label + ")")
 		}
 		if !s.Online {
-			line += "  [offline]"
+			b.WriteString("  [offline]")
 		}
-		out += line + "\n"
+		b.WriteByte('\n')
 	}
-	return out
+	return b.String()
 }
 
-// cmdLabel shows or sets this controller's self-description. A device asked to
-// pair an unknown controller shows it to its owner, and refuses the request when
-// it is missing: "trust SHA256:… from bogon?" is not a question anyone can
-// answer, and unanswerable prompts get clicked through.
 func cmdLabel(args []string) error {
 	if len(args) == 0 {
 		label := config.EnvOr("WANCTL_LABEL", config.StoredLabel())
@@ -941,7 +706,7 @@ func cmdID() error {
 }
 
 func cmdLogs(ctx context.Context, args []string) error {
-	fs := withHelp(flag.NewFlagSet("logs", flag.ExitOnError))
+	fs := exitFlagSet("logs")
 	target := fs.String("target", "", "pull from this device over the relay (omit to read local device log)")
 	logType := fs.String("type", "", "filter: connect | exec | file")
 	grep := fs.String("grep", "", "filter: substring of the detail field")
@@ -986,37 +751,32 @@ func cmdLogs(ctx context.Context, args []string) error {
 		return fmt.Errorf("--follow requires --service and is not yet supported")
 	}
 
-	// Log lines carry commands, paths and names other people chose: the
-	// controllers of this device, or the owner of the remote one.
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	if *target != "" {
-		c, err := client.New()
+	return withDeviceOut(os.Stdout, func(out io.Writer) error {
+		if *target != "" {
+			return withClient(func(c *client.Client) error {
+				return c.LogsTo(ctx, *target, *logType, *grep, *since, *limit, out)
+			})
+		}
+		lg, err := eventlog.Open("events.jsonl")
 		if err != nil {
 			return err
 		}
-		return c.LogsTo(ctx, *target, *logType, *grep, *since, *limit, out)
-	}
-	// Local read (run on the device itself).
-	lg, err := eventlog.Open("events.jsonl")
-	if err != nil {
-		return err
-	}
-	f := eventlog.Filter{Type: *logType, Grep: *grep, Limit: *limit}
-	if *since != "" {
-		if ts, perr := time.Parse(time.RFC3339, *since); perr == nil {
-			f.Since = ts
+		f := eventlog.Filter{Type: *logType, Grep: *grep, Limit: *limit}
+		if *since != "" {
+			if ts, perr := time.Parse(time.RFC3339, *since); perr == nil {
+				f.Since = ts
+			}
 		}
-	}
-	events, err := lg.Read(f)
-	if err != nil {
-		return err
-	}
-	for _, e := range events {
-		b, _ := json.Marshal(e)
-		fmt.Fprintln(out, string(b))
-	}
-	return nil
+		events, err := lg.Read(f)
+		if err != nil {
+			return err
+		}
+		for _, e := range events {
+			b, _ := json.Marshal(e)
+			fmt.Fprintln(out, string(b))
+		}
+		return nil
+	})
 }
 
 func fetchServerLogs(ctx context.Context, hc *http.Client, adminURL, secret string, q serverlog.Query, out io.Writer) error {
@@ -1034,8 +794,7 @@ func cmdRules(args []string) error {
 	}
 	sub := "list"
 	if len(args) > 0 {
-		sub = args[0]
-		args = args[1:]
+		sub, args = args[0], args[1:]
 	}
 	switch sub {
 	case "list":
@@ -1053,7 +812,7 @@ func cmdRules(args []string) error {
 		}
 		return nil
 	case "add":
-		fs := withHelp(flag.NewFlagSet("rules add", flag.ExitOnError))
+		fs := exitFlagSet("rules add")
 		kind := fs.String("kind", "exec", "exec | exec-elevated | read | write | logs")
 		pattern := fs.String("pattern", "", "exec: command (single-command arg prefix, trailing * ok); file: directory")
 		dir := fs.String("dir", "", "for exec dir-scope: the working directory")
@@ -1061,14 +820,10 @@ func cmdRules(args []string) error {
 		r := policy.Rule{Kind: policy.Kind(*kind), Pattern: *pattern, Scope: policy.ScopeGlobal}
 		switch policy.Kind(*kind) {
 		case policy.KindExec, policy.KindExecElevated:
-			// exec-elevated is a kind the engine has always understood and the
-			// CLI never offered, which left an elevated command with no way to
-			// be pre-authorized anywhere (#63). For a `-script` payload the
-			// pattern is the script token `wanctl` prints, not the base64.
 			if *pattern == "" {
 				return fmt.Errorf("%s rules require --pattern", *kind)
 			}
-			if *dir != "" { // exec dir-scope: command pattern restricted to a working dir
+			if *dir != "" {
 				r.Scope = policy.ScopeDir
 				r.Dir = *dir
 			}
@@ -1076,9 +831,7 @@ func cmdRules(args []string) error {
 			if *pattern == "" {
 				return fmt.Errorf("%s rules require --pattern", *kind)
 			}
-			if *pattern != "" { // a file pattern is itself a directory restriction
-				r.Scope = policy.ScopeDir
-			}
+			r.Scope = policy.ScopeDir
 		case policy.KindLogs:
 			if *pattern != "" || *dir != "" {
 				return fmt.Errorf("logs rules do not take --pattern or --dir")
@@ -1112,7 +865,7 @@ func cmdRules(args []string) error {
 
 func cmdTrust(args []string) error {
 	if len(args) > 0 && args[0] == "server" {
-		fs := withHelp(flag.NewFlagSet("trust server", flag.ContinueOnError))
+		fs := contFlagSet("trust server")
 		target := fs.String("target", "", "canonical owner/device target")
 		fingerprint := fs.String("fingerprint", "", "verified SHA256 device fingerprint")
 		replace := fs.Bool("replace", false, "replace an existing pin after independent verification")
@@ -1122,16 +875,14 @@ func cmdTrust(args []string) error {
 		if *target == "" || *fingerprint == "" {
 			return fmt.Errorf("usage: wanctl trust server --target NS/DEV --fingerprint SHA256:... [--replace]")
 		}
-		c, err := client.New()
-		if err != nil {
-			return err
-		}
-		canonical, err := c.PinServer(context.Background(), *target, *fingerprint, *replace)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("pinned device %q identity %s\n", canonical, *fingerprint)
-		return nil
+		return withClient(func(c *client.Client) error {
+			canonical, err := c.PinServer(context.Background(), *target, *fingerprint, *replace)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("pinned device %q identity %s\n", canonical, *fingerprint)
+			return nil
+		})
 	}
 	which := "clients"
 	if len(args) > 0 {
@@ -1146,14 +897,13 @@ func cmdTrust(args []string) error {
 		return err
 	}
 	peers := store.List()
-	// A controller names itself when it pairs.
-	out, flush := deviceOutput(os.Stdout)
-	defer flush()
-	fmt.Fprintf(out, "%s: %d\n", label, len(peers))
-	for _, p := range peers {
-		fmt.Fprintf(out, "  %-20s %s  (added %s)\n", p.Name, transport.ShortFingerprint(p.Fingerprint), p.Added.Format("2006-01-02"))
-	}
-	return nil
+	return withDeviceOut(os.Stdout, func(out io.Writer) error {
+		fmt.Fprintf(out, "%s: %d\n", label, len(peers))
+		for _, p := range peers {
+			fmt.Fprintf(out, "  %-20s %s  (added %s)\n", p.Name, transport.ShortFingerprint(p.Fingerprint), p.Added.Format("2006-01-02"))
+		}
+		return nil
+	})
 }
 
 func cmdPortalAdmins(args []string) error {
@@ -1178,7 +928,7 @@ func cmdPortalAdmins(args []string) error {
 		}
 		return nil
 	case "add", "seed":
-		fs := withHelp(flag.NewFlagSet("portal-admins "+sub, flag.ContinueOnError))
+		fs := contFlagSet("portal-admins " + sub)
 		raw := fs.String("fingerprints", "", "comma-separated SHA256 fingerprints")
 		if err := fs.Parse(args); err != nil {
 			return err
@@ -1187,11 +937,11 @@ func cmdPortalAdmins(args []string) error {
 			*raw = strings.Join(fs.Args(), ",")
 		}
 		fingerprints, err := config.ParsePortalFingerprints(*raw)
-		if err != nil || len(fingerprints) == 0 {
-			if err == nil {
-				err = fmt.Errorf("at least one fingerprint is required")
-			}
+		if err != nil {
 			return err
+		}
+		if len(fingerprints) == 0 {
+			return fmt.Errorf("at least one fingerprint is required")
 		}
 		if err := admins.Add(fingerprints...); err != nil {
 			return err

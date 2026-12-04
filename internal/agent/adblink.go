@@ -11,27 +11,14 @@ import (
 	"wanctl/internal/elevate"
 )
 
-// The adb link (v0.20.2). The app's 提权通道 switch used to read "on" while
-// elevation could not work at all — the switch is the owner's consent, not a
-// connection — and the portal said "配对成功" once and then nothing. The agent
-// is the one party that can tell: it probes the adb channel itself and reports
-// the answer to both, so the app and the portal always say the same thing.
-//
-// It probes when the app reports a new wireless-debugging port (turned on, off
-// or moved), right after a pairing, and otherwise once a minute, which also
-// notices a pairing Android revoked. A probe on a live connection is one `id`.
-
-// adbLinkLinePrefix starts the stdout line that tells the app the link state.
-// Like approvalLinePrefix, nothing a controller chose can start a line with it.
+// adbLinkLinePrefix starts the stdout line reporting Android ADB link state to
+// the app. Like approvalLinePrefix, controller text cannot forge this prefix.
 const adbLinkLinePrefix = "wanctl-adb "
 
 const (
-	adbLinkPoll  = 5 * time.Second  // how often the discovered port is checked
-	adbLinkEvery = 60 * time.Second // the longest a state goes unconfirmed
-	// adbLinkErrorEvery spaces probes out while adbd is asking the owner to
-	// allow wanctl's key (every probe raises that dialog again) or failing in
-	// some other way a minute will not change.
-	adbLinkErrorEvery = 5 * time.Minute
+	adbLinkPoll       = 5 * time.Second
+	adbLinkEvery      = 60 * time.Second
+	adbLinkErrorEvery = 5 * time.Minute // back off while adbd waits for key confirmation or errors
 )
 
 type adbLinkState struct {

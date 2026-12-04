@@ -46,7 +46,7 @@ func (s *Server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only the device owner can install packages", http.StatusForbidden)
 		return
 	}
-	key := access.Owner + "/" + device
+	key := larkDeviceKey(access.Owner, device)
 	s.installs.mu.Lock()
 	if s.installs.devices == nil {
 		s.installs.devices = map[string]*deviceInstall{}
@@ -60,11 +60,11 @@ func (s *Server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if r.Method == http.MethodGet {
-		w.Header().Set("Content-Type", "application/json")
 		if current == nil {
+			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte("{}"))
 		} else {
-			json.NewEncoder(w).Encode(current)
+			writeJSON(w, current)
 		}
 		s.installs.mu.Unlock()
 		return
@@ -85,7 +85,10 @@ func (s *Server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || (req.Package != "wanctl" && req.Package != "opencu") || (req.Package == "opencu" && req.Version != "latest") || (req.Package == "wanctl" && (len(req.Version) > 128 || release.ValidateVersion(req.Version) != nil)) {
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF ||
+		(req.Package != "wanctl" && req.Package != "opencu") ||
+		(req.Package == "opencu" && req.Version != "latest") ||
+		(req.Package == "wanctl" && (len(req.Version) > 128 || release.ValidateVersion(req.Version) != nil)) {
 		s.installs.mu.Unlock()
 		http.Error(w, "choose wanctl with vX.Y.Z or vX.Y.Z-beta.N, or opencu with latest", http.StatusBadRequest)
 		return
@@ -101,10 +104,7 @@ func (s *Server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		current.expire(time.Now())
-		if !current.active() {
-			return
-		}
-		if p.Stage != "downloading" && p.Stage != "installing" && p.Stage != "done" && p.Stage != "failed" {
+		if !current.active() || (p.Stage != "downloading" && p.Stage != "installing" && p.Stage != "done" && p.Stage != "failed") {
 			return
 		}
 		if p.Package == "wanctl" {
@@ -139,13 +139,11 @@ func (s *Server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	s.installs.mu.Lock()
 	defer s.installs.mu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(current)
+	writeJSON(w, current)
 }
 
-// A device is not trusted to enforce the official helper's output limits.
-// Copy at most 400 printable runes, so a short stored reason cannot retain a
-// large backing string from the incoming protocol frame.
+// cleanInstallProgress copies at most 400 printable runes so untrusted device
+// frames cannot retain large backing strings.
 func cleanInstallProgress(p protocol.InstallProgress) protocol.InstallProgress {
 	p.Version = versionmeta.Clean(p.Version)
 	var b strings.Builder

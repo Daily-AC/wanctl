@@ -38,9 +38,12 @@ type agentEventReport struct {
 	Exit   *int      `json:"exit,omitempty"`
 }
 
+func (a *Agent) agentRelayURL(path string) string {
+	return httpBase(a.opts.RelayURL) + path + "?" + url.Values{"device": {a.DeviceID()}, "inst": {a.inst}}.Encode()
+}
+
 func (a *Agent) refreshNotifyPolicy(ctx context.Context) error {
-	q := url.Values{"device": {a.DeviceID()}, "inst": {a.inst}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase(a.opts.RelayURL)+"/agent/notify-policy?"+q, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.agentRelayURL("/agent/notify-policy"), nil)
 	if err != nil {
 		return err
 	}
@@ -67,20 +70,11 @@ func (a *Agent) refreshNotifyPolicy(ctx context.Context) error {
 func (a *Agent) runNotifyPolicy(ctx context.Context) {
 	wait := time.Duration(0)
 	for {
-		if wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
+		if wait > 0 && !sleepCtx(ctx, wait) {
+			return
 		}
-		err := a.refreshNotifyPolicy(ctx)
-		if err != nil {
-			// Detail is a privacy expansion. A stale true value after a failed
-			// refresh could leak a command after the owner disabled the switch, so
-			// policy refresh fails closed even though event reporting remains live.
+		if err := a.refreshNotifyPolicy(ctx); err != nil {
+			// Fail closed so a failed refresh cannot leak detail after the owner disables it.
 			a.notifyMu.Lock()
 			a.notifyPolicy.IncludeDetail = false
 			a.notifyMu.Unlock()
@@ -103,11 +97,7 @@ func (a *Agent) reportNotify(report agentEventReport) {
 	includeDetail := a.notifyPolicy.IncludeDetail
 	a.notifyMu.RUnlock()
 	if !includeDetail {
-		// Keep the event type, device (bound in the URL), timestamp, and exit
-		// status, but remove all device content before serialization. This keeps
-		// eventlog's "relay never sees this" property true on the default path.
-		report.Detail = ""
-		report.Peer = ""
+		report.Detail, report.Peer = "", ""
 	} else {
 		report.Detail = eventlog.RedactText(report.Detail)
 		report.Peer = eventlog.RedactText(report.Peer)
@@ -120,13 +110,9 @@ func (a *Agent) reportNotify(report agentEventReport) {
 }
 
 func (a *Agent) postNotifyEvent(body []byte, event string) {
-	q := url.Values{"device": {a.DeviceID()}, "inst": {a.inst}}.Encode()
-	target := httpBase(a.opts.RelayURL) + "/agent/events?" + q
+	target := a.agentRelayURL("/agent/events")
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		// Retries are the reason a report can outlive everything else the agent
-		// is doing, so they end when the agent does instead of holding shutdown
-		// open for another round trip.
 		if a.shutdown().Err() != nil {
 			return
 		}
@@ -160,8 +146,6 @@ func (a *Agent) postNotifyEvent(body []byte, event string) {
 		}
 	}
 	if a.shutdown().Err() != nil {
-		// Abandoned at shutdown, not rejected by the relay: saying so would be
-		// a false report of a delivery failure.
 		return
 	}
 	fmt.Fprintf(os.Stderr, "wanctl: report webhook event %s: %v\n", event, lastErr)

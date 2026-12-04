@@ -9,29 +9,12 @@ import (
 	"image/png"
 )
 
-// maxImageBytes is what one screenshot may cost a caller. A model's context is
-// the scarce thing here, and a 5 MiB lossless capture of a 4K desktop buys
-// nothing over a 1 MiB one it can actually read: what a screenshot is for is
-// seeing which dialog is open, not archiving pixels. Anything larger is
-// downscaled until it fits, and the text line says so.
-const maxImageBytes = 4 << 20
+const (
+	maxImageBytes   = 4 << 20
+	maxDecodePixels = 50_000_000 // guards against PNG decompression bombs on shared hosts
+)
 
-// maxDecodePixels bounds the image a capture over the cap may be decoded into.
-// A PNG's header states its size and decoding allocates four bytes a pixel, so
-// a small file can ask for gigabytes; the hosted endpoint shares the relay's
-// process with every other tenant. 50 megapixels is well past an 8K screen.
-const maxDecodePixels = 50_000_000
-
-// fitImage returns the bytes to hand a caller, their media type and the
-// dimensions they have.
-//
-// A capture under the cap goes back untouched, as PNG, which is what a caller
-// asking to look at a screen wants. Over it, the image is downscaled and
-// re-encoded as JPEG: a screenshot is mostly flat colour, so JPEG at quality 80
-// is several times smaller than PNG at the same size, and the two together get
-// under the cap without shrinking the screen into unreadability. Note says what
-// happened, because a caller reading pixel coordinates off the result has to
-// know it is not looking at the device's own resolution.
+// fitImage returns raw PNG bytes when within cap, or box-downscaled JPEG q80 otherwise.
 func fitImage(raw []byte, cap int) (data []byte, mime string, w, h int, note string, err error) {
 	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
@@ -47,11 +30,6 @@ func fitImage(raw []byte, cap int) (data []byte, mime string, w, h int, note str
 	if err != nil {
 		return nil, "", 0, 0, "", fmt.Errorf("the device returned a %d-byte PNG that could not be decoded to downscale: %w", len(raw), err)
 	}
-
-	// Each pass takes about half the pixels. Starting from a ratio derived from
-	// how far over the cap we are would be sharper, but JPEG's size does not
-	// follow pixel count closely enough to predict in one step, and a capture
-	// is not worth more than a handful of encodes.
 	scale := 1.0
 	for range 8 {
 		scale *= 0.7
@@ -74,9 +52,6 @@ func fitImage(raw []byte, cap int) (data []byte, mime string, w, h int, note str
 		"this screen does not fit in %d MiB even downscaled; capture it to a file on the device with wanctl_exec and fetch it instead", cap>>20)
 }
 
-// downscale box-filters img to a fraction of its size. Averaging the source
-// pixels of each destination pixel rather than picking one of them is what
-// keeps text on a shrunk screenshot legible instead of aliased into noise.
 func downscale(src image.Image, scale float64) *image.RGBA {
 	b := src.Bounds()
 	w := max(int(float64(b.Dx())*scale), 1)

@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -36,17 +35,36 @@ type publicNotifyWebhook struct {
 }
 
 func publicNotifyConfig(cfg NotifyWebhook, configured, fullURL bool, health *NotifyHealth) publicNotifyWebhook {
-	url := cfg.URL
+	u := cfg.URL
 	if configured && !fullURL {
-		url = notify.MaskURL(url)
+		u = notify.MaskURL(u)
 	}
 	return publicNotifyWebhook{
-		Configured: configured, URL: url, Format: cfg.Format, Keyword: cfg.Keyword,
+		Configured: configured, URL: u, Format: cfg.Format, Keyword: cfg.Keyword,
 		SecretSet: cfg.Secret != "", OnApproval: cfg.OnApproval, OnExec: cfg.OnExec,
 		OnLifecycle: cfg.OnLifecycle, OnSecurity: cfg.OnSecurity,
 		ExecFailuresOnly: cfg.ExecFailuresOnly, IncludeDetail: cfg.IncludeDetail,
 		UpdatedAt: cfg.UpdatedAt, Health: health,
 	}
+}
+
+func (r *Relay) requireNotifyStore(w http.ResponseWriter) bool {
+	if r.notifyStore == nil {
+		http.Error(w, "notification store is not configured", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+func peekBodyNamespace(w http.ResponseWriter, req *http.Request) (string, bool) {
+	var body struct {
+		Namespace string `json:"namespace"`
+	}
+	if err := peekJSONBody(req, &body); err != nil || strings.TrimSpace(body.Namespace) == "" {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return "", false
+	}
+	return strings.TrimSpace(body.Namespace), true
 }
 
 func (r *Relay) userNotify(w http.ResponseWriter, req *http.Request) {
@@ -60,8 +78,7 @@ func (r *Relay) userNotify(w http.ResponseWriter, req *http.Request) {
 	case http.MethodPost:
 		r.writeNotifyWebhook(w, req, namespace)
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
 }
 
@@ -74,84 +91,57 @@ func (r *Relay) userNotifyTest(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) userDeviceNotify(w http.ResponseWriter, req *http.Request) {
-	namespace, ok := r.requireUserStore(w, req)
-	if !ok {
-		return
+	if namespace, ok := r.requireUserStore(w, req); ok {
+		r.deviceNotify(w, req, namespace)
 	}
-	r.deviceNotify(w, req, namespace)
 }
 
 func (r *Relay) adminNotify(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) {
 		return
 	}
-	if req.Method == http.MethodGet {
-		namespace := strings.TrimSpace(req.URL.Query().Get("namespace"))
-		if namespace == "" {
-			http.Error(w, "namespace required", http.StatusBadRequest)
-			return
+	switch req.Method {
+	case http.MethodGet:
+		if namespace, ok := requireQueryParam(w, req, "namespace"); ok {
+			r.getNotifyWebhook(w, namespace)
 		}
-		r.getNotifyWebhook(w, namespace)
-		return
+	case http.MethodPost:
+		if namespace, ok := peekBodyNamespace(w, req); ok {
+			r.writeNotifyWebhook(w, req, namespace)
+		}
+	default:
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
-	if req.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var body struct {
-		Namespace string `json:"namespace"`
-	}
-	data, err := io.ReadAll(req.Body)
-	if err != nil || json.Unmarshal(data, &body) != nil || strings.TrimSpace(body.Namespace) == "" {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	req.Body = io.NopCloser(strings.NewReader(string(data)))
-	r.writeNotifyWebhook(w, req, strings.TrimSpace(body.Namespace))
 }
 
 func (r *Relay) adminNotifyTest(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
 	}
-	var body struct {
-		Namespace string `json:"namespace"`
+	if ns, ok := decodeNamespace(w, req); ok {
+		r.testNotifyWebhook(req.Context(), w, ns)
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil || strings.TrimSpace(body.Namespace) == "" {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	r.testNotifyWebhook(req.Context(), w, strings.TrimSpace(body.Namespace))
 }
 
 func (r *Relay) adminDeviceNotify(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdminStore(w, req) {
 		return
 	}
-	namespace := strings.TrimSpace(req.URL.Query().Get("namespace"))
+	var namespace string
+	var ok bool
 	if req.Method == http.MethodPost {
-		var body struct {
-			Namespace string `json:"namespace"`
-		}
-		data, err := io.ReadAll(req.Body)
-		if err != nil || json.Unmarshal(data, &body) != nil || strings.TrimSpace(body.Namespace) == "" {
-			http.Error(w, "invalid JSON body", http.StatusBadRequest)
-			return
-		}
-		namespace = strings.TrimSpace(body.Namespace)
-		req.Body = io.NopCloser(strings.NewReader(string(data)))
+		namespace, ok = peekBodyNamespace(w, req)
+	} else {
+		namespace, ok = requireQueryParam(w, req, "namespace")
 	}
-	if namespace == "" {
-		http.Error(w, "namespace required", http.StatusBadRequest)
+	if !ok {
 		return
 	}
 	r.deviceNotify(w, req, namespace)
 }
 
 func (r *Relay) getNotifyWebhook(w http.ResponseWriter, namespace string) {
-	if r.notifyStore == nil {
-		http.Error(w, "notification store is not configured", http.StatusServiceUnavailable)
+	if !r.requireNotifyStore(w) {
 		return
 	}
 	cfg, configured, err := r.notifyStore.GetNotifyWebhook(namespace)
@@ -186,21 +176,16 @@ type notifyWebhookUpdate struct {
 }
 
 func (r *Relay) writeNotifyWebhook(w http.ResponseWriter, req *http.Request, namespace string) {
-	if r.notifyStore == nil {
-		http.Error(w, "notification store is not configured", http.StatusServiceUnavailable)
+	if !r.requireNotifyStore(w) {
 		return
 	}
 	var body notifyWebhookUpdate
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if !decodeJSON(w, req, &body) {
 		return
 	}
 	if body.Delete {
-		if err := r.notifyStore.DeleteNotifyWebhook(namespace); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, publicNotifyConfig(defaultNotifyWebhook(namespace), false, false, nil))
+		err := r.notifyStore.DeleteNotifyWebhook(namespace)
+		writeJSONOrError(w, publicNotifyConfig(defaultNotifyWebhook(namespace), false, false, nil), err)
 		return
 	}
 	cfg, configured, err := r.notifyStore.GetNotifyWebhook(namespace)
@@ -222,56 +207,40 @@ func (r *Relay) writeNotifyWebhook(w http.ResponseWriter, req *http.Request, nam
 		return
 	}
 	cfg, err = r.notifyStore.UpsertNotifyWebhook(cfg)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, publicNotifyConfig(cfg, true, true, nil))
+	writeJSONOrError(w, publicNotifyConfig(cfg, true, true, nil), err)
 }
 
 func applyNotifyUpdate(cfg *NotifyWebhook, body notifyWebhookUpdate) {
-	if body.URL != nil {
-		cfg.URL = strings.TrimSpace(*body.URL)
+	setTrimmed := func(dst *string, src *string) {
+		if src != nil {
+			*dst = strings.TrimSpace(*src)
+		}
 	}
-	if body.Format != nil {
-		cfg.Format = strings.TrimSpace(*body.Format)
+	setBool := func(dst *bool, src *bool) {
+		if src != nil {
+			*dst = *src
+		}
 	}
-	if body.Keyword != nil {
-		cfg.Keyword = strings.TrimSpace(*body.Keyword)
-	}
-	if body.Secret != nil {
-		cfg.Secret = strings.TrimSpace(*body.Secret)
-	}
-	if body.OnApproval != nil {
-		cfg.OnApproval = *body.OnApproval
-	}
-	if body.OnExec != nil {
-		cfg.OnExec = *body.OnExec
-	}
-	if body.OnLifecycle != nil {
-		cfg.OnLifecycle = *body.OnLifecycle
-	}
-	if body.OnSecurity != nil {
-		cfg.OnSecurity = *body.OnSecurity
-	}
-	if body.ExecFailuresOnly != nil {
-		cfg.ExecFailuresOnly = *body.ExecFailuresOnly
-	}
-	if body.IncludeDetail != nil {
-		cfg.IncludeDetail = *body.IncludeDetail
-	}
+	setTrimmed(&cfg.URL, body.URL)
+	setTrimmed(&cfg.Format, body.Format)
+	setTrimmed(&cfg.Keyword, body.Keyword)
+	setTrimmed(&cfg.Secret, body.Secret)
+	setBool(&cfg.OnApproval, body.OnApproval)
+	setBool(&cfg.OnExec, body.OnExec)
+	setBool(&cfg.OnLifecycle, body.OnLifecycle)
+	setBool(&cfg.OnSecurity, body.OnSecurity)
+	setBool(&cfg.ExecFailuresOnly, body.ExecFailuresOnly)
+	setBool(&cfg.IncludeDetail, body.IncludeDetail)
 }
 
 func (r *Relay) deviceNotify(w http.ResponseWriter, req *http.Request, namespace string) {
-	if r.notifyStore == nil {
-		http.Error(w, "notification store is not configured", http.StatusServiceUnavailable)
+	if !r.requireNotifyStore(w) {
 		return
 	}
 	switch req.Method {
 	case http.MethodGet:
-		device := strings.TrimSpace(req.URL.Query().Get("device"))
-		if device == "" {
-			http.Error(w, "device required", http.StatusBadRequest)
+		device, ok := requireQueryParam(w, req, "device")
+		if !ok {
 			return
 		}
 		cfg, _, err := r.notifyStore.GetDeviceNotify(namespace, device)
@@ -304,14 +273,9 @@ func (r *Relay) deviceNotify(w http.ResponseWriter, req *http.Request, namespace
 		cfg, err := r.notifyStore.UpsertDeviceNotify(DeviceNotify{
 			Namespace: namespace, Device: strings.TrimSpace(body.Device), Enabled: body.Enabled,
 		})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, cfg)
+		writeJSONOrError(w, cfg, err)
 	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
 }
 
@@ -346,7 +310,7 @@ func (r *Relay) testNotifyWebhook(ctx context.Context, w http.ResponseWriter, na
 	writeJSON(w, response)
 }
 
-func (r *Relay) emitDeviceEvent(namespace, device string, event notify.Event) {
+func (r *Relay) dispatchDeviceEvent(namespace, device string, build func(NotifyWebhook) (notify.Event, bool)) {
 	if r.notifyStore == nil || r.notifySend == nil {
 		return
 	}
@@ -356,21 +320,30 @@ func (r *Relay) emitDeviceEvent(namespace, device string, event notify.Event) {
 			return
 		}
 		cfg, configured, err := r.notifyStore.GetNotifyWebhook(namespace)
-		if err != nil || !configured || !notifyEventEnabled(cfg, event) {
+		if err != nil || !configured {
 			return
 		}
-		event.Namespace, event.Device = namespace, device
-		if event.TS.IsZero() {
-			event.TS = time.Now().UTC()
+		event, ok := build(cfg)
+		if !ok {
+			return
 		}
 		if _, err := r.deliver(context.Background(), cfg, device, event); err != nil {
-			log.Printf("relay: webhook %s for %s/%s failed: %s", event.Event, namespace, device, deliveryErrorSummary(cfg, err))
+			logDeliveryFailure(cfg, event, namespace, device, err)
 		}
 	}()
 }
 
-// emitAccountEvent handles events with no meaningful existing-device switch,
-// namely a friend request and the first registration of a newly enrolled device.
+func (r *Relay) emitDeviceEvent(namespace, device string, event notify.Event) {
+	r.dispatchDeviceEvent(namespace, device, func(cfg NotifyWebhook) (notify.Event, bool) {
+		event.Namespace, event.Device = namespace, device
+		if event.TS.IsZero() {
+			event.TS = time.Now().UTC()
+		}
+		return event, notifyEventEnabled(cfg, event)
+	})
+}
+
+// emitAccountEvent handles events with no per-device switch (friend requests, new enrollments).
 func (r *Relay) emitAccountEvent(namespace string, event notify.Event) {
 	if r.notifyStore == nil || r.notifySend == nil {
 		return
@@ -441,9 +414,9 @@ func deliveryTextSummary(cfg NotifyWebhook, text string) string {
 		}
 	}
 	summary = eventlog.RedactText(summary)
-	const max = 512
-	if len(summary) > max {
-		summary = strings.ToValidUTF8(summary[:max], "")
+	const maxLen = 512
+	if len(summary) > maxLen {
+		summary = strings.ToValidUTF8(summary[:maxLen], "")
 	}
 	return summary
 }

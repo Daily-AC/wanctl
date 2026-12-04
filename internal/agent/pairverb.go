@@ -13,23 +13,10 @@ import (
 	"wanctl/internal/transport"
 )
 
-// pairTimeout bounds the whole pairing exchange. The device's pairing window
-// closes on its own, so hanging past it helps nobody.
 const pairTimeout = 30 * time.Second
 
-// runADBPair handles the `adb-pair <port> <code>` verb.
-//
-// Pairing runs on the DEVICE, against its own loopback, which is why this is a
-// verb rather than a controller-side command: only the device can reach the
-// pairing port adbd opened. It deliberately does NOT require elevation — a
-// TCP connection to 127.0.0.1 is something the app sandbox can already make,
-// and requiring elevation to set up the elevation channel would be a loop with
-// no entry point.
-//
-// The port is the one the device shows under "Pair device with pairing code",
-// which is NOT the port shown on the wireless-debugging screen itself; those
-// are two different listeners and mixing them up is the most likely reason for
-// a connection refused here.
+// runADBPair handles `adb-pair <port> <code>` on Android loopback without
+// requiring elevation (bootstraps the adb elevation channel).
 func (a *Agent) runADBPair(command string, out io.Writer) (handled bool, code int, err error) {
 	fields := strings.Fields(command)
 	if len(fields) == 0 || fields[0] != "adb-pair" {
