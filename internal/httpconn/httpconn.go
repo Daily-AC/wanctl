@@ -720,11 +720,10 @@ func (c *conn) post(seq uint64, data []byte) error {
 			if !c.upOrdered.Load() {
 				break
 			}
-			select {
-			case <-c.clock.After(time.Duration(attempt-1) * upRetryDelay):
-			case <-c.closeCtx.Done():
-				return io.ErrClosedPipe
-			}
+			// Close() cancels closeCtx to halt download prefetches before
+			// waiting on upWG so accepted writes still flush; do not abort
+			// an in-flight upload retry on closeCtx.
+			<-c.clock.After(time.Duration(attempt-1) * upRetryDelay)
 		}
 		req, err := http.NewRequest("POST", c.base+"/h/up?"+q.Encode(), bytes.NewReader(data))
 		if err != nil {
