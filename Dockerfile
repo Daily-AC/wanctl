@@ -1,5 +1,5 @@
 # Multi-arch OCI index digests verified against Docker Hub on 2026-07-23.
-FROM golang:1.26.10-alpine3.24@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca AS build
+FROM golang:1.26.11-alpine3.24@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 # Keep the upstream module proxy explicit while allowing callers to override it.
