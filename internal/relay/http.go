@@ -39,9 +39,10 @@ type httpAgent struct {
 // rather than a single streaming response, so it survives reverse proxies that
 // buffer responses (e.g. thunderbox's nginx ignores X-Accel-Buffering).
 type sideQueue struct {
-	ch   chan []byte
-	done chan struct{}
-	once sync.Once
+	ch     chan []byte // mirrors ring length & element bytes for legacy queue inspection
+	notify chan struct{}
+	done   chan struct{}
+	once   sync.Once
 
 	// turn serializes chunk assignment. Checking the ack, draining, assigning
 	// the sequence and storing the chunk have to be a single operation:
@@ -56,13 +57,16 @@ type sideQueue struct {
 	// acknowledged down protocol therefore get the chunk held here until they
 	// report having received it (issue #57).
 	ackMu    sync.Mutex
+	ring     []dataChunk // circular queue of chunks backing ch, lazily allocated
+	rhead    int
+	rlen     int
 	seq      uint64
-	assigned map[uint64][]byte
+	assigned map[uint64]chunkBatch
 	changed  chan struct{}
-	unacked  []byte // mirrors the oldest assigned chunk for existing queue diagnostics
+	unacked  []byte // mirrors the oldest assigned chunk's first slice for diagnostics
 	// head is the tail of a chunk that was split at the drain cap. It is served
-	// before anything still in ch, so splitting never reorders the stream.
-	head []byte
+	// before anything still in ring, so splitting never reorders the stream.
+	head dataChunk
 	// seqMu orders the writes of a writer that keeps several /h/up in flight
 	// at once. Those requests can arrive in any order, so each carries its
 	// place in the stream and is held here until the ones before it land. A
@@ -70,18 +74,18 @@ type sideQueue struct {
 	// queued again, which is what makes resending an /h/up safe at all.
 	seqMu   sync.Mutex
 	seqNext uint64 // the sequence expected next; sequences start at 1
-	seqHeld map[uint64][]byte
+	seqHeld map[uint64]dataChunk
 	// inflight marks a poll that holds the turn and may be part way through
-	// taking bytes out. Between the receive from ch and the store into assigned
+	// taking bytes out. Between the receive from ring and the store into assigned
 	// those bytes are in no field at all, so without this the queue looks empty
 	// while a whole chunk is in a poll's hands.
 	inflight bool
 
 	// What this direction holds in memory, guarded by ackMu (see resident.go).
-	// resident is every byte it holds or has promised room to: queued in ch or
+	// resident is every byte it holds or has promised room to: queued in ring or
 	// head, waiting in seqHeld, assigned to a reader and not yet acknowledged,
 	// and reserved for a write whose body is still being read. slots counts the
-	// chunks in ch or seqHeld and the writes promised a place in ch, which is
+	// chunks in ring or seqHeld and the writes promised a place in ring, which is
 	// what lets an admitted write be enqueued without ever waiting on ch.
 	limit    int64
 	resident int64
@@ -106,7 +110,67 @@ func (q *sideQueue) waitAfter(d time.Duration) <-chan time.Time {
 const queueChunks = 256
 
 func newSideQueue() *sideQueue {
-	return &sideQueue{ch: make(chan []byte, queueChunks), done: make(chan struct{}), turn: make(chan struct{}, 1), seqNext: 1, assigned: make(map[uint64][]byte), changed: make(chan struct{}), limit: maxResidentPerDirection}
+	return &sideQueue{
+		ch:      make(chan []byte, queueChunks),
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		turn:    make(chan struct{}, 1),
+		seqNext: 1,
+		limit:   maxResidentPerDirection,
+	}
+}
+
+// pushRingLocked appends c to the circular queue, mirrors it onto ch, and
+// signals waiting readers. Caller holds ackMu and has reserved a slot.
+func (q *sideQueue) pushRingLocked(c dataChunk) {
+	if q.rlen == len(q.ring) {
+		newCap := len(q.ring) * 2
+		if newCap == 0 {
+			newCap = 8
+		} else if newCap > queueChunks {
+			newCap = queueChunks
+		}
+		grown := make([]dataChunk, newCap)
+		if q.rlen > 0 {
+			tail := len(q.ring) - q.rhead
+			if tail >= q.rlen {
+				copy(grown, q.ring[q.rhead:q.rhead+q.rlen])
+			} else {
+				copy(grown, q.ring[q.rhead:])
+				copy(grown[tail:], q.ring[:q.rlen-tail])
+			}
+		}
+		q.ring = grown
+		q.rhead = 0
+	}
+	idx := q.rhead + q.rlen
+	if idx >= len(q.ring) {
+		idx -= len(q.ring)
+	}
+	q.ring[idx] = c
+	q.rlen++
+	q.ch <- c.data // never waits: the reservation holds this chunk's slot
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+// popRingLocked removes and returns the oldest chunk from the circular queue.
+// Caller holds ackMu and has verified q.rlen > 0.
+func (q *sideQueue) popRingLocked() dataChunk {
+	c := q.ring[q.rhead]
+	q.ring[q.rhead] = dataChunk{}
+	q.rhead++
+	if q.rhead == len(q.ring) {
+		q.rhead = 0
+	}
+	q.rlen--
+	select {
+	case <-q.ch:
+	default:
+	}
+	return c
 }
 
 // attach charges this direction to the relay's account, and to namespace ns's
@@ -294,27 +358,30 @@ func (q *sideQueue) unreserve(reserved int64) {
 	q.keepLocked(reserved, 0)
 }
 
-// enqueue queues b, a write reserve admitted with room for reserved bytes. It
-// keeps b itself rather than a copy. Taking it is decided under ackMu, which
-// close also takes, so "is it closed" and "enqueue it" cannot both look true to
-// a writer racing a close: once close has returned, every later write is
-// refused and its room given back.
-func (q *sideQueue) enqueue(b []byte, reserved int64) error {
+// enqueue queues c, a write reserve admitted with room for reserved bytes. It
+// takes ownership of c's slab reference (releasing it on refusal or empty body).
+// Taking it is decided under ackMu, which close also takes, so "is it closed"
+// and "enqueue it" cannot both look true to a writer racing a close: once close
+// has returned, every later write is refused and its room given back.
+func (q *sideQueue) enqueue(c dataChunk, reserved int64) error {
 	q.ackMu.Lock()
 	defer q.ackMu.Unlock()
-	return q.enqueueLocked(b, reserved)
+	return q.enqueueLocked(c, reserved)
 }
 
-func (q *sideQueue) enqueueLocked(b []byte, reserved int64) error {
+func (q *sideQueue) enqueueLocked(c dataChunk, reserved int64) error {
 	select {
 	case <-q.done:
 		q.keepLocked(reserved, 0)
+		c.release()
 		return errQueueClosed
 	default:
 	}
-	q.keepLocked(reserved, int64(len(b)))
-	if len(b) > 0 {
-		q.ch <- b // never waits: the reservation holds this chunk's slot
+	q.keepLocked(reserved, int64(len(c.data)))
+	if len(c.data) > 0 {
+		q.pushRingLocked(c)
+	} else {
+		c.release()
 	}
 	return nil
 }
@@ -322,8 +389,9 @@ func (q *sideQueue) enqueueLocked(b []byte, reserved int64) error {
 // commitSeq takes write number seq, which admitSeq admitted with room for
 // reserved bytes, into the stream: in place if every earlier write is in, and
 // otherwise into seqHeld until they are. A write taken in the meantime by a
-// retry of it is acknowledged and its room given back.
-func (q *sideQueue) commitSeq(seq uint64, b []byte, reserved int64) error {
+// retry of it is acknowledged and its room given back. Ownership of c's slab
+// reference transfers into the queue (or is released if dropped/refused).
+func (q *sideQueue) commitSeq(seq uint64, c dataChunk, reserved int64) error {
 	q.seqMu.Lock()
 	defer q.seqMu.Unlock()
 	q.ackMu.Lock()
@@ -331,22 +399,27 @@ func (q *sideQueue) commitSeq(seq uint64, b []byte, reserved int64) error {
 	select {
 	case <-q.done:
 		q.keepLocked(reserved, 0)
+		c.release()
 		return errQueueClosed
 	default:
 	}
 	if _, held := q.seqHeld[seq]; held || seq < q.seqNext {
 		q.keepLocked(reserved, 0)
+		c.release()
 		return nil
 	}
 	if seq > q.seqNext {
-		q.keepLocked(reserved, int64(len(b)))
-		if q.seqHeld == nil {
-			q.seqHeld = map[uint64][]byte{}
+		q.keepLocked(reserved, int64(len(c.data)))
+		if len(c.data) == 0 {
+			c.release()
 		}
-		q.seqHeld[seq] = b
+		if q.seqHeld == nil {
+			q.seqHeld = map[uint64]dataChunk{}
+		}
+		q.seqHeld[seq] = c
 		return nil
 	}
-	if err := q.enqueueLocked(b, reserved); err != nil {
+	if err := q.enqueueLocked(c, reserved); err != nil {
 		return err
 	}
 	for {
@@ -356,8 +429,10 @@ func (q *sideQueue) commitSeq(seq uint64, b []byte, reserved int64) error {
 			break
 		}
 		delete(q.seqHeld, q.seqNext)
-		if len(next) > 0 {
-			q.ch <- next // its slot has been held since it was admitted
+		if len(next.data) > 0 {
+			q.pushRingLocked(next) // its slot has been held since it was admitted
+		} else {
+			next.release()
 		}
 	}
 	// A write that waited for room as out of order may be the next one now,
@@ -377,7 +452,7 @@ func (q *sideQueue) pushSeq(seq uint64, b []byte) bool {
 	case err != nil:
 		return false
 	}
-	return q.commitSeq(seq, bytes.Clone(b), n) == nil
+	return q.commitSeq(seq, dataChunk{data: bytes.Clone(b)}, n) == nil
 }
 
 // push enqueues a copy of b, waiting for room, or reports false once the queue
@@ -387,7 +462,7 @@ func (q *sideQueue) push(b []byte) bool {
 	if q.reserve(context.Background(), n) != nil {
 		return false
 	}
-	return q.enqueue(bytes.Clone(b), n) == nil
+	return q.enqueue(dataChunk{data: bytes.Clone(b)}, n) == nil
 }
 
 func (q *sideQueue) close() {
@@ -411,6 +486,12 @@ func (q *sideQueue) free() {
 	if q.freed {
 		return
 	}
+	for q.rlen > 0 {
+		c := q.popRingLocked()
+		c.release()
+	}
+	q.ring = nil
+	q.rhead = 0
 	for drained := false; !drained; {
 		select {
 		case <-q.ch:
@@ -418,10 +499,18 @@ func (q *sideQueue) free() {
 			drained = true
 		}
 	}
+	for k, c := range q.seqHeld {
+		c.release()
+		delete(q.seqHeld, k)
+	}
 	q.seqHeld = nil
-	q.head = nil
-	q.assigned = map[uint64][]byte{}
+	q.head.release()
 	q.unacked = nil
+	for k, b := range q.assigned {
+		b.releaseAll()
+		delete(q.assigned, k)
+	}
+	q.assigned = nil
 	if q.pool != nil {
 		q.pool.release(q.share, q.resident)
 		q.pool.leave(q.share)
@@ -432,7 +521,7 @@ func (q *sideQueue) free() {
 }
 
 // beginTake and endTake bracket a poll's hold on the queue, so that a chunk
-// which has left ch but not yet reached assigned still counts as being here.
+// which has left ring but not yet reached assigned still counts as being here.
 // They are the same critical section assigned is published in, which is what
 // makes settled's answer good until the queue is next touched.
 func (q *sideQueue) beginTake() {
@@ -462,7 +551,7 @@ func (q *sideQueue) settled() bool {
 	}
 	q.ackMu.Lock()
 	defer q.ackMu.Unlock()
-	return !q.inflight && len(q.assigned) == 0 && q.head == nil && len(q.ch) == 0
+	return !q.inflight && len(q.assigned) == 0 && len(q.head.data) == 0 && q.rlen == 0 && len(q.ch) == 0
 }
 
 // undelivered reports whether a poll is taking bytes out of this direction
@@ -512,8 +601,15 @@ func (q *sideQueue) take(ctx context.Context, ack uint64, timeout time.Duration)
 // takeUpTo is take with a reader-chosen bound on the chunk, at most
 // maxDrainLimit.
 func (q *sideQueue) takeUpTo(ctx context.Context, ack uint64, timeout time.Duration, limit int) (data []byte, seq uint64, closed, ok bool) {
+	batch, seq, closed, ok := q.takeBatchUpTo(ctx, ack, timeout, limit)
+	return batch.flatten(), seq, closed, ok
+}
+
+// takeBatchUpTo is the zero-copy scatter-gather form of takeUpTo. The returned
+// chunkBatch owns retained slab references and must be released by the caller.
+func (q *sideQueue) takeBatchUpTo(ctx context.Context, ack uint64, timeout time.Duration, limit int) (batch chunkBatch, seq uint64, closed, ok bool) {
 	if !q.acquire(ctx) {
-		return nil, 0, false, false
+		return chunkBatch{}, 0, false, false
 	}
 	defer q.release()
 	q.beginTake()
@@ -523,22 +619,29 @@ func (q *sideQueue) takeUpTo(ctx context.Context, ack uint64, timeout time.Durat
 	q.dropAcked(ack)
 	for k := ack + 1; k <= q.seq; k++ {
 		if b, exists := q.assigned[k]; exists {
+			b.retainAll()
 			q.ackMu.Unlock()
 			return b, k, false, true
 		}
 	}
 	q.ackMu.Unlock()
 
-	data, closed = q.drainUpTo(ctx, timeout, limit)
-	if len(data) == 0 {
-		return nil, 0, closed, true
+	batch, closed = q.drainUpTo(ctx, timeout, limit)
+	if batch.total == 0 {
+		return chunkBatch{}, 0, closed, true
 	}
 	q.ackMu.Lock()
+	if q.freed {
+		q.ackMu.Unlock()
+		batch.releaseAll()
+		return chunkBatch{}, 0, true, true
+	}
 	q.seq++
 	seq = q.seq
-	q.assign(seq, data)
+	q.assign(seq, batch)
+	batch.retainAll()
 	q.ackMu.Unlock()
-	return data, seq, false, true
+	return batch, seq, false, true
 }
 
 // dropAcked and assign require ackMu. The legacy unacked field remains a view
@@ -551,55 +654,91 @@ func (q *sideQueue) dropAcked(ack uint64) {
 	for k, b := range q.assigned {
 		if k <= ack {
 			delete(q.assigned, k)
-			gone += int64(len(b))
+			gone += int64(b.total)
+			b.releaseAll()
 		} else if k < first {
 			first = k
-			q.unacked = b
+			q.unacked = b.firstData()
 		}
 	}
 	q.releaseLocked(gone, 0)
 }
 
-func (q *sideQueue) assign(seq uint64, data []byte) {
-	q.assigned[seq] = data
-	if q.unacked == nil {
-		q.unacked = data
+func (q *sideQueue) assign(seq uint64, batch chunkBatch) {
+	if q.assigned == nil {
+		q.assigned = make(map[uint64]chunkBatch, 4)
 	}
-	close(q.changed)
-	q.changed = make(chan struct{})
+	q.assigned[seq] = batch
+	if q.unacked == nil {
+		q.unacked = batch.firstData()
+	}
+	if q.changed != nil {
+		close(q.changed)
+		q.changed = nil
+	}
 }
 
 // takeWindow serves a numbered poll. A future poll waits for its predecessor
 // without holding turn, so requests arriving out of order cannot deadlock the
 // assignment stream. Replays bypass turn entirely.
 func (q *sideQueue) takeWindow(ctx context.Context, ack, want uint64, timeout time.Duration, limit int) (data []byte, seq uint64, closed, ok bool) {
+	batch, seq, closed, ok := q.takeWindowBatch(ctx, ack, want, timeout, limit)
+	return batch.flatten(), seq, closed, ok
+}
+
+// takeWindowBatch is the zero-copy scatter-gather form of takeWindow. The
+// returned chunkBatch owns retained slab references and must be released by the
+// caller.
+func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeout time.Duration, limit int) (batch chunkBatch, seq uint64, closed, ok bool) {
 	requestCtx := ctx
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	var (
+		waitCtx context.Context
+		cancel  context.CancelFunc
+	)
+	ensureWaitCtx := func() context.Context {
+		if waitCtx == nil {
+			waitCtx, cancel = context.WithTimeout(requestCtx, timeout)
+		}
+		return waitCtx
+	}
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
 	for {
 		q.ackMu.Lock()
 		q.dropAcked(ack)
 		if b, exists := q.assigned[want]; exists {
+			b.retainAll()
 			q.ackMu.Unlock()
 			return b, want, false, true
 		}
 		if want <= q.seq {
 			q.ackMu.Unlock()
-			return nil, 0, false, true // a stale poll whose chunk was acknowledged
+			return chunkBatch{}, 0, false, true // a stale poll whose chunk was acknowledged
 		}
 		if want > q.seq+1 {
+			if q.changed == nil {
+				q.changed = make(chan struct{})
+			}
 			changed := q.changed
 			q.ackMu.Unlock()
+			wctx := ensureWaitCtx()
 			select {
 			case <-changed:
 				continue
-			case <-ctx.Done():
-				return nil, 0, false, requestCtx.Err() == nil
+			case <-wctx.Done():
+				return chunkBatch{}, 0, false, requestCtx.Err() == nil
 			}
 		}
 		q.ackMu.Unlock()
-		if !q.acquire(ctx) {
-			return nil, 0, false, requestCtx.Err() == nil
+		select {
+		case q.turn <- struct{}{}:
+		default:
+			if !q.acquire(ensureWaitCtx()) {
+				return chunkBatch{}, 0, false, requestCtx.Err() == nil
+			}
 		}
 		q.ackMu.Lock()
 		if want != q.seq+1 {
@@ -609,19 +748,31 @@ func (q *sideQueue) takeWindow(ctx context.Context, ack, want uint64, timeout ti
 		}
 		q.inflight = true
 		q.ackMu.Unlock()
-		data, closed = q.drainUpTo(ctx, timeout, limit)
+		drainCtx := requestCtx
+		if waitCtx != nil {
+			drainCtx = waitCtx
+		}
+		batch, closed = q.drainUpTo(drainCtx, timeout, limit)
 		q.ackMu.Lock()
-		if len(data) > 0 {
+		if batch.total > 0 {
+			if q.freed {
+				q.inflight = false
+				q.ackMu.Unlock()
+				q.release()
+				batch.releaseAll()
+				return chunkBatch{}, 0, true, true
+			}
 			q.seq = want
-			q.assign(want, data)
+			q.assign(want, batch)
+			batch.retainAll()
 		}
 		q.inflight = false
 		q.ackMu.Unlock()
 		q.release()
-		if len(data) == 0 {
-			return nil, 0, closed, true
+		if batch.total == 0 {
+			return chunkBatch{}, 0, closed, true
 		}
-		return data, want, false, true
+		return batch, want, false, true
 	}
 }
 
@@ -630,19 +781,26 @@ func (q *sideQueue) takeWindow(ctx context.Context, ack, want uint64, timeout ti
 // rather than a response that can half arrive. It takes the same turn as take
 // so two readers never drain the same direction at once.
 func (q *sideQueue) pollDrain(ctx context.Context, timeout time.Duration) (data []byte, closed, ok bool) {
+	batch, closed, ok := q.pollDrainBatch(ctx, timeout)
+	return batch.flatten(), closed, ok
+}
+
+// pollDrainBatch is the zero-copy scatter-gather form of pollDrain. The
+// returned chunkBatch owns slab references and must be released by the caller.
+func (q *sideQueue) pollDrainBatch(ctx context.Context, timeout time.Duration) (batch chunkBatch, closed, ok bool) {
 	if !q.acquire(ctx) {
-		return nil, false, false
+		return chunkBatch{}, false, false
 	}
 	defer q.release()
 	q.beginTake()
 	defer q.endTake()
-	data, closed = q.drain(ctx, timeout)
+	batch, closed = q.drainUpTo(ctx, timeout, maxDrainBytes)
 	// Nothing will be re-sent to this reader, so the bytes leave the relay as
 	// soon as they are taken.
 	q.ackMu.Lock()
-	q.releaseLocked(int64(len(data)), 0)
+	q.releaseLocked(int64(batch.total), 0)
 	q.ackMu.Unlock()
-	return data, closed, true
+	return batch, closed, true
 }
 
 // maxDrainBytes is a hard cap on how much one drain coalesces into a single
@@ -680,82 +838,98 @@ const maxDrainLimit = 16 << 20
 // maxDrainBytes. closed is true only when the queue is closed and no more bytes
 // remain. Callers hold the queue's turn.
 func (q *sideQueue) drain(ctx context.Context, timeout time.Duration) (data []byte, closed bool) {
-	return q.drainUpTo(ctx, timeout, maxDrainBytes)
+	batch, closed := q.drainUpTo(ctx, timeout, maxDrainBytes)
+	return batch.flatten(), closed
+}
+
+// drainAvailableLocked collects already-queued chunks (head first, then ring)
+// up to limit bytes without copying, splitting any chunk that exceeds the
+// remaining room and releasing slots for chunks popped from ring. Caller holds
+// ackMu.
+func (q *sideQueue) drainAvailableLocked(limit int) chunkBatch {
+	var batch chunkBatch
+	taken := 0
+	appendCapped := func(c dataChunk) {
+		if room := limit - batch.total; len(c.data) > room {
+			c.slab.retain()
+			q.head = dataChunk{data: c.data[room:], slab: c.slab}
+			c.data = c.data[:room:room]
+		}
+		batch.add(c)
+	}
+	if len(q.head.data) > 0 {
+		head := q.head
+		q.head = dataChunk{}
+		appendCapped(head)
+	}
+	for batch.total < limit && q.rlen > 0 {
+		c := q.popRingLocked()
+		taken++
+		appendCapped(c)
+	}
+	if taken > 0 {
+		q.releaseLocked(0, taken)
+	}
+	return batch
 }
 
 // drainUpTo is drain with a bound of limit bytes instead of maxDrainBytes.
-func (q *sideQueue) drainUpTo(ctx context.Context, timeout time.Duration, limit int) (data []byte, closed bool) {
-	var out []byte
-	// Every chunk taken out of ch frees its slot. Its bytes stay counted: the
-	// caller either holds them as assigned or lets them go itself.
-	taken := 0
-	defer func() {
-		if taken > 0 {
-			q.ackMu.Lock()
-			q.releaseLocked(0, taken)
-			q.ackMu.Unlock()
-		}
-	}()
-	// appendCapped takes as much of b as still fits and parks the rest in head.
-	// out is grown by hand so that neither its length nor the memory behind it
-	// can pass the cap, and an idle poll that never sees a byte allocates none.
-	appendCapped := func(b []byte) {
-		if room := limit - len(out); len(b) > room {
-			q.ackMu.Lock()
-			q.head = b[room:]
-			q.ackMu.Unlock()
-			b = b[:room]
-		}
-		if need := len(out) + len(b); need > cap(out) {
-			grown := make([]byte, len(out), max(need, min(2*cap(out), limit)))
-			copy(grown, out)
-			out = grown
-		}
-		out = append(out, b...)
-	}
-	took := func(b []byte) {
-		taken++
-		appendCapped(b)
-	}
-	// fill drains what is already queued, without waiting.
-	fill := func() {
-		for len(out) < limit {
-			select {
-			case b := <-q.ch:
-				took(b)
-			default:
-				return
-			}
-		}
+// Returned chunks transfer their slab ownership to the caller without copying.
+func (q *sideQueue) drainUpTo(ctx context.Context, timeout time.Duration, limit int) (chunkBatch, bool) {
+	if limit <= 0 {
+		return chunkBatch{}, false
 	}
 	q.ackMu.Lock()
-	head := q.head
-	q.head = nil
-	q.ackMu.Unlock()
-	if len(head) > 0 {
-		appendCapped(head)
-	}
-	fill()
-	if len(out) > 0 {
-		return out, false
+	if batch := q.drainAvailableLocked(limit); batch.total > 0 {
+		q.ackMu.Unlock()
+		return batch, false
 	}
 	select {
-	case b := <-q.ch:
-		took(b)
-		fill()
-		return out, false
-	case <-q.waitAfter(timeout):
-		return nil, false
-	case <-ctx.Done():
-		return nil, false
 	case <-q.done:
+		q.ackMu.Unlock()
+		return chunkBatch{}, true
+	default:
+	}
+	if ctx.Err() != nil {
+		q.ackMu.Unlock()
+		return chunkBatch{}, false
+	}
+	// Clear any stale wakeup token under ackMu so any push after Unlock
+	// delivers a fresh notification on q.notify.
+	select {
+	case <-q.notify:
+	default:
+	}
+	q.ackMu.Unlock()
+
+	timerCh := q.waitAfter(timeout)
+	for {
 		select {
-		case b := <-q.ch:
-			took(b)
-			fill()
-			return out, false
-		default:
-			return nil, true
+		case <-q.notify:
+			q.ackMu.Lock()
+			if batch := q.drainAvailableLocked(limit); batch.total > 0 {
+				q.ackMu.Unlock()
+				return batch, false
+			}
+			select {
+			case <-q.done:
+				q.ackMu.Unlock()
+				return chunkBatch{}, true
+			default:
+			}
+			q.ackMu.Unlock()
+		case <-timerCh:
+			return chunkBatch{}, false
+		case <-ctx.Done():
+			return chunkBatch{}, false
+		case <-q.done:
+			q.ackMu.Lock()
+			batch := q.drainAvailableLocked(limit)
+			q.ackMu.Unlock()
+			if batch.total > 0 {
+				return batch, false
+			}
+			return chunkBatch{}, true
 		}
 	}
 }
@@ -860,24 +1034,27 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		r.refuseAgent(w, req)
 		return
 	}
-	device := req.URL.Query().Get("device")
+	rawQuery := req.URL.RawQuery
+	device, _ := queryParam(rawQuery, "device")
 	if device == "" {
 		http.Error(w, "device required", http.StatusBadRequest)
 		return
 	}
 	created := false
-	deviceID := req.URL.Query().Get("device_id")
+	deviceID, _ := queryParam(rawQuery, "device_id")
 	key := ns + "/" + device
-	inst := req.URL.Query().Get("inst")
+	inst, _ := queryParam(rawQuery, "inst")
 	if len(inst) > 255 {
 		http.Error(w, "invalid instance", 400)
 		return
 	}
+	name, _ := queryParam(rawQuery, "name")
+	fp, _ := queryParam(rawQuery, "fp")
 	r.startHTTPReaper()
 	r.registrationMu.Lock()
 	r.hmu.Lock()
 	a := r.hagents[key]
-	wasHTTPLive := a != nil && time.Since(a.lastSeen) <= httpAgentTTL
+	wasHTTPLive := a != nil && r.now().Sub(a.lastSeen) <= httpAgentTTL
 	if a == nil {
 		if r.countNamespaceAgentsLocked(ns) >= httpAgentsPerNS {
 			r.hmu.Unlock()
@@ -901,16 +1078,16 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "device ID mismatch", 400)
 			return
 		}
-		created, err = r.registerDeviceID(ns, deviceID, req.URL.Query().Get("name"), req.URL.Query().Get("fp"))
+		created, err = r.registerDeviceID(ns, deviceID, name, fp)
 	} else {
 		err = r.allowLegacyRegistration(ns, device)
 		// An agent from before device IDs may send no name, and is then
 		// labelled by its device name; one it does send is held to the rule.
-		if name := req.URL.Query().Get("name"); err == nil && name != "" && !validDeviceName(name) {
+		if err == nil && name != "" && !validDeviceName(name) {
 			err = errors.New("invalid device name")
 		}
 		if err == nil {
-			created = r.recordDeviceRegistration(ns, device, req.URL.Query().Get("fp"))
+			created = r.recordDeviceRegistration(ns, device, fp)
 		}
 	}
 	if err != nil {
@@ -918,8 +1095,11 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "device registration failed", 409)
 		return
 	}
-	q := req.URL.Query()
-	kickVersions := r.queueDeviceVersions(ns, device, inst, q.Get("wanctl_version"), q.Get("opencu_version"), q.Has("wanctl_version") || q.Has("opencu_version"))
+	wanctlVer, hasWanctlVer := queryParam(rawQuery, "wanctl_version")
+	opencuVer, hasOpencuVer := queryParam(rawQuery, "opencu_version")
+	kickVersions := r.queueDeviceVersions(ns, device, inst, wanctlVer, opencuVer, hasWanctlVer || hasOpencuVer)
+	delegationParam, _ := queryParam(rawQuery, "delegation")
+	scopedExecParam, _ := queryParam(rawQuery, "scoped_exec")
 	r.hmu.Lock()
 	if inst != "" {
 		if a.inst != "" && a.inst != inst {
@@ -932,9 +1112,9 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		}
 		a.inst = inst
 	}
-	a.name = req.URL.Query().Get("name")
-	a.delegation = req.URL.Query().Get("delegation") == "1"
-	a.scopedExec = req.URL.Query().Get("scoped_exec") == "1"
+	a.name = name
+	a.delegation = delegationParam == "1"
+	a.scopedExec = scopedExecParam == "1"
 	a.lastSeen = r.now()
 	a.polls++
 	r.hagents[key] = a
@@ -1024,14 +1204,15 @@ func (r *Relay) handleHDial(w http.ResponseWriter, req *http.Request) {
 	// polling. Start the session reaper on this path too, or abandoned hybrid
 	// sessions live forever despite the idle deadline.
 	r.startHTTPReaper()
-	targetKey, auth, reason, ok := r.dialAccessAllowed(access, req.URL.Query().Get("target"))
+	target, _ := queryParam(req.URL.RawQuery, "target")
+	targetKey, auth, reason, ok := r.dialAccessAllowed(access, target)
 	if !ok {
 		http.Error(w, dialRefusal(reason), http.StatusForbidden)
 		return
 	}
 	r.hmu.Lock()
 	a := r.hagents[targetKey]
-	if a == nil || time.Since(a.lastSeen) > httpAgentTTL {
+	if a == nil || r.now().Sub(a.lastSeen) > httpAgentTTL {
 		r.hmu.Unlock()
 		r.handleHDialToWS(w, targetKey, auth, access, token)
 		return
@@ -1074,9 +1255,10 @@ func (r *Relay) handleHDeregister(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	device := req.URL.Query().Get("device")
+	rawQuery := req.URL.RawQuery
+	device, _ := queryParam(rawQuery, "device")
 	key := ns + "/" + device
-	inst := req.URL.Query().Get("inst")
+	inst, _ := queryParam(rawQuery, "inst")
 	r.hmu.Lock()
 	removed := false
 	if inst != "" {
@@ -1109,7 +1291,7 @@ func (r *Relay) handleHDeregister(w http.ResponseWriter, req *http.Request) {
 func (r *Relay) deviceLive(ns, device string) bool {
 	key := ns + "/" + device
 	r.hmu.Lock()
-	if a := r.hagents[key]; a != nil && time.Since(a.lastSeen) <= httpAgentTTL {
+	if a := r.hagents[key]; a != nil && r.now().Sub(a.lastSeen) <= httpAgentTTL {
 		r.hmu.Unlock()
 		return true
 	}
@@ -1144,13 +1326,16 @@ func (r *Relay) handleHUp(w http.ResponseWriter, req *http.Request) {
 	// order and a writer must send them one at a time.
 	w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
 	w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
-	s := r.sessionForAccess(req.URL.Query().Get("session"), access, req.URL.Query().Get("role"))
+	rawQuery := req.URL.RawQuery
+	sid, _ := queryParam(rawQuery, "session")
+	role, _ := queryParam(rawQuery, "role")
+	s := r.sessionForAccess(sid, access, role)
 	if s == nil {
 		http.Error(w, "no such session", http.StatusNotFound)
 		return
 	}
 	if s.lease != nil && !s.lease.credentialValid() {
-		r.closeHTTPSession(req.URL.Query().Get("session"), s)
+		r.closeHTTPSession(sid, s)
 		http.Error(w, "session closed", http.StatusGone)
 		return
 	}
@@ -1163,11 +1348,11 @@ func (r *Relay) handleHUp(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	dst := s.toAgent // role=client writes toward the agent
-	if req.URL.Query().Get("role") == "agent" {
+	if role == "agent" {
 		dst = s.toClient
 	}
 	var seq uint64
-	if seqParam := req.URL.Query().Get(httpconn.UpSeqParam); seqParam != "" {
+	if seqParam, _ := queryParam(rawQuery, httpconn.UpSeqParam); seqParam != "" {
 		var err error
 		seq, err = strconv.ParseUint(seqParam, 10, 64)
 		if err != nil || seq == 0 {
@@ -1251,26 +1436,32 @@ func acceptUpload(w http.ResponseWriter, req *http.Request, dst *sideQueue, seq 
 	return true, false
 }
 
-// readUpload reads a body of at most n bytes into a buffer no larger than it
-// needs, since the queue keeps the buffer itself. A declared length is read
-// into one allocation of that size; an undeclared one is trimmed after reading.
-func readUpload(w http.ResponseWriter, req *http.Request, n int64) ([]byte, error) {
-	r := http.MaxBytesReader(w, req.Body, n)
-	if req.ContentLength >= 0 {
-		body := make([]byte, req.ContentLength)
-		if _, err := io.ReadFull(r, body); err != nil {
-			return nil, err
-		}
-		return body, nil
+// readUpload reads a body of at most n bytes. A declared positive length is
+// read directly into a pooled tiered slab (released on error); an empty body
+// allocates nothing; an undeclared length is read with MaxBytesReader and
+// trimmed if oversized.
+func readUpload(w http.ResponseWriter, req *http.Request, n int64) (dataChunk, error) {
+	if req.ContentLength == 0 {
+		return dataChunk{}, nil
 	}
+	if req.ContentLength > 0 && req.ContentLength <= n {
+		slab := getUploadSlab(int(req.ContentLength))
+		buf := slab.buf[:req.ContentLength:req.ContentLength]
+		if _, err := io.ReadFull(req.Body, buf); err != nil {
+			slab.release()
+			return dataChunk{}, err
+		}
+		return dataChunk{data: buf, slab: slab}, nil
+	}
+	r := http.MaxBytesReader(w, req.Body, n)
 	body, err := io.ReadAll(r)
 	if err != nil {
-		return nil, err
+		return dataChunk{}, err
 	}
 	if cap(body) > len(body)+len(body)/8 {
 		body = bytes.Clone(body)
 	}
-	return body, nil
+	return dataChunk{data: body}, nil
 }
 
 func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
@@ -1287,62 +1478,67 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 	// dequeued the bytes and a retry would skip them.
 	w.Header().Set(httpconn.DownAckCapabilityHeader, "1")
 	w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
-	s := r.sessionForAccess(req.URL.Query().Get("session"), access, req.URL.Query().Get("role"))
+	rawQuery := req.URL.RawQuery
+	sid, _ := queryParam(rawQuery, "session")
+	role, _ := queryParam(rawQuery, "role")
+	s := r.sessionForAccess(sid, access, role)
 	if s == nil {
 		http.Error(w, "no such session", http.StatusNotFound)
 		return
 	}
 	src := s.toClient // role=client reads bytes destined for the client
-	if req.URL.Query().Get("role") == "agent" {
+	if role == "agent" {
 		src = s.toAgent
 	}
 	var clientPoll uint64
-	if req.URL.Query().Get("role") != "agent" {
-		clientPoll = r.controllerPollStarted(req.URL.Query().Get("session"), s)
+	if role != "agent" {
+		clientPoll = r.controllerPollStarted(sid, s)
 	}
 	// Whatever this poll does, it may be the one that empties the last
 	// direction or releases the last hold on it, so it checks on the way out.
 	// Reaching EOF is not the only way a session becomes finished, and a check
 	// that ran too early is never retried unless every site retries it.
-	defer r.releaseDrainedSession(req.URL.Query().Get("session"), s)
+	defer r.releaseDrainedSession(sid, s)
 	var (
-		data   []byte
+		batch  chunkBatch
 		seq    uint64
 		closed bool
 		served bool
 	)
-	if ackParam := req.URL.Query().Get(httpconn.DownAckParam); ackParam != "" {
+	defer func() { batch.releaseAll() }()
+	wantParam, hasWant := queryParam(rawQuery, httpconn.DownWantParam)
+	if ackParam, _ := queryParam(rawQuery, httpconn.DownAckParam); ackParam != "" {
 		ack, err := strconv.ParseUint(ackParam, 10, 64)
 		if err != nil {
 			http.Error(w, "bad ack", http.StatusBadRequest)
 			return
 		}
 		limit := maxDrainBytes
-		if m, err := strconv.Atoi(req.URL.Query().Get(httpconn.DownMaxParam)); err == nil && m > 0 {
-			limit = min(m, maxDrainLimit)
+		if maxParam, _ := queryParam(rawQuery, httpconn.DownMaxParam); maxParam != "" {
+			if m, err := strconv.Atoi(maxParam); err == nil && m > 0 {
+				limit = min(m, maxDrainLimit)
+			}
 		}
-		if req.URL.Query().Has(httpconn.DownWantParam) {
-			wantParam := req.URL.Query().Get(httpconn.DownWantParam)
+		if hasWant {
 			want, err := strconv.ParseUint(wantParam, 10, 64)
 			if err != nil || want <= ack || want-ack > httpconn.DownWindowSize {
 				http.Error(w, "bad want", http.StatusBadRequest)
 				return
 			}
-			data, seq, closed, served = src.takeWindow(req.Context(), ack, want, downPollWait, min(limit, 4<<20))
+			batch, seq, closed, served = src.takeWindowBatch(req.Context(), ack, want, downPollWait, min(limit, 4<<20))
 		} else {
-			data, seq, closed, served = src.takeUpTo(req.Context(), ack, downPollWait, limit)
+			batch, seq, closed, served = src.takeBatchUpTo(req.Context(), ack, downPollWait, limit)
 		}
 	} else {
 		// Pre-acknowledgement client: serve it the old fire-and-forget way so
 		// a mixed-version fleet keeps working.
-		data, closed, served = src.pollDrain(req.Context(), downPollWait)
+		batch, closed, served = src.pollDrainBatch(req.Context(), downPollWait)
 	}
 	// Allow downPoll's carrier-failure retry to reconnect before treating an
 	// abandoned idle poll as a disconnected controller. Data-bearing retries
 	// and deliberate numbered-prefetch cancellation keep their existing paths.
-	if req.Context().Err() != nil && len(data) == 0 && clientPoll != 0 &&
-		!req.URL.Query().Has(httpconn.DownWantParam) {
-		r.controllerPollCancelled(req.URL.Query().Get("session"), s, clientPoll)
+	if req.Context().Err() != nil && batch.total == 0 && clientPoll != 0 && !hasWant {
+		r.controllerPollCancelled(sid, s, clientPoll)
 		return
 	}
 
@@ -1350,15 +1546,15 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 		return // the reader gave up before this poll got its turn
 	}
 	if s.lease != nil && !s.lease.credentialValid() {
-		r.closeHTTPSession(req.URL.Query().Get("session"), s)
+		r.closeHTTPSession(sid, s)
 		http.Error(w, "session closed", http.StatusGone)
 		return
 	}
-	if closed && len(data) == 0 {
+	if closed && batch.total == 0 {
 		r.writeSessionClosed(w, s)
 		return
 	}
-	if len(data) == 0 {
+	if batch.total == 0 {
 		w.WriteHeader(http.StatusNoContent) // no data this round; client re-polls
 		return
 	}
@@ -1370,14 +1566,14 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 	// Cloudflare edge and tunnel, a 16 MiB response of unknown length slowed
 	// to 0.2 MB/s part way through while the same bytes with a length moved
 	// 2.2-2.9 MB/s (2026-09-23).
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Content-Length", strconv.Itoa(batch.total))
 	w.WriteHeader(http.StatusOK)
-	w.Write(data)
+	batch.writeTo(w)
 	// The reader cannot poll again before it has the chunk, so its idle time
 	// starts once the chunk is written, not when the poll arrived.
 	r.hmu.Lock()
 	s.lastActive = r.now()
-	if req.URL.Query().Get("role") != "agent" {
+	if role != "agent" {
 		s.clientSeen = s.lastActive
 	}
 	r.hmu.Unlock()
@@ -1389,10 +1585,12 @@ func (r *Relay) handleHClose(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	sid := req.URL.Query().Get("session")
+	rawQuery := req.URL.RawQuery
+	sid, _ := queryParam(rawQuery, "session")
+	role, _ := queryParam(rawQuery, "role")
 	r.hmu.Lock()
 	s := r.hsess[sid]
-	if s == nil || !s.allowsAccess(access, req.URL.Query().Get("role")) {
+	if s == nil || !s.allowsAccess(access, role) {
 		r.hmu.Unlock()
 		http.Error(w, "no such session", http.StatusNotFound)
 		return
@@ -1403,14 +1601,14 @@ func (r *Relay) handleHClose(w http.ResponseWriter, req *http.Request) {
 	// that every command otherwise spends at the very end. They are queued
 	// in their place before the queues shut.
 	tailTaken := true
-	if seqParam := req.URL.Query().Get(httpconn.UpSeqParam); seqParam != "" {
+	if seqParam, _ := queryParam(rawQuery, httpconn.UpSeqParam); seqParam != "" {
 		seq, err := strconv.ParseUint(seqParam, 10, 64)
 		if err != nil || seq == 0 {
 			http.Error(w, "bad seq", http.StatusBadRequest)
 			return
 		}
 		dst := s.toAgent
-		if req.URL.Query().Get("role") == "agent" {
+		if role == "agent" {
 			dst = s.toClient
 		}
 		// Refused because the far side has already gone, the last bytes
@@ -1432,7 +1630,7 @@ func (r *Relay) handleHClose(w http.ResponseWriter, req *http.Request) {
 	// The side that closed does not read again — not even to acknowledge the
 	// last chunk it read — so what is left for it goes now. Kept, it would hold
 	// the session and its bytes until the sweeper's retention ran out.
-	if req.URL.Query().Get("role") == "agent" {
+	if role == "agent" {
 		s.toAgent.free()
 	} else {
 		s.toClient.free()

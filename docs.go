@@ -16,7 +16,7 @@ import (
 
 	"wanctl/internal/admission"
 	"wanctl/internal/config"
-	"wanctl/internal/relay"
+	"wanctl/internal/protocol"
 )
 
 // cmdDocs implements `wanctl docs ...`. Reads use the relay's public endpoints
@@ -131,7 +131,7 @@ func docsList(ctx context.Context, args []string) error {
 	fs := withHelp(flag.NewFlagSet("docs ls", flag.ExitOnError))
 	group := fs.String("group", "", "filter by group slug")
 	fs.Parse(args)
-	var tree struct{ Groups []relay.DocGroup }
+	var tree struct{ Groups []protocol.DocGroup }
 	if err := relayGET(ctx, "/docs/tree.json", &tree); err != nil {
 		return err
 	}
@@ -156,7 +156,7 @@ func docsGet(ctx context.Context, args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: wanctl docs get <slug>")
 	}
-	var a relay.DocArticle
+	var a protocol.DocArticle
 	if err := relayGET(ctx, "/docs/"+args[0]+".json", &a); err != nil {
 		return err
 	}
@@ -200,7 +200,7 @@ func docsEdit(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: wanctl docs edit <slug> [--file F | --editor | < stdin] [--title T] [--group G] [--position N]")
 	}
 	slug := fs.Arg(0)
-	var a relay.DocArticle
+	var a protocol.DocArticle
 	if err := relayGET(ctx, "/docs/"+slug+".json", &a); err != nil {
 		return fmt.Errorf("查询原文章失败: %w", err)
 	}
@@ -235,7 +235,7 @@ func docsRm(ctx context.Context, args []string) error {
 // --- group subcommands ---
 
 func docsGroupsList(ctx context.Context) error {
-	var tree struct{ Groups []relay.DocGroup }
+	var tree struct{ Groups []protocol.DocGroup }
 	if err := relayGET(ctx, "/docs/tree.json", &tree); err != nil {
 		return err
 	}

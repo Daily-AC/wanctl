@@ -31,9 +31,23 @@ type httpSessionConn struct {
 	// let go it has to be the one that retires the session.
 	settle func()
 
-	readMu  sync.Mutex
-	readBuf []byte
-	once    sync.Once
+	readMu    sync.Mutex
+	readBatch chunkBatch
+	readIdx   int
+	readOff   int
+	once      sync.Once
+}
+
+func (c *httpSessionConn) releaseReadBatchLocked() {
+	if c.readBatch.total == 0 {
+		return
+	}
+	for i := c.readIdx; i < c.readBatch.count(); i++ {
+		c.readBatch.at(i).slab.release()
+	}
+	c.readBatch = chunkBatch{}
+	c.readIdx = 0
+	c.readOff = 0
 }
 
 func (c *httpSessionConn) Read(p []byte) (int, error) {
@@ -45,18 +59,30 @@ func (c *httpSessionConn) Read(p []byte) (int, error) {
 	if c.settle != nil {
 		defer c.settle()
 	}
-	for len(c.readBuf) == 0 {
-		data, closed, _ := c.readQ.pollDrain(context.Background(), downPollWait)
-		if len(data) > 0 {
-			c.readBuf = data
+	for c.readBatch.total == 0 {
+		batch, closed, _ := c.readQ.pollDrainBatch(context.Background(), downPollWait)
+		if batch.total > 0 {
+			c.readBatch = batch
+			c.readIdx = 0
+			c.readOff = 0
 			break
 		}
 		if closed {
 			return 0, io.EOF
 		}
 	}
-	n := copy(p, c.readBuf)
-	c.readBuf = c.readBuf[n:]
+	cur := c.readBatch.at(c.readIdx)
+	n := copy(p, cur.data[c.readOff:])
+	c.readOff += n
+	if c.readOff == len(cur.data) {
+		cur.slab.release()
+		c.readIdx++
+		c.readOff = 0
+		if c.readIdx >= c.readBatch.count() {
+			c.readBatch = chunkBatch{}
+			c.readIdx = 0
+		}
+	}
 	return n, nil
 }
 
@@ -72,6 +98,9 @@ func (c *httpSessionConn) Write(p []byte) (int, error) {
 
 func (c *httpSessionConn) Close() error {
 	c.once.Do(c.close)
+	c.readMu.Lock()
+	c.releaseReadBatchLocked()
+	c.readMu.Unlock()
 	return nil
 }
 
@@ -158,7 +187,7 @@ func (r *Relay) closeHTTPSessionDrainable(sid string, s *httpSession) {
 	}
 	r.hmu.Lock()
 	if r.hsess[sid] == s && s.closedAt.IsZero() {
-		s.closedAt = time.Now()
+		s.closedAt = r.now()
 	}
 	r.hmu.Unlock()
 	s.close()
@@ -203,7 +232,7 @@ func (r *Relay) httpSessionConn(sid string, s *httpSession, role string) io.Read
 func (r *Relay) handleWSDialToHTTP(w http.ResponseWriter, req *http.Request, targetKey string, auth sessionauth.Open, access delegation.Access, token string) {
 	r.hmu.Lock()
 	a := r.hagents[targetKey]
-	if a == nil || time.Since(a.lastSeen) > httpAgentTTL {
+	if a == nil || r.now().Sub(a.lastSeen) > httpAgentTTL {
 		r.hmu.Unlock()
 		http.Error(w, "device offline", http.StatusNotFound)
 		return
@@ -287,13 +316,11 @@ func (r *Relay) handleHDialToWS(w http.ResponseWriter, targetKey string, auth se
 
 func (r *Relay) bridgeHTTPControllerToWS(sid string, s *httpSession, ps *pendingSession) {
 	defer r.finishPendingSession(sid, ps)
-	timer := time.NewTimer(agentSessionOpenTimeout)
-	defer timer.Stop()
 	select {
 	case agentNC := <-ps.agentSide:
 		s.lease.addCloser(func() { agentNC.Close() })
 		pipe(r.httpSessionConn(sid, s, "agent"), agentNC)
-	case <-timer.C:
+	case <-r.after(agentSessionOpenTimeout):
 		r.closeHTTPSession(sid, s)
 	case <-s.toClient.done:
 	}
@@ -318,7 +345,7 @@ func (r *Relay) liveDevices(ns string) []string {
 	}
 	r.mu.Unlock()
 
-	now := time.Now()
+	now := r.now()
 	r.hmu.Lock()
 	for _, a := range r.hagents {
 		if a.ns == ns && now.Sub(a.lastSeen) <= httpAgentTTL {

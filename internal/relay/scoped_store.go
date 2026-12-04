@@ -10,12 +10,13 @@ import (
 	"unicode/utf8"
 
 	"wanctl/internal/delegation"
+	"wanctl/internal/protocol"
 )
 
 // Scoped command tokens: see docs/adr/0021-scoped-command-token.md.
 const (
-	ScopedDefaultDays = 90
-	ScopedMaxDays     = 365
+	ScopedDefaultDays = protocol.ScopedDefaultDays
+	ScopedMaxDays     = protocol.ScopedMaxDays
 	// scopedMaxLive bounds how many live scoped tokens one namespace may hold.
 	scopedMaxLive    = 50
 	scopedMaxCommand = 4096
@@ -29,15 +30,7 @@ var (
 
 // ScopedToken is what an owner sees about a token they issued. The raw token is
 // shown once, at issue, and never again.
-type ScopedToken struct {
-	ID        int        `json:"id"`
-	Label     string     `json:"label"`
-	Device    string     `json:"device"`
-	Command   string     `json:"command"`
-	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	RevokedAt *time.Time `json:"revoked_at,omitempty"`
-}
+type ScopedToken = protocol.ScopedToken
 
 // ScopedTokenStore is optional so static-token relays keep their database-free
 // behaviour; PGStore implements it.

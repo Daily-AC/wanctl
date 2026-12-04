@@ -626,7 +626,8 @@ func (r *Relay) handleDial(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	targetKey, auth, reason, ok := r.dialAccessAllowed(access, req.URL.Query().Get("target"))
+	target, _ := queryParam(req.URL.RawQuery, "target")
+	targetKey, auth, reason, ok := r.dialAccessAllowed(access, target)
 	if !ok {
 		http.Error(w, dialRefusal(reason), http.StatusForbidden)
 		return
@@ -686,7 +687,7 @@ func (r *Relay) handleDial(w http.ResponseWriter, req *http.Request) {
 		pipe(clientNC, agentNC)
 	case <-lease.done:
 		return
-	case <-time.After(agentSessionOpenTimeout):
+	case <-r.after(agentSessionOpenTimeout):
 		c.Close(websocket.StatusBadGateway, "agent did not open session")
 	}
 }

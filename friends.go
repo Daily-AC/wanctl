@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"wanctl/internal/admission"
-	"wanctl/internal/relay"
+	"wanctl/internal/protocol"
 )
 
 const friendsHelp = `wanctl friends subcommands:
@@ -153,24 +153,24 @@ func isRelayError(err error, status int, body string) bool {
 
 func friendsList(ctx context.Context) error {
 	var result struct {
-		Friends []relay.Friend `json:"friends"`
+		Friends []protocol.Friend `json:"friends"`
 	}
 	if err := userRequest(ctx, http.MethodGet, "/u/friends", nil, &result); err != nil {
 		return err
 	}
-	printFriendSection("好友", result.Friends, func(friend relay.Friend) bool {
+	printFriendSection("好友", result.Friends, func(friend protocol.Friend) bool {
 		return friend.Status == "accepted"
 	})
-	printFriendSection("待你接受", result.Friends, func(friend relay.Friend) bool {
+	printFriendSection("待你接受", result.Friends, func(friend protocol.Friend) bool {
 		return friend.Status == "pending" && friend.Direction == "incoming"
 	})
-	printFriendSection("等待对方接受", result.Friends, func(friend relay.Friend) bool {
+	printFriendSection("等待对方接受", result.Friends, func(friend protocol.Friend) bool {
 		return friend.Status == "pending" && friend.Direction == "outgoing"
 	})
 	return nil
 }
 
-func printFriendSection(title string, friends []relay.Friend, include func(relay.Friend) bool) {
+func printFriendSection(title string, friends []protocol.Friend, include func(protocol.Friend) bool) {
 	fmt.Println(title + "：")
 	count := 0
 	for _, friend := range friends {
@@ -326,7 +326,7 @@ func shareList(ctx context.Context) error {
 			Grantee string `json:"grantee"`
 			Manage  bool   `json:"manage"`
 		} `json:"given"`
-		Received []relay.ReceivedShare `json:"received"`
+		Received []protocol.ReceivedShare `json:"received"`
 	}
 	if err := userRequest(ctx, http.MethodGet, "/u/shares", nil, &result); err != nil {
 		return err
