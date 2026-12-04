@@ -5,32 +5,15 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
+
+	"wanctl/internal/protocol"
 )
 
 // DocGroup is one sidebar section.
-type DocGroup struct {
-	ID        int          `json:"id"`
-	Slug      string       `json:"slug"`
-	Title     string       `json:"title"`
-	Position  int          `json:"position"`
-	UpdatedAt time.Time    `json:"updated_at"`
-	Articles  []DocArticle `json:"articles,omitempty"`
-}
+type DocGroup = protocol.DocGroup
 
 // DocArticle is one document. Body is markdown.
-type DocArticle struct {
-	ID              int       `json:"id"`
-	GroupID         int       `json:"group_id"`
-	GroupSlug       string    `json:"group_slug,omitempty"`
-	Slug            string    `json:"slug"`
-	Title           string    `json:"title"`
-	Body            string    `json:"body,omitempty"`
-	Position        int       `json:"position"`
-	AuthorNamespace string    `json:"author_namespace,omitempty"`
-	CreatedAt       time.Time `json:"created_at,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at,omitempty"`
-}
+type DocArticle = protocol.DocArticle
 
 // DocsStore is the persistence surface for the docs site. PGStore implements it
 // against Postgres; tests substitute an in-memory fake.

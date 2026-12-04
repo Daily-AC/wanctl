@@ -1,3 +1,5 @@
+//go:build !slimagent
+
 package main
 
 import (

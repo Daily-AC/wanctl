@@ -5,7 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
+
+	"wanctl/internal/protocol"
 )
 
 var (
@@ -14,19 +15,9 @@ var (
 	ErrNotFriends   = errors.New("not-friends")
 )
 
-type Friend struct {
-	Namespace string    `json:"namespace"`
-	Status    string    `json:"status"`
-	Direction string    `json:"direction,omitempty"`
-	Since     time.Time `json:"since"`
-}
+type Friend = protocol.Friend
 
-type ReceivedShare struct {
-	Device string `json:"device"`
-	Owner  string `json:"owner"`
-	Perms  string `json:"perms"`
-	Manage bool   `json:"manage"`
-}
+type ReceivedShare = protocol.ReceivedShare
 
 // SharedGrant is the only value acl.perms takes. A grant is owner-equivalent,
 // so there is nothing left for the column to say; it is written and reported

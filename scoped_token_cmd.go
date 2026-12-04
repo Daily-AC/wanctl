@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"wanctl/internal/relay"
+	"wanctl/internal/protocol"
 )
 
 // Scoped command tokens: a credential that can run one command on one device.
@@ -47,7 +47,7 @@ func scopedTokenCreate(ctx context.Context, args []string) error {
 	fs := withHelp(flag.NewFlagSet("scoped-token create", flag.ContinueOnError))
 	device := fs.String("device", "", "device of yours the token may use")
 	command := fs.String("command", "", "the one command it may run, exactly as the shell will see it")
-	days := fs.Int("days", relay.ScopedDefaultDays, fmt.Sprintf("lifetime in days (1-%d)", relay.ScopedMaxDays))
+	days := fs.Int("days", protocol.ScopedDefaultDays, fmt.Sprintf("lifetime in days (1-%d)", protocol.ScopedMaxDays))
 	label := fs.String("label", "", "a note for yourself about who holds it")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -56,8 +56,8 @@ func scopedTokenCreate(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: wanctl scoped-token create --device DEV --command CMD [--days N] [--label TEXT]")
 	}
 	var result struct {
-		Token string            `json:"token"`
-		Info  relay.ScopedToken `json:"info"`
+		Token string               `json:"token"`
+		Info  protocol.ScopedToken `json:"info"`
 	}
 	err := userRequest(ctx, http.MethodPost, "/u/scoped-tokens", map[string]any{
 		"device": *device, "command": *command, "label": *label, "days": *days,
@@ -78,7 +78,7 @@ func scopedTokenCreate(ctx context.Context, args []string) error {
 
 func scopedTokenList(ctx context.Context) error {
 	var result struct {
-		Tokens []relay.ScopedToken `json:"tokens"`
+		Tokens []protocol.ScopedToken `json:"tokens"`
 	}
 	if err := userRequest(ctx, http.MethodGet, "/u/scoped-tokens", nil, &result); err != nil {
 		return err

@@ -50,29 +50,33 @@ import (
 )
 
 type conn struct {
-	base        string // http(s)://host
-	session     string
-	role        string
-	token       string
-	clock       httpstream.Clock
-	hc          *http.Client
-	laneClients [laneCount]*http.Client
-	laneMu      sync.Mutex
-	laneBusy    [2][laneCount]int // upload, download; lane 0 can multiplex small uploads
-	laneWake    chan struct{}
+	base          string // http(s)://host
+	session       string
+	role          string
+	token         string
+	downURLPrefix string // base + "/h/down?session=...&role=...&ack="
+	upURLPrefix   string // base + "/h/up?session=...&role=...&seq="
+	closeURL      string // base + "/h/close?session=...&role=..."
+	clock         httpstream.Clock
+	hc            *http.Client
+	laneClients   [laneCount]*http.Client
+	laneMu        sync.Mutex
+	laneBusy      [2][laneCount]int // upload, download; lane 0 can multiplex small uploads
+	laneWake      chan struct{}
 
-	readM       sync.Mutex
-	leftover    []byte
-	eof         bool
-	endErr      error  // what Read returns at the end instead of io.EOF, when the relay said why
-	ackSeq      uint64 // highest down-poll sequence fully received
-	ackable     bool   // the relay has answered this session with the ack protocol
-	downMax     int    // bytes this reader asks one down poll to carry
-	downWindow  atomic.Bool
-	batch       *downBatch
-	prefetchWG  sync.WaitGroup
-	closeCtx    context.Context
-	closeCancel context.CancelFunc
+	readM        sync.Mutex
+	leftover     []byte
+	leftoverSlab *downSlab
+	eof          bool
+	endErr       error  // what Read returns at the end instead of io.EOF, when the relay said why
+	ackSeq       uint64 // highest down-poll sequence fully received
+	ackable      bool   // the relay has answered this session with the ack protocol
+	downMax      int    // bytes this reader asks one down poll to carry
+	downWindow   atomic.Bool
+	batch        *downBatch
+	prefetchWG   sync.WaitGroup
+	closeCtx     context.Context
+	closeCancel  context.CancelFunc
 
 	writeM     sync.Mutex
 	pending    []byte
@@ -179,7 +183,184 @@ const (
 	// sessions, and capping cost every 256 KiB-2 MiB pull 0.2 s or more, its
 	// bulk lanes being cold in a fresh process.
 	laneZeroDownMax = 256 << 10
+
+	// maxRetainedPending caps how large a backing array c.pending keeps across
+	// idle intervals after a flush drains it to empty.
+	maxRetainedPending = 64 << 10
 )
+
+type upBody struct {
+	r      bytes.Reader
+	slab   *upSlab
+	closed atomic.Bool
+}
+
+func (b *upBody) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (b *upBody) WriteTo(w io.Writer) (int64, error) {
+	return b.r.WriteTo(w)
+}
+
+func (b *upBody) Close() error {
+	if b.closed.Swap(true) {
+		return nil
+	}
+	if b.slab != nil {
+		b.slab.release()
+	}
+	return nil
+}
+
+// upSlab is a reference-counted pooled 1 MiB upload buffer. Reference counting
+// guarantees the slab returns to upSlabPool only after both post and every
+// http.Transport writeLoop reading req.Body have closed their references,
+// establishing a happens-before edge even when a relay replies early (e.g. 503)
+// before draining the request body.
+type upSlab struct {
+	buf       []byte
+	refs      atomic.Int32
+	firstBody upBody
+	getBody   func() (io.ReadCloser, error)
+}
+
+func (s *upSlab) retain() {
+	if s != nil {
+		s.refs.Add(1)
+	}
+}
+
+func (s *upSlab) release() {
+	if s == nil {
+		return
+	}
+	if s.refs.Add(-1) == 0 {
+		upSlabPool.Put(s)
+	}
+}
+
+func (s *upSlab) newBody() (io.ReadCloser, error) {
+	s.retain()
+	b := &upBody{slab: s}
+	b.r.Reset(s.buf)
+	return b, nil
+}
+
+var upSlabPool = sync.Pool{
+	New: func() any {
+		s := &upSlab{buf: make([]byte, writeBatchBytes)}
+		s.firstBody.slab = s
+		s.getBody = s.newBody
+		return s
+	},
+}
+
+func acquireUpSlab() *upSlab {
+	s := upSlabPool.Get().(*upSlab)
+	s.refs.Store(1)
+	return s
+}
+
+// downSlab is a pooled download buffer. probe sits inside the struct so
+// readDownBody can verify clean EOF after io.ReadFull without allocating a
+// separate 1-byte scratch slice on the heap.
+type downSlab struct {
+	buf   []byte
+	tier  int
+	probe [1]byte
+}
+
+var downSlabSizes = [...]int{
+	64 << 10,
+	256 << 10,
+	1 << 20,
+	4 << 20,
+	downMaxCeiling,
+}
+
+var downSlabPools [len(downSlabSizes)]sync.Pool
+
+func init() {
+	for i, sz := range downSlabSizes {
+		tier, size := i, sz
+		downSlabPools[tier].New = func() any {
+			return &downSlab{
+				buf:  make([]byte, size),
+				tier: tier,
+			}
+		}
+	}
+}
+
+func acquireDownSlab(n int) *downSlab {
+	for i, sz := range downSlabSizes {
+		if n <= sz {
+			return downSlabPools[i].Get().(*downSlab)
+		}
+	}
+	return nil
+}
+
+func releaseDownSlab(slab *downSlab) {
+	if slab == nil || slab.tier < 0 || slab.tier >= len(downSlabPools) {
+		return
+	}
+	downSlabPools[slab.tier].Put(slab)
+}
+
+// readDownBody reads an HTTP 200 /h/down response body using a pooled slab when
+// Content-Length is known and bounded, avoiding io.ReadAll's doubling copies.
+func readDownBody(resp *http.Response) ([]byte, *downSlab, error) {
+	if resp.ContentLength == 0 && (resp.Body == http.NoBody || resp.Header.Get("Content-Length") != "") {
+		return nil, nil, nil
+	}
+	if resp.ContentLength > 0 && resp.ContentLength <= downMaxCeiling {
+		cl := int(resp.ContentLength)
+		slab := acquireDownSlab(cl)
+		buf := slab.buf[:cl:cl]
+		if _, err := io.ReadFull(resp.Body, buf); err != nil {
+			releaseDownSlab(slab)
+			return nil, nil, err
+		}
+		// Probe for clean EOF so HTTP/2 streams drain any trailing END_STREAM
+		// without RST_STREAM and truncating wrappers (e.g. cutBody) fire even
+		// on exact length boundaries.
+		tn, terr := resp.Body.Read(slab.probe[:])
+		for empty := 0; tn == 0 && terr == nil; empty++ {
+			if empty >= 100 {
+				terr = io.ErrNoProgress
+				break
+			}
+			tn, terr = resp.Body.Read(slab.probe[:])
+		}
+		if tn > 0 {
+			// Only reachable with a mock RoundTripper whose body exceeds its
+			// declared ContentLength; fall back to returning all bytes.
+			var rest []byte
+			if terr == nil {
+				rest, terr = io.ReadAll(resp.Body)
+			}
+			if terr != nil && terr != io.EOF {
+				releaseDownSlab(slab)
+				return nil, nil, terr
+			}
+			out := make([]byte, cl+tn+len(rest))
+			copy(out, buf)
+			copy(out[cl:], slab.probe[:tn])
+			copy(out[cl+tn:], rest)
+			releaseDownSlab(slab)
+			return out, nil, nil
+		}
+		if terr != io.EOF {
+			releaseDownSlab(slab)
+			return nil, nil, terr
+		}
+		return buf, slab, nil
+	}
+	data, err := io.ReadAll(resp.Body)
+	return data, nil, err
+}
 
 // downShrinkPast is how long a chunk may take before the next one is halved;
 // a variable so tests need not wait it out.
@@ -219,16 +400,20 @@ func DialWithClock(ctx context.Context, base, session, role, token string, hc *h
 	if clk == nil {
 		clk = httpstream.RealClock{}
 	}
+	sessionRole := "session=" + url.QueryEscape(session) + "&role=" + url.QueryEscape(role)
 	c := &conn{
-		base:     httpBase,
-		session:  session,
-		role:     role,
-		token:    token,
-		clock:    clk,
-		hc:       hc,
-		laneWake: make(chan struct{}),
-		upSlots:  make(chan struct{}, upWindow),
-		downMax:  downMaxFloor,
+		base:          httpBase,
+		session:       session,
+		role:          role,
+		token:         token,
+		downURLPrefix: httpBase + "/h/down?" + sessionRole + "&" + DownAckParam + "=",
+		upURLPrefix:   httpBase + "/h/up?" + sessionRole + "&" + UpSeqParam + "=",
+		closeURL:      httpBase + "/h/close?" + sessionRole,
+		clock:         clk,
+		hc:            hc,
+		laneWake:      make(chan struct{}),
+		upSlots:       make(chan struct{}, upWindow),
+		downMax:       downMaxFloor,
 	}
 	c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
 	c.laneClients[0] = hc
@@ -238,6 +423,37 @@ func DialWithClock(ctx context.Context, base, session, role, token string, hc *h
 		}
 	}
 	return c, nil
+}
+
+func (c *conn) downURL(ack, want uint64, limit int) string {
+	var stack [256]byte
+	buf := append(stack[:0], c.downURLPrefix...)
+	buf = strconv.AppendUint(buf, ack, 10)
+	buf = append(buf, "&"+DownMaxParam+"="...)
+	buf = strconv.AppendInt(buf, int64(limit), 10)
+	if want != 0 {
+		buf = append(buf, "&"+DownWantParam+"="...)
+		buf = strconv.AppendUint(buf, want, 10)
+	}
+	return string(buf)
+}
+
+func (c *conn) upURL(seq uint64) string {
+	var stack [256]byte
+	buf := append(stack[:0], c.upURLPrefix...)
+	buf = strconv.AppendUint(buf, seq, 10)
+	return string(buf)
+}
+
+func (c *conn) closeURLWithSeq(seq uint64) string {
+	if seq == 0 {
+		return c.closeURL
+	}
+	var stack [256]byte
+	buf := append(stack[:0], c.closeURL...)
+	buf = append(buf, "&"+UpSeqParam+"="...)
+	buf = strconv.AppendUint(buf, seq, 10)
+	return string(buf)
 }
 
 // MarkOrdered records that the relay announced write ordering before the
@@ -343,6 +559,7 @@ type downResult struct {
 	want    uint64
 	max     int
 	data    []byte
+	slab    *downSlab
 	seq     uint64
 	status  int
 	ackable bool
@@ -351,6 +568,14 @@ type downResult struct {
 	end     string // SessionEndHeader on a 410
 	took    time.Duration
 	err     error
+}
+
+func (r *downResult) release() {
+	if r.slab != nil {
+		releaseDownSlab(r.slab)
+		r.slab = nil
+		r.data = nil
+	}
 }
 
 type downBatch struct {
@@ -367,15 +592,12 @@ type downBatch struct {
 func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retryable bool) downResult {
 	nextLane := 1
 	hadBodyFailure := false
+	rawURL := c.downURL(ack, want, limit)
 	for attempt := 1; attempt <= downPollAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return downResult{want: want, err: err}
 		}
-		q := url.Values{"session": {c.session}, "role": {c.role}, DownAckParam: {strconv.FormatUint(ack, 10)}, DownMaxParam: {strconv.Itoa(limit)}}
-		if want != 0 {
-			q.Set(DownWantParam, strconv.FormatUint(want, 10))
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/h/down?"+q.Encode(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return downResult{want: want, err: err}
 		}
@@ -397,7 +619,7 @@ func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retrya
 			}
 			if resp.StatusCode == http.StatusOK {
 				startedBody := c.clock.Now()
-				result.data, err = io.ReadAll(resp.Body)
+				result.data, result.slab, err = readDownBody(resp)
 				result.took = c.clock.Now().Sub(startedBody)
 			}
 			resp.Body.Close()
@@ -467,7 +689,19 @@ func (c *conn) stopBatch() {
 	b := c.batch
 	b.cancel()
 	b.wg.Wait()
-	c.batch = nil
+	for k, r := range b.pending {
+		r.release()
+		delete(b.pending, k)
+	}
+	for {
+		select {
+		case r := <-b.results:
+			r.release()
+		default:
+			c.batch = nil
+			return
+		}
+	}
 }
 
 func (c *conn) nextBatchResult() downResult {
@@ -497,9 +731,11 @@ func (c *conn) Read(p []byte) (int, error) {
 		n := copy(p, c.leftover)
 		c.leftover = c.leftover[n:]
 		if len(c.leftover) == 0 {
-			// An empty tail still points into the chunk; drop it so the
-			// chunk is freed now rather than when the next one arrives.
+			// An empty tail still points into the chunk; drop it and return
+			// its slab to the pool now rather than when the next one arrives.
 			c.leftover = nil
+			releaseDownSlab(c.leftoverSlab)
+			c.leftoverSlab = nil
 		}
 		return n, nil
 	}
@@ -528,6 +764,7 @@ func (c *conn) Read(p []byte) (int, error) {
 			r = c.downPoll(c.closeCtx, c.ackSeq, 0, limit, c.ackable)
 		}
 		if r.err != nil {
+			r.release()
 			if windowed {
 				c.stopBatch()
 			}
@@ -544,12 +781,14 @@ func (c *conn) Read(p []byte) (int, error) {
 		}
 		switch r.status {
 		case http.StatusNoContent:
+			r.release()
 			if windowed {
 				c.stopBatch()
 			}
 			continue
 		case http.StatusOK:
 			if windowed && r.seq != r.want {
+				r.release()
 				c.stopBatch()
 				return 0, fmt.Errorf("down poll: want %d received sequence %d", r.want, r.seq)
 			}
@@ -560,6 +799,7 @@ func (c *conn) Read(p []byte) (int, error) {
 			}
 			if r.seq > 0 {
 				if r.seq <= c.ackSeq {
+					r.release()
 					continue
 				}
 				c.ackSeq = r.seq
@@ -573,14 +813,19 @@ func (c *conn) Read(p []byte) (int, error) {
 				c.extendBatch()
 			}
 			if len(r.data) == 0 {
+				r.release()
 				continue
 			}
 			n := copy(p, r.data)
 			if n < len(r.data) {
 				c.leftover = r.data[n:]
+				c.leftoverSlab = r.slab
+			} else {
+				r.release()
 			}
 			return n, nil
 		case http.StatusGone, http.StatusNotFound:
+			r.release()
 			if windowed {
 				c.stopBatch()
 			}
@@ -591,6 +836,7 @@ func (c *conn) Read(p []byte) (int, error) {
 			}
 			return 0, io.EOF
 		default:
+			r.release()
 			if windowed {
 				c.stopBatch()
 			}
@@ -618,25 +864,44 @@ func (c *conn) Write(p []byte) (int, error) {
 	if err := c.uploadErr(); err != nil {
 		return 0, err
 	}
-	c.pending = append(c.pending, p...)
-	if len(c.pending) >= writeBatchBytes {
+	total := len(p)
+	if len(c.pending)+len(p) >= writeBatchBytes {
 		// The timer was armed for bytes that are about to go out in this
 		// batch. Left running, it fires while the batch is in flight and then
 		// posts whatever tail the batch left behind as a request of its own,
 		// which doubled the round trips of every bulk transfer.
 		c.stopFlushTimerLocked()
 	}
-	for len(c.pending) >= writeBatchBytes {
-		if err := c.sendLocked(writeBatchBytes); err != nil {
+	if len(c.pending) > 0 && len(c.pending)+len(p) >= writeBatchBytes {
+		slab := acquireUpSlab()
+		buf := slab.buf[:writeBatchBytes:writeBatchBytes]
+		n := copy(buf, c.pending)
+		need := writeBatchBytes - n
+		copy(buf[n:], p[:need])
+		p = p[need:]
+		c.pending = c.pending[:0]
+		if err := c.sendSlabLocked(slab, buf); err != nil {
 			return 0, err
 		}
+	}
+	for len(p) >= writeBatchBytes {
+		slab := acquireUpSlab()
+		buf := slab.buf[:writeBatchBytes:writeBatchBytes]
+		copy(buf, p[:writeBatchBytes])
+		p = p[writeBatchBytes:]
+		if err := c.sendSlabLocked(slab, buf); err != nil {
+			return 0, err
+		}
+	}
+	if len(p) > 0 {
+		c.pending = append(c.pending, p...)
 	}
 	if len(c.pending) > 0 && c.flushTimer == nil {
 		c.flushGen++
 		gen := c.flushGen
 		c.flushTimer = afterFunc(writeFlushDelay, func() { c.flushTimerFired(gen) })
 	}
-	return len(p), nil
+	return total, nil
 }
 
 // afterFunc arms the write flush timer. Tests replace it to decide when the
@@ -684,14 +949,37 @@ func (c *conn) stopFlushTimerLocked() {
 // direction. It posts them in the background once the relay orders writes,
 // waiting only for a free slot, and in the foreground otherwise.
 func (c *conn) sendLocked(n int) error {
-	data := make([]byte, n)
-	copy(data, c.pending[:n])
-	copy(c.pending, c.pending[n:])
-	c.pending = c.pending[:len(c.pending)-n]
+	var slab *upSlab
+	var data []byte
+	if n == writeBatchBytes {
+		slab = acquireUpSlab()
+		data = slab.buf[:writeBatchBytes:writeBatchBytes]
+		copy(data, c.pending[:n])
+	} else {
+		data = make([]byte, n)
+		copy(data, c.pending[:n])
+	}
+	if n == len(c.pending) {
+		if cap(c.pending) > maxRetainedPending {
+			c.pending = nil
+		} else {
+			c.pending = c.pending[:0]
+		}
+	} else {
+		copy(c.pending, c.pending[n:])
+		c.pending = c.pending[:len(c.pending)-n]
+	}
+	return c.sendSlabLocked(slab, data)
+}
+
+// sendSlabLocked dispatches data (optionally backed by a pooled 1 MiB slab) as
+// the next sequenced upload, releasing our reference to slab once post returns.
+func (c *conn) sendSlabLocked(slab *upSlab, data []byte) error {
 	c.upSeq++
 	seq := c.upSeq
 	if !c.upOrdered.Load() {
-		if err := c.post(seq, data); err != nil {
+		defer slab.release()
+		if err := c.post(seq, slab, data); err != nil {
 			c.fail(err)
 			return err
 		}
@@ -702,7 +990,8 @@ func (c *conn) sendLocked(n int) error {
 	go func() {
 		defer c.upWG.Done()
 		defer func() { <-c.upSlots }()
-		if err := c.post(seq, data); err != nil {
+		defer slab.release()
+		if err := c.post(seq, slab, data); err != nil {
 			c.fail(err)
 		}
 	}()
@@ -711,8 +1000,8 @@ func (c *conn) sendLocked(n int) error {
 
 // post delivers one write. Every write names its sequence, which a relay that
 // does not order writes ignores; retries happen only against one that does.
-func (c *conn) post(seq uint64, data []byte) error {
-	q := url.Values{"session": {c.session}, "role": {c.role}, UpSeqParam: {strconv.FormatUint(seq, 10)}}
+func (c *conn) post(seq uint64, slab *upSlab, data []byte) error {
+	rawURL := c.upURL(seq)
 	var lastErr error
 	nextLane := 1
 	for attempt := 1; attempt <= upAttempts; attempt++ {
@@ -725,9 +1014,30 @@ func (c *conn) post(seq uint64, data []byte) error {
 			// an in-flight upload retry on closeCtx.
 			<-c.clock.After(time.Duration(attempt-1) * upRetryDelay)
 		}
-		req, err := http.NewRequest("POST", c.base+"/h/up?"+q.Encode(), bytes.NewReader(data))
-		if err != nil {
-			return err
+		var req *http.Request
+		var err error
+		if slab != nil {
+			req, err = http.NewRequest("POST", rawURL, nil)
+			if err != nil {
+				return err
+			}
+			slab.retain()
+			var body *upBody
+			if attempt == 1 {
+				body = &slab.firstBody
+				body.closed.Store(false)
+			} else {
+				body = &upBody{slab: slab}
+			}
+			body.r.Reset(data)
+			req.Body = body
+			req.ContentLength = int64(len(data))
+			req.GetBody = slab.getBody
+		} else {
+			req, err = http.NewRequest("POST", rawURL, bytes.NewReader(data))
+			if err != nil {
+				return err
+			}
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
 		admission.SetBearer(req, c.token)
@@ -807,19 +1117,20 @@ func (c *conn) Close() error {
 		return nil
 	}
 	c.stopFlushTimerLocked()
-	q := url.Values{"session": {c.session}, "role": {c.role}}
 	var tail []byte
+	var tailSeq uint64
 	if c.uploadErr() == nil && len(c.pending) > 0 {
 		if c.upOrdered.Load() {
 			// An ordering relay takes the last bytes with the close itself.
 			tail = append([]byte(nil), c.pending...)
-			c.pending = c.pending[:0]
+			c.pending = nil
 			c.upSeq++
-			q.Set(UpSeqParam, strconv.FormatUint(c.upSeq, 10))
+			tailSeq = c.upSeq
 		} else {
 			c.sendLocked(len(c.pending))
 		}
 	}
+	c.pending = nil
 	c.closed = true
 	c.writeM.Unlock()
 	c.closeCancel()
@@ -828,10 +1139,24 @@ func (c *conn) Close() error {
 	c.readM.Lock()
 	c.readM.Unlock()
 	c.prefetchWG.Wait()
+	// All prefetch goroutines have exited; drain any buffered download slabs
+	// held by an active batch or an undrained leftover chunk.
+	c.readM.Lock()
+	c.stopBatch()
+	if c.leftoverSlab != nil {
+		releaseDownSlab(c.leftoverSlab)
+		c.leftoverSlab = nil
+	}
+	c.leftover = nil
+	c.readM.Unlock()
 	// The last writes must land before the close, or the relay would end the
 	// session with the tail of the stream still in flight.
 	c.upWG.Wait()
-	req, _ := http.NewRequest("POST", c.base+"/h/close?"+q.Encode(), bytes.NewReader(tail))
+	var closeBody io.Reader = http.NoBody
+	if len(tail) > 0 {
+		closeBody = bytes.NewReader(tail)
+	}
+	req, _ := http.NewRequest("POST", c.closeURLWithSeq(tailSeq), closeBody)
 	if req != nil {
 		admission.SetBearer(req, c.token)
 		resp, err := c.hc.Do(req)
