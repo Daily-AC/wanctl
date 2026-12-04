@@ -62,13 +62,18 @@ type Result struct {
 	Event           string `json:"event"`
 }
 
-// ValidateURL applies the write-time URL policy shared by portal and relay.
-func ValidateURL(raw string) error {
+func parseValidatedURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
-		return errors.New("webhook URL must be an https:// URL without user info")
+		return nil, errors.New("webhook URL must be an https:// URL without user info")
 	}
-	return nil
+	return u, nil
+}
+
+// ValidateURL applies the write-time URL policy shared by portal and relay.
+func ValidateURL(raw string) error {
+	_, err := parseValidatedURL(raw)
+	return err
 }
 
 // ValidateDestination validates provider-specific configuration. Feishu
@@ -77,13 +82,13 @@ func ValidateURL(raw string) error {
 // the HMAC key/data roles. Shipping a guessed signature is worse than requiring
 // the verified IP allow-list or keyword controls.
 func ValidateDestination(dst Destination) error {
-	if err := ValidateURL(dst.URL); err != nil {
+	u, err := parseValidatedURL(dst.URL)
+	if err != nil {
 		return err
 	}
 	switch dst.Format {
 	case FormatJSON, FormatFeishu:
 	case FormatDingTalk:
-		u, _ := url.Parse(dst.URL)
 		if !strings.EqualFold(u.Hostname(), "oapi.dingtalk.com") || u.Path != "/robot/send" || u.Query().Get("access_token") == "" {
 			return errors.New("DingTalk webhook URL must be https://oapi.dingtalk.com/robot/send?access_token=...")
 		}
@@ -96,6 +101,7 @@ func ValidateDestination(dst Destination) error {
 // MaskURL preserves enough of a destination to recognize it without returning
 // the credential-bearing path or query.
 func MaskURL(raw string) string {
+	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
@@ -234,10 +240,10 @@ func jsonBody(e Event) ([]byte, error) { return json.Marshal(e) }
 // DingTalkSignedURL implements DingTalk's documented robot signature:
 // HMAC-SHA256(key=secret, data="{timestamp}\n{secret}"), Base64, then URL encode.
 func DingTalkSignedURL(raw, secret string, timestampMS int64) (string, error) {
-	if err := ValidateURL(raw); err != nil {
+	u, err := parseValidatedURL(raw)
+	if err != nil {
 		return "", err
 	}
-	u, _ := url.Parse(raw)
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(strconv.FormatInt(timestampMS, 10) + "\n" + secret))
 	sign := base64.StdEncoding.EncodeToString(mac.Sum(nil))
@@ -261,7 +267,7 @@ func buildRequest(dst Destination, event Event, msgUUID string, now time.Time) (
 		return nil, err
 	}
 	event = sanitize(event)
-	rawURL := dst.URL
+	rawURL := strings.TrimSpace(dst.URL)
 	var body []byte
 	var err error
 	switch dst.Format {
@@ -337,7 +343,13 @@ func NewSender(opts Options) *Sender {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.Proxy = nil
 		transport.DialContext = checkedDialContext(resolver)
-		client = &http.Client{Transport: transport, Timeout: 5 * time.Second}
+		client = &http.Client{
+			Transport: transport,
+			Timeout:   5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &Sender{
 		client: client, resolver: resolver, now: now,
@@ -463,11 +475,11 @@ func truncate(s string, max int) string {
 // ValidateDestinationURL resolves an HTTPS target and rejects addresses a
 // public relay must not reach.
 func ValidateDestinationURL(ctx context.Context, rawURL string, resolver Resolver) error {
-	if err := ValidateURL(rawURL); err != nil {
+	u, err := parseValidatedURL(rawURL)
+	if err != nil {
 		return err
 	}
-	u, _ := url.Parse(rawURL)
-	_, err := checkedIPs(ctx, resolver, u.Hostname())
+	_, err = checkedIPs(ctx, resolver, u.Hostname())
 	return err
 }
 

@@ -28,13 +28,13 @@
   ],
   "L3": {
     "golden": {
-      "cmd": "go test -json -count=1 -run 'TestGolden_' .",
+      "cmd": "go test -json -count=1 -run 'TestGolden_|TestL3_' .",
       "count": "go-json"
     }
   },
   "L4": {
     "pbt": {
-      "cmd": "go test -json -count=1 -run 'TestPBT_|Fuzz' ./internal/protocol ./internal/relayhttp ./internal/script ./internal/policy ./internal/serverlog",
+      "cmd": "go test -json -count=1 -run 'TestPBT_|TestTOFUStateMachinePBT|Fuzz' ./internal/protocol ./internal/relayhttp ./internal/script ./internal/policy ./internal/serverlog ./internal/sessionauth ./internal/delegation ./internal/transport",
       "count": "go-json"
     },
     "dst": {

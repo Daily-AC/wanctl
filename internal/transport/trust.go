@@ -105,6 +105,9 @@ func (s *Store) GetByName(name string) (Peer, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.path != "" {
+		_ = s.load()
+	}
 	for _, p := range s.m {
 		if p.Name == name {
 			return p, true
@@ -119,10 +122,10 @@ func (s *Store) Add(fp, name string) error { return s.AddLabeled(fp, name, "") }
 // AddLabeled records a new trusted peer with a self-described label.
 func (s *Store) AddLabeled(fp, name, label string) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now()
 	s.m[peerKey(fp, name)] = Peer{Fingerprint: fp, Name: name, Label: label, Added: now, LastSeen: now}
-	s.mu.Unlock()
-	return s.save()
+	return s.saveLocked()
 }
 
 // Pin binds a complete logical server name to one fingerprint. Existing pins
@@ -135,6 +138,7 @@ func (s *Store) Pin(name, fp string, replace bool) error {
 		return fmt.Errorf("invalid fingerprint %q", fp)
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now()
 	for key, p := range s.m {
 		if p.Name != name {
@@ -143,18 +147,15 @@ func (s *Store) Pin(name, fp string, replace bool) error {
 		if p.Fingerprint == fp {
 			p.LastSeen = now
 			s.m[key] = p
-			s.mu.Unlock()
-			return s.save()
+			return s.saveLocked()
 		}
 		if !replace {
-			s.mu.Unlock()
 			return &MismatchError{Name: name, Stored: p.Fingerprint, Offered: fp}
 		}
 		delete(s.m, key)
 	}
 	s.m[peerKey(fp, name)] = Peer{Fingerprint: fp, Name: name, Added: now, LastSeen: now}
-	s.mu.Unlock()
-	return s.save()
+	return s.saveLocked()
 }
 
 func ValidFingerprint(fp string) bool {
@@ -162,8 +163,12 @@ func ValidFingerprint(fp string) bool {
 	if !strings.HasPrefix(fp, prefix) {
 		return false
 	}
-	b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(fp, prefix))
-	return err == nil && len(b) == sha256.Size
+	b64 := strings.TrimPrefix(fp, prefix)
+	if len(b64) != base64.StdEncoding.EncodedLen(sha256.Size) || strings.ContainsAny(b64, "\r\n") {
+		return false
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(b64)
+	return err == nil && len(b) == sha256.Size && base64.StdEncoding.EncodeToString(b) == b64
 }
 
 func peerKey(fp, name string) string { return fp + "\x00" + name }
@@ -171,14 +176,18 @@ func peerKey(fp, name string) string { return fp + "\x00" + name }
 // Touch updates LastSeen for an existing peer (best-effort; ignores unknowns).
 func (s *Store) Touch(fp string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
 	for key, p := range s.m {
 		if p.Fingerprint == fp {
 			p.LastSeen = time.Now()
 			s.m[key] = p
+			changed = true
 		}
 	}
-	s.mu.Unlock()
-	_ = s.save()
+	if changed {
+		_ = s.saveLocked()
+	}
 }
 
 // List returns all trusted peers.
@@ -201,47 +210,67 @@ func (s *Store) RemoveName(name string) error {
 		return nil
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for key, p := range s.m {
 		if p.Name == name {
 			delete(s.m, key)
 		}
 	}
-	s.mu.Unlock()
-	return s.save()
+	return s.saveLocked()
 }
 
 // Remove forgets a fingerprint.
 func (s *Store) Remove(fp string) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for key, p := range s.m {
 		if p.Fingerprint == fp {
 			delete(s.m, key)
 		}
 	}
-	s.mu.Unlock()
-	return s.save()
+	return s.saveLocked()
 }
 
-func (s *Store) save() error {
+func (s *Store) saveLocked() error {
 	if s.path == "" {
 		return nil // memory-only store (see NewMemStore)
 	}
-	s.mu.Lock()
 	peers := make([]Peer, 0, len(s.m))
 	for _, p := range s.m {
 		peers = append(peers, p)
 	}
-	s.mu.Unlock()
 	data, err := json.MarshalIndent(peers, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(s.path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
 		return err
 	}
+	renamed = true
 	return nil
 }

@@ -56,10 +56,67 @@ openssl dgst -sha256 -verify "$TMPDIR_WANCTL/release.pub" \
 
 VERSION=$(awk '/"version":/ { gsub(/[",]/, "", $2); print $2; found++ } END { if (found != 1) exit 1 }' "$TMPDIR_WANCTL/manifest.json") || { echo "signed manifest has no unique version" >&2; exit 1; }
 version_gt() {
-  new=${1#v}; old=${2#v}; oldifs=$IFS; IFS=.; set -- $new $old; IFS=$oldifs
-  [ "$#" -eq 6 ] || return 1
-  for n in "$@"; do case "$n" in ''|*[!0-9]*) return 1 ;; esac; done
-  [ "$1" -gt "$4" ] || { [ "$1" -eq "$4" ] && { [ "$2" -gt "$5" ] || { [ "$2" -eq "$5" ] && [ "$3" -gt "$6" ]; }; }; }
+  _n=${1#v}; _o=${2#v}
+  case "$_n" in
+    *-*) _nc=${_n%%-*}; _np=${_n#*-}; [ -n "$_np" ] || return 1 ;;
+    *)   _nc=$_n; _np= ;;
+  esac
+  case "$_o" in
+    *-*) _oc=${_o%%-*}; _op=${_o#*-}; [ -n "$_op" ] || return 1 ;;
+    *)   _oc=$_o; _op= ;;
+  esac
+  case "$_nc" in *.*.*) ;; *) return 1 ;; esac
+  _n1=${_nc%%.*}; _nr=${_nc#*.}; _n2=${_nr%%.*}; _n3=${_nr#*.}
+  case "$_n3" in *.*) return 1 ;; esac
+  case "$_oc" in *.*.*) ;; *) return 1 ;; esac
+  _o1=${_oc%%.*}; _or=${_oc#*.}; _o2=${_or%%.*}; _o3=${_or#*.}
+  case "$_o3" in *.*) return 1 ;; esac
+  for _c in "$_n1" "$_n2" "$_n3" "$_o1" "$_o2" "$_o3"; do
+    case "$_c" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+  done
+  for _p in "$_np" "$_op"; do
+    [ -z "$_p" ] && continue
+    case "$_p" in
+      .*|*.|*..*|*[!0-9abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-]*) return 1 ;;
+    esac
+    _r=$_p
+    while [ -n "$_r" ]; do
+      case "$_r" in
+        *.*) _id=${_r%%.*}; _r=${_r#*.} ;;
+        *)   _id=$_r; _r= ;;
+      esac
+      case "$_id" in
+        *[!0-9]*) ;;
+        0[0-9]*) return 1 ;;
+      esac
+    done
+  done
+  if [ "$_n1" -ne "$_o1" ]; then [ "$_n1" -gt "$_o1" ] && return 0 || return 1; fi
+  if [ "$_n2" -ne "$_o2" ]; then [ "$_n2" -gt "$_o2" ] && return 0 || return 1; fi
+  if [ "$_n3" -ne "$_o3" ]; then [ "$_n3" -gt "$_o3" ] && return 0 || return 1; fi
+  [ -z "$_np" ] && [ -z "$_op" ] && return 1
+  [ -z "$_np" ] && return 0
+  [ -z "$_op" ] && return 1
+  while [ -n "$_np" ] && [ -n "$_op" ]; do
+    case "$_np" in
+      *.*) _ni=${_np%%.*}; _np=${_np#*.} ;;
+      *)   _ni=$_np; _np= ;;
+    esac
+    case "$_op" in
+      *.*) _oi=${_op%%.*}; _op=${_op#*.} ;;
+      *)   _oi=$_op; _op= ;;
+    esac
+    if [ "$_ni" = "$_oi" ]; then continue; fi
+    case "$_ni" in *[!0-9]*) _nnum=0 ;; *) _nnum=1 ;; esac
+    case "$_oi" in *[!0-9]*) _onum=0 ;; *) _onum=1 ;; esac
+    if [ "$_nnum" -eq 1 ] && [ "$_onum" -eq 1 ]; then
+      [ "$_ni" -gt "$_oi" ] && return 0 || return 1
+    fi
+    if [ "$_nnum" -eq 1 ]; then return 1; fi
+    if [ "$_onum" -eq 1 ]; then return 0; fi
+    LC_ALL=C awk -v a="$_ni" -v b="$_oi" 'BEGIN { exit !(("x" a) > ("x" b)) }' && return 0 || return 1
+  done
+  [ -n "$_np" ] && return 0 || return 1
 }
 EXISTING=$(command -v wanctl 2>/dev/null || true)
 if [ -n "$EXISTING" ]; then

@@ -163,15 +163,15 @@ func (b *Buffer) Read(q Query) Response {
 
 var (
 	bearerRE = regexp.MustCompile(`(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+`)
-	keyRE    = regexp.MustCompile(`(?i)((?:token|secret|password|api[_-]?key)["']?[ \t]*[:=][ \t]*["']?)[^"' ,;\t]+`)
-	base64RE = regexp.MustCompile(`\b[A-Za-z0-9+/_-]{32,}={0,2}\b`)
+	keyRE    = regexp.MustCompile(`(?i)((?:token|secret|password|api[_-]?key)["']?[ \t]*[:=][ \t]*)(?:(")(?:\\.|[^"\\])+|(')(?:\\.|[^'\\])+|[^"' ,;\t\r\n]+)`)
+	base64RE = regexp.MustCompile(`[A-Za-z0-9+/_-]{32,}={0,2}`)
 )
 
 // Redact removes credential-shaped fragments before any caller-supplied grep
 // is evaluated, preventing grep from acting as a credential-presence oracle.
 func Redact(line string) string {
 	line = bearerRE.ReplaceAllString(line, "Bearer [REDACTED]")
-	line = keyRE.ReplaceAllString(line, "${1}[REDACTED]")
+	line = keyRE.ReplaceAllString(line, "${1}${2}${3}[REDACTED]")
 	return base64RE.ReplaceAllString(line, "[REDACTED]")
 }
 
