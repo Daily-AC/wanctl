@@ -7,12 +7,12 @@ import (
 	"strconv"
 	"strings"
 
-	"wanctl/internal/transport"
+	"wanctl/internal/apppaths"
 )
 
 // fileIn returns <configdir>/name, creating the config dir if needed.
 func fileIn(name string) (string, error) {
-	dir, err := transport.ConfigDir()
+	dir, err := apppaths.ConfigDir()
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +154,7 @@ func RemoveSetting(key string) error {
 
 // SettingsDir returns the directory settings persist in, for display.
 func SettingsDir() string {
-	dir, err := transport.ConfigDir()
+	dir, err := apppaths.ConfigDir()
 	if err != nil {
 		return ""
 	}

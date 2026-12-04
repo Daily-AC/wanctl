@@ -12,8 +12,8 @@ import (
 	"runtime"
 	"strings"
 
+	"wanctl/internal/apppaths"
 	"wanctl/internal/protocol"
-	"wanctl/internal/transport"
 )
 
 const fileChunk = 64 << 10
@@ -332,7 +332,7 @@ type protected struct {
 // a stale list would miss them.
 func loadProtected() protected {
 	var p protected
-	if dir, err := transport.ConfigDir(); err == nil && dir != "" {
+	if dir, err := apppaths.ConfigDir(); err == nil && dir != "" {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			p.configDir, p.configPath = info, longestRealPrefix(dir)
 			// The whole tree, not only its top level: a directory inside it

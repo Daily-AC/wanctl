@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"wanctl/internal/transport"
+	"wanctl/internal/apppaths"
 )
 
 // Event is one logged action.
@@ -83,7 +83,7 @@ var (
 
 // Open creates (or opens) the named log inside <config>/logs/.
 func Open(name string) (*Logger, error) {
-	dir, err := transport.ConfigDir()
+	dir, err := apppaths.ConfigDir()
 	if err != nil {
 		return nil, err
 	}

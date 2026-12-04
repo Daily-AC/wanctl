@@ -90,6 +90,14 @@ type sideQueue struct {
 	pool     *residency    // the relay's account; nil for a queue outside one
 	share    *nsShare      // the dialing namespace's part of pool; nil if exempt
 	freed    bool          // free gave everything back; nothing is counted after it
+	after    func(time.Duration) <-chan time.Time
+}
+
+func (q *sideQueue) waitAfter(d time.Duration) <-chan time.Time {
+	if q.after != nil {
+		return q.after(d)
+	}
+	return time.After(d)
 }
 
 // queueChunks is how many chunks one direction holds between ch, seqHeld and
@@ -736,7 +744,7 @@ func (q *sideQueue) drainUpTo(ctx context.Context, timeout time.Duration, limit 
 		took(b)
 		fill()
 		return out, false
-	case <-time.After(timeout):
+	case <-q.waitAfter(timeout):
 		return nil, false
 	case <-ctx.Done():
 		return nil, false
@@ -927,7 +935,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	a.name = req.URL.Query().Get("name")
 	a.delegation = req.URL.Query().Get("delegation") == "1"
 	a.scopedExec = req.URL.Query().Get("scoped_exec") == "1"
-	a.lastSeen = time.Now()
+	a.lastSeen = r.now()
 	a.polls++
 	r.hagents[key] = a
 	changed := a.changed
@@ -947,7 +955,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	defer func() {
 		r.hmu.Lock()
 		a.polls--
-		a.lastSeen = time.Now()
+		a.lastSeen = r.now()
 		r.hmu.Unlock()
 	}()
 	wasLive := wasHTTPLive || r.wsDeviceLive(key)
@@ -977,7 +985,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		if inst != "" && r.httpAgentObsolete(key, inst) {
 			http.Error(w, "another agent instance registered this device name", http.StatusConflict)
 		}
-	case <-time.After(25 * time.Second):
+	case <-r.after(25 * time.Second):
 		writeJSON(w, map[string]string{})
 	case <-req.Context().Done():
 	}
@@ -1368,7 +1376,7 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 	// The reader cannot poll again before it has the chunk, so its idle time
 	// starts once the chunk is written, not when the poll arrived.
 	r.hmu.Lock()
-	s.lastActive = time.Now()
+	s.lastActive = r.now()
 	if req.URL.Query().Get("role") != "agent" {
 		s.clientSeen = s.lastActive
 	}
@@ -1413,7 +1421,7 @@ func (r *Relay) handleHClose(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	r.hmu.Lock()
-	s.closedAt = time.Now()
+	s.closedAt = r.now()
 	r.hmu.Unlock()
 	// Closing the queues stops new bytes and makes the far side see EOF once
 	// they run dry, but the session stays registered: with the drain cap a
@@ -1509,7 +1517,7 @@ func (r *Relay) sessionForAccess(sid string, a delegation.Access, role string) *
 	if s == nil || !s.allowsAccess(a, role) {
 		return nil
 	}
-	s.lastActive = time.Now()
+	s.lastActive = r.now()
 	if role != "agent" {
 		s.clientSeen = s.lastActive
 	}
@@ -1537,14 +1545,14 @@ func (r *Relay) startHTTPReaper() {
 			t := time.NewTicker(httpAgentTTL)
 			defer t.Stop()
 			for range t.C {
-				r.reapHTTP(time.Now())
+				r.reapHTTP(r.now())
 			}
 		}()
 		go func() {
 			t := time.NewTicker(deviceGoneScan)
 			defer t.Stop()
 			for range t.C {
-				r.endSessionsOfGoneAgents(time.Now())
+				r.endSessionsOfGoneAgents(r.now())
 			}
 		}()
 	})

@@ -44,7 +44,7 @@ import (
 	"time"
 
 	"wanctl/internal/admission"
-	"wanctl/internal/config"
+	"wanctl/internal/httpstream"
 	"wanctl/internal/limits"
 	"wanctl/internal/relayhttp"
 )
@@ -54,6 +54,7 @@ type conn struct {
 	session     string
 	role        string
 	token       string
+	clock       httpstream.Clock
 	hc          *http.Client
 	laneClients [laneCount]*http.Client
 	laneMu      sync.Mutex
@@ -201,7 +202,13 @@ func Dial(ctx context.Context, base, session, role, token string) (net.Conn, err
 // client uses the package default. Tests use it to inject a carrier that drops,
 // delays or truncates responses.
 func DialWith(ctx context.Context, base, session, role, token string, hc *http.Client) (net.Conn, error) {
-	httpBase, err := config.RelayHTTPOrigin(base)
+	return DialWithClock(ctx, base, session, role, token, hc, nil)
+}
+
+// DialWithClock is DialWith with an explicit Clock seam so deterministic
+// simulation tests can fast-forward retry and timeout delays without wall-clock sleeps.
+func DialWithClock(ctx context.Context, base, session, role, token string, hc *http.Client, clk httpstream.Clock) (net.Conn, error) {
+	httpBase, err := relayhttp.RelayHTTPOrigin(base)
 	if err != nil {
 		return nil, err
 	}
@@ -209,11 +216,15 @@ func DialWith(ctx context.Context, base, session, role, token string, hc *http.C
 	if hc == nil {
 		hc = defaultClient()
 	}
+	if clk == nil {
+		clk = httpstream.RealClock{}
+	}
 	c := &conn{
 		base:     httpBase,
 		session:  session,
 		role:     role,
 		token:    token,
+		clock:    clk,
 		hc:       hc,
 		laneWake: make(chan struct{}),
 		upSlots:  make(chan struct{}, upWindow),
@@ -241,9 +252,14 @@ func MarkOrdered(nc net.Conn) {
 
 // MarkWindow records the download-window capability carried by /h/dial or
 // /h/poll, before the first /h/down response can advertise it itself.
+// A relay that serves numbered download windows always speaks the acknowledged
+// down protocol, so the first /h/down can safely retry across a transient drop.
 func MarkWindow(nc net.Conn) {
 	if c, ok := nc.(*conn); ok {
 		c.downWindow.Store(true)
+		c.readM.Lock()
+		c.ackable = true
+		c.readM.Unlock()
 	}
 }
 
@@ -380,9 +396,9 @@ func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retrya
 				result.ackable = true
 			}
 			if resp.StatusCode == http.StatusOK {
-				startedBody := time.Now()
+				startedBody := c.clock.Now()
 				result.data, err = io.ReadAll(resp.Body)
-				result.took = time.Since(startedBody)
+				result.took = c.clock.Now().Sub(startedBody)
 			}
 			resp.Body.Close()
 		}
@@ -409,7 +425,7 @@ func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retrya
 		retryable = true
 		nextLane = nextBulkLane(lane)
 		select {
-		case <-time.After(downRetryDelay):
+		case <-c.clock.After(downRetryDelay):
 		case <-ctx.Done():
 			return downResult{want: want, err: ctx.Err()}
 		}
@@ -704,7 +720,10 @@ func (c *conn) post(seq uint64, data []byte) error {
 			if !c.upOrdered.Load() {
 				break
 			}
-			time.Sleep(time.Duration(attempt-1) * upRetryDelay)
+			// Close() cancels closeCtx to halt download prefetches before
+			// waiting on upWG so accepted writes still flush; do not abort
+			// an in-flight upload retry on closeCtx.
+			<-c.clock.After(time.Duration(attempt-1) * upRetryDelay)
 		}
 		req, err := http.NewRequest("POST", c.base+"/h/up?"+q.Encode(), bytes.NewReader(data))
 		if err != nil {

@@ -87,12 +87,12 @@ var (
 // concurrent dials cannot overshoot it.
 func (r *Relay) newHTTPSession(sid string, auth sessionauth.Open, access delegation.Access, token string) (*httpSession, error) {
 	s := &httpSession{
-		toClient:     newSideQueue(),
-		toAgent:      newSideQueue(),
+		toClient:     r.newSideQueue(),
+		toAgent:      r.newSideQueue(),
 		callerNS:     auth.CallerNamespace,
 		credentialID: auth.CredentialID,
 		ownerNS:      auth.OwnerNamespace,
-		lastActive:   time.Now(),
+		lastActive:   r.now(),
 	}
 	s.clientSeen = s.lastActive
 	// Both directions are charged to the namespace that dialed, which opened

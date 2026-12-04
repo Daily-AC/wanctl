@@ -3,13 +3,11 @@ package desktop
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"time"
 
-	"wanctl/internal/opencu"
 	"wanctl/internal/protocol"
 )
 
@@ -109,87 +107,15 @@ func exchangeHelper(ctx context.Context, job Job, start helperStart) (protocol.D
 }
 
 func WriteResult(w io.Writer, res protocol.DesktopResult, data []byte) error {
-	if res.OpenCU != nil {
-		raw, err := json.Marshal(res.OpenCU)
-		if err != nil || len(raw) > opencu.MaxResult {
-			return errors.New("OpenCU result exceeds 64 MiB; outcome unknown; observe again, never replay")
-		}
-		res.OpenCU = nil
-		res.OpenCUBytes = len(raw)
-		if err = protocol.WriteMessage(w, protocol.Message{Kind: protocol.KindDesktopResult, DesktopResult: &res}); err != nil {
-			return err
-		}
-		for len(raw) > 0 {
-			n := min(len(raw), 256<<10)
-			if err = protocol.WriteFrame(w, protocol.FrameData, raw[:n]); err != nil {
-				return err
-			}
-			raw = raw[n:]
-		}
-		return nil
-	}
-	res.ImageBytes = len(data)
-	if len(data) > 0 {
-		res.MIME = "image/jpeg"
-	}
-	if err := protocol.WriteMessage(w, protocol.Message{Kind: protocol.KindDesktopResult, DesktopResult: &res}); err != nil {
-		return err
-	}
-	if len(data) > 0 {
-		return protocol.WriteFrame(w, protocol.FrameData, data)
-	}
-	return nil
+	return protocol.WriteDesktopResult(w, res, data)
 }
+
 func ReadResult(r io.Reader) (protocol.DesktopResult, []byte, error) {
-	m, err := protocol.ReadMessage(r)
-	if err != nil {
-		return protocol.DesktopResult{}, nil, err
-	}
-	return ReadResultBody(r, m)
+	return protocol.ReadDesktopResult(r)
 }
+
 func ReadResultBody(r io.Reader, m protocol.Message) (protocol.DesktopResult, []byte, error) {
-	if m.Kind != protocol.KindDesktopResult || m.DesktopResult == nil {
-		return protocol.DesktopResult{}, nil, errors.New("invalid desktop result header")
-	}
-	res := *m.DesktopResult
-	if res.OpenCUBytes != 0 {
-		if res.OpenCUBytes < 0 || res.OpenCUBytes > opencu.MaxResult || res.ImageBytes != 0 || res.OpenCU != nil {
-			return res, nil, errors.New("invalid OpenCU result length")
-		}
-		raw := make([]byte, 0, res.OpenCUBytes)
-		for len(raw) < res.OpenCUBytes {
-			ft, b, err := protocol.ReadFrame(r)
-			if err != nil {
-				return res, nil, err
-			}
-			if ft != protocol.FrameData || len(b) == 0 || len(b) > 256<<10 || len(b) > res.OpenCUBytes-len(raw) {
-				return res, nil, errors.New("invalid OpenCU result chunk")
-			}
-			raw = append(raw, b...)
-		}
-		if json.Unmarshal(raw, &res.OpenCU) != nil || res.OpenCU == nil {
-			return res, nil, errors.New("invalid OpenCU result")
-		}
-		res.OpenCUBytes = 0
-		return res, nil, nil
-	}
-	if res.ImageBytes < 0 || res.ImageBytes > protocol.MaxFrame {
-		return res, nil, errors.New("invalid desktop image length")
-	}
-	if res.ImageBytes == 0 {
-		return res, nil, nil
-	}
-	if res.MIME != "image/jpeg" || res.Snapshot == nil {
-		return res, nil, errors.New("invalid desktop image metadata")
-	}
-	ft, data, err := protocol.ReadFrame(r)
-	if err != nil {
-		return res, nil, err
-	}
-	if ft != protocol.FrameData || len(data) != res.ImageBytes || len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
-		return res, nil, errors.New("invalid desktop JPEG frame")
-	}
-	return res, data, nil
+	return protocol.ReadDesktopResultBody(r, m)
 }
 
 // HelperMain is reachable before relay/config initialization, in the selected

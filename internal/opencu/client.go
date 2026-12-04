@@ -12,18 +12,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"wanctl/internal/protocol"
 )
 
 const InstallCommand = "irm https://github.com/Daily-AC/opencu/releases/latest/download/install.ps1 | iex"
 const NotInstalledMessage = "OPENCU_NOT_INSTALLED: Ask the person to run `" + InstallCommand + "` in PowerShell on this device (no admin needed), then try again. The actions mode remains available."
-const MaxResult = 64 << 20
+const MaxResult = protocol.MaxOpenCUResult
 
 var ErrNotInstalled = errors.New(NotInstalledMessage)
-var ErrUnknown = errors.New("OpenCU outcome unknown: the process or stream failed during the call; observe again before acting; never replay this call")
+var ErrUnknown = protocol.ErrOpenCUUnknown
 
 // ErrNotSent means a request was never written because the engine's output had
 // already ended: nothing was executed.
@@ -331,29 +332,5 @@ func (c *Client) Call(ctx context.Context, tool string, args json.RawMessage) (j
 
 // ErrorCode does not rewrite the peer result, including the person's stop text.
 func ErrorCode(raw json.RawMessage) string {
-	var r struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		Meta map[string]json.RawMessage `json:"_meta"`
-	}
-	if json.Unmarshal(raw, &r) != nil {
-		return ""
-	}
-	var code string
-	_ = json.Unmarshal(r.Meta["opencu/error"], &code)
-	if code == "USER_STOPPED" || code == "STOPPED_BY_PERSON" {
-		return code
-	}
-	for _, item := range r.Content {
-		if item.Type == "text" {
-			prefix, _, _ := strings.Cut(item.Text, ":")
-			if prefix == "USER_STOPPED" || prefix == "STOPPED_BY_PERSON" || prefix == "PERSON_ACTIVE" {
-				return prefix
-			}
-			break
-		}
-	}
-	return code
+	return protocol.OpenCUErrorCode(raw)
 }

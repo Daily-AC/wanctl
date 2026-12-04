@@ -5,7 +5,6 @@ import (
 	"context"
 	"testing"
 
-	"wanctl/internal/desktop"
 	"wanctl/internal/protocol"
 )
 
@@ -17,7 +16,7 @@ func TestLegacyScreenshotLockBeforeAndDuringCapture(t *testing.T) {
 		data, err := captureScreenChecked(context.Background(), func() error {
 			checks++
 			if checks == lockAt {
-				return desktop.ErrLocked
+				return protocol.ErrDesktopLocked
 			}
 			return nil
 		}, func(context.Context) ([]byte, error) { captures++; return original, nil })
@@ -32,7 +31,7 @@ func TestLegacyScreenshotLockBeforeAndDuringCapture(t *testing.T) {
 }
 
 func TestLegacyHelperLockPreservesExactErrorAndNoImage(t *testing.T) {
-	data, err := captureScreenUsing(context.Background(), func() (bool, error) { return true, nil }, func(context.Context, desktop.Job) (protocol.DesktopResult, []byte, error) {
+	data, err := captureScreenUsing(context.Background(), func() (bool, error) { return true, nil }, func(context.Context, string, protocol.DesktopRequest) (protocol.DesktopResult, []byte, error) {
 		return protocol.DesktopResult{Status: "rejected", Error: "desktop unavailable: screen locked or secure desktop active"}, nil, nil
 	}, func(context.Context) ([]byte, error) {
 		t.Fatal("locked helper fell back to local capture")

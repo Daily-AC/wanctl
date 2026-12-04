@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"wanctl/internal/desktop"
 	"wanctl/internal/protocol"
 )
 
@@ -173,17 +172,20 @@ func TestSessionZeroLegacyScreenshotUsesHelper(t *testing.T) {
 	if err := jpeg.Encode(&encoded, img, nil); err != nil {
 		t.Fatal(err)
 	}
+	type ctxKey struct{}
 	calls := 0
-	helper := func(ctx context.Context, job desktop.Job) (protocol.DesktopResult, []byte, error) {
+	helper := func(ctx context.Context, action string, req protocol.DesktopRequest) (protocol.DesktopResult, []byte, error) {
 		calls++
-		if job.Action != "screenshot" || job.Reference != nil || len(job.Request.Actions) != 0 {
-			t.Fatalf("unexpected job: %+v", job)
+		if action != "screenshot" || len(req.Actions) != 0 {
+			t.Fatalf("unexpected capture request: action=%q req=%+v", action, req)
 		}
-		desktop.RecordSession(ctx, 9)
+		if obs, ok := ctx.Value(ctxKey{}).(func(uint32)); ok {
+			obs(9)
+		}
 		return protocol.DesktopResult{Status: "completed", Snapshot: &protocol.DesktopSnapshot{Session: 9}}, encoded.Bytes(), nil
 	}
 	var recorded uint32
-	ctx := desktop.WithSessionObserver(context.Background(), func(id uint32) { recorded = id })
+	ctx := context.WithValue(context.Background(), ctxKey{}, func(id uint32) { recorded = id })
 	data, err := captureScreenUsing(ctx, func() (bool, error) { return true, nil }, helper, func(context.Context) ([]byte, error) {
 		t.Fatal("session 0 used the blank PowerShell capture")
 		return nil, nil
@@ -199,7 +201,7 @@ func TestSessionZeroLegacyScreenshotUsesHelper(t *testing.T) {
 
 func TestLegacyDesktopSessionCaptureUnchanged(t *testing.T) {
 	original := []byte("original PNG bytes")
-	data, err := captureScreenUsing(context.Background(), func() (bool, error) { return false, nil }, func(context.Context, desktop.Job) (protocol.DesktopResult, []byte, error) {
+	data, err := captureScreenUsing(context.Background(), func() (bool, error) { return false, nil }, func(context.Context, string, protocol.DesktopRequest) (protocol.DesktopResult, []byte, error) {
 		t.Fatal("desktop-session legacy capture was rerouted")
 		return protocol.DesktopResult{}, nil, nil
 	}, func(context.Context) ([]byte, error) { return original, nil })
@@ -210,7 +212,7 @@ func TestLegacyDesktopSessionCaptureUnchanged(t *testing.T) {
 
 func TestSessionZeroLegacyScreenshotPreservesRefusal(t *testing.T) {
 	for _, cause := range []string{"desktop unavailable: no signed-in user at the active console", "desktop unavailable: screen locked or secure desktop active"} {
-		data, err := captureScreenUsing(context.Background(), func() (bool, error) { return true, nil }, func(context.Context, desktop.Job) (protocol.DesktopResult, []byte, error) {
+		data, err := captureScreenUsing(context.Background(), func() (bool, error) { return true, nil }, func(context.Context, string, protocol.DesktopRequest) (protocol.DesktopResult, []byte, error) {
 			return protocol.DesktopResult{Status: "rejected", Error: cause}, nil, nil
 		}, func(context.Context) ([]byte, error) { t.Fatal("fell back to blank screen"); return nil, nil })
 		if len(data) != 0 || err == nil || !strings.Contains(err.Error(), cause) {

@@ -10,8 +10,6 @@ import (
 	"net"
 	"strings"
 
-	"wanctl/internal/desktop"
-	"wanctl/internal/opencu"
 	"wanctl/internal/protocol"
 	"wanctl/internal/wsconn"
 )
@@ -31,7 +29,7 @@ type DesktopStateUnknownError struct {
 
 func (e *DesktopStateUnknownError) Error() string {
 	if e.OpenCU {
-		return opencu.ErrUnknown.Error()
+		return protocol.ErrOpenCUUnknown.Error()
 	}
 	return "state unknown: desktop input may be partially completed; do not replay; ask the user before acting again"
 }
@@ -48,7 +46,7 @@ func (c *Client) desktopCall(ctx context.Context, target, action, via string, re
 }
 
 func desktopCallWithDial(ctx context.Context, target, action, via string, req protocol.DesktopRequest, dial func(context.Context) (net.Conn, error)) (*DesktopResponse, error) {
-	if err := desktop.Validate(action, &req); err != nil {
+	if err := protocol.DesktopValidate(action, &req); err != nil {
 		return nil, err
 	}
 	conn, err := dial(ctx)
@@ -57,11 +55,11 @@ func desktopCallWithDial(ctx context.Context, target, action, via string, req pr
 	}
 	defer conn.Close()
 	defer wsconn.CloseOnCancel(ctx, conn)()
-	res, err := desktopOver(conn, protocol.Message{Kind: protocol.KindDesktop, Action: action, RequestID: desktop.NewID(), Desktop: &req})
+	res, err := desktopOver(conn, protocol.Message{Kind: protocol.KindDesktop, Action: action, RequestID: protocol.DesktopNewID(), Desktop: &req})
 	if action != "screenshot" {
 		return res, err
 	}
-	if errors.Is(err, desktop.ErrWindowsOnly) {
+	if errors.Is(err, protocol.ErrDesktopWindowsOnly) {
 		if req.Region != nil {
 			return nil, errors.New("region screenshots require the new Windows desktop agent")
 		}
@@ -116,11 +114,11 @@ func desktopOver(rw io.ReadWriter, req protocol.Message) (*DesktopResponse, erro
 			return nil, &UnsupportedError{Kind: protocol.KindDesktop}
 		}
 		if m.Reason == protocol.DesktopWindowsOnly {
-			return nil, desktop.ErrWindowsOnly
+			return nil, protocol.ErrDesktopWindowsOnly
 		}
 		return nil, errors.New(m.Reason)
 	}
-	header, data, err := desktop.ReadResultBody(rw, m)
+	header, data, err := protocol.ReadDesktopResultBody(rw, m)
 	res := &DesktopResponse{Result: header, Image: data}
 	if err != nil {
 		return res, unknown(err)
