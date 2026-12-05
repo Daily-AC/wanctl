@@ -1152,6 +1152,13 @@ func (c *conn) Close() error {
 	// The last writes must land before the close, or the relay would end the
 	// session with the tail of the stream still in flight.
 	c.upWG.Wait()
+	if c.uploadErr() != nil {
+		// An earlier upload failed, so sending tail behind a sequence gap can
+		// make /h/close reject the upload (503) and skip freeing our side's
+		// queue; close cleanly without tail so the relay releases the session.
+		tail = nil
+		tailSeq = 0
+	}
 	var closeBody io.Reader = http.NoBody
 	if len(tail) > 0 {
 		closeBody = bytes.NewReader(tail)

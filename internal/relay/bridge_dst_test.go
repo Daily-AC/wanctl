@@ -26,6 +26,8 @@ import (
 	"wanctl/internal/httpstream"
 	"wanctl/internal/sessionauth"
 	"wanctl/internal/wsconn"
+
+	"github.com/coder/websocket"
 )
 
 func waitBridgeCond(t *testing.T, timeout time.Duration, cond func() bool, what string) {
@@ -915,10 +917,11 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 			return r.hagents["alice/drop-http"] != nil
 		}, "drop-http registration")
 
-		wsClient, _, err := wsconn.DialWith(context.Background(), wsBase+"/dial?target=alice/drop-http", admission.Header("tok-alice"), srv.Client())
+		rawWSClient, _, err := websocket.Dial(context.Background(), wsBase+"/dial?target=alice/drop-http", &websocket.DialOptions{HTTPHeader: admission.Header("tok-alice"), HTTPClient: srv.Client()})
 		if err != nil {
 			t.Fatalf("WS dial drop-http: %v", err)
 		}
+		wsClient := wsconn.FromAccepted(context.Background(), rawWSClient)
 		var sid string
 		select {
 		case open := <-pollCh:
@@ -941,7 +944,11 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 
 		payload := bridgeDeterministicPayload(777, 2500<<10)
 		var wg sync.WaitGroup
-		wg.Add(3)
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(io.Discard, wsClient)
+		}()
 		go func() {
 			defer wg.Done()
 			_ = bridgeWriteUneven(wsClient, payload, 11)
@@ -975,6 +982,7 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 		}
 
 		// Abruptly sever the WS leg while slabs are in flight in both directions.
+		_ = rawWSClient.CloseNow()
 		_ = wsClient.Close()
 		_ = agentConn.Close()
 		wg.Wait()
@@ -1003,15 +1011,19 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 		ctrl := bridgeRegisterWSAgent(t, r, srv, wsBase, "tok-alice", "drop-ws")
 		defer ctrl.Close()
 
-		agentCh := make(chan net.Conn, 1)
+		type wsDialed struct {
+			raw *websocket.Conn
+			nc  net.Conn
+		}
+		agentCh := make(chan wsDialed, 1)
 		go func() {
 			var open sessionauth.Open
 			if json.NewDecoder(bufio.NewReader(ctrl)).Decode(&open) != nil {
 				return
 			}
-			nc, _, err := wsconn.DialWith(context.Background(), wsBase+open.URL, admission.Header("tok-alice"), srv.Client())
+			raw, _, err := websocket.Dial(context.Background(), wsBase+open.URL, &websocket.DialOptions{HTTPHeader: admission.Header("tok-alice"), HTTPClient: srv.Client()})
 			if err == nil {
-				agentCh <- nc
+				agentCh <- wsDialed{raw: raw, nc: wsconn.FromAccepted(context.Background(), raw)}
 			}
 		}()
 
@@ -1035,9 +1047,11 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 		dialResp.Body.Close()
 		sid := dialOut.Session
 
+		var rawWSAgent *websocket.Conn
 		var wsAgent net.Conn
 		select {
-		case wsAgent = <-agentCh:
+		case d := <-agentCh:
+			rawWSAgent, wsAgent = d.raw, d.nc
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for drop-ws agent connect")
 		}
@@ -1059,7 +1073,11 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 		payload := bridgeDeterministicPayload(888, 2500<<10)
 		var wg sync.WaitGroup
 		firstRead := make(chan struct{})
-		wg.Add(3)
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(io.Discard, wsAgent)
+		}()
 		go func() {
 			defer wg.Done()
 			_ = bridgeWriteUneven(clientConn, payload, 21)
@@ -1104,6 +1122,7 @@ func runDSTBridgeAbruptDisconnect(t *testing.T) {
 			t.Fatal("never observed initial bytes before abrupt WS agent close")
 		}
 
+		_ = rawWSAgent.CloseNow()
 		_ = wsAgent.Close()
 		_ = clientConn.Close()
 		wg.Wait()
