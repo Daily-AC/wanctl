@@ -88,41 +88,17 @@ type pendingPair struct {
 	expires time.Time     // TTL for retroactive approval (URL flow)
 }
 
-// pairTTL bounds how long an undecided pairing request lives in memory waiting
-// for a user to click the URL the AI surfaced, and how long an approval waits
-// for its controller to come back and collect it.
-const pairTTL = 5 * time.Minute
-
-// maxPendingPairs bounds how many unknown controllers can wait for the owner at
-// once. Each is an entry held in memory and, when new, a notification to the
-// owner, and a fresh key costs whoever dials nothing: without a bound, anyone
-// able to reach the device could grow both without limit. Past it, new
-// fingerprints are refused until requests are decided or expire. The ones
-// already waiting are kept, so a flood cannot push a genuine request out of the
-// owner's view.
-const maxPendingPairs = 16
-
-// pairNotifyWindow limits pairing notifications: within it, at most one per
-// fingerprint and at most maxPendingPairs in all. The portal still shows every
-// waiting request; only the push to the owner is held back.
-const pairNotifyWindow = 30 * time.Minute
-
-// ErrTooManyPairings is the answer to a new controller while maxPendingPairs
-// requests are already waiting.
-var ErrTooManyPairings = errors.New("too many pairing requests are already waiting for the device owner; try again later")
-
-// DefaultTimeout is how long an approval waits for a front-end decision when
-// nothing has raised it. It suits a human already looking at a screen.
-const DefaultTimeout = 60 * time.Second
-
-// MinTimeout and MaxTimeout bound what a front-end may ask for. A push
-// notification to a phone — unlock, read, decide — routinely outlives
-// DefaultTimeout, so the wait is adjustable; but it is also how long a
-// controller's exec appears to hang, so it cannot be unbounded.
 const (
-	MinTimeout = 10 * time.Second
-	MaxTimeout = 10 * time.Minute
+	pairTTL          = 5 * time.Minute  // undecided pairing and uncollected approval TTL
+	maxPendingPairs  = 16               // cap waiting fingerprints to prevent memory/notify flood
+	pairNotifyWindow = 30 * time.Minute // per-fingerprint & global pairing push rate window
+	DefaultTimeout   = 60 * time.Second
+	MinTimeout       = 10 * time.Second
+	MaxTimeout       = 10 * time.Minute
 )
+
+// ErrTooManyPairings is returned when maxPendingPairs requests are already waiting.
+var ErrTooManyPairings = errors.New("too many pairing requests are already waiting for the device owner; try again later")
 
 // Service is the queue-backed console + approver.
 type Service struct {
@@ -150,21 +126,12 @@ func (s *Service) SetAfter(fn func(time.Duration) <-chan time.Time) {
 	s.mu.Unlock()
 }
 
-// SetTimeout changes how long Ask and AskPair wait for a decision, and returns
-// the value that actually took effect. Zero restores DefaultTimeout; anything
-// else is clamped into [MinTimeout, MaxTimeout] rather than rejected, so a
-// front-end cannot make a device wait forever and cannot accidentally make the
-// window uselessly short either.
+// SetTimeout updates and returns the approval wait (0 -> DefaultTimeout, clamped to [MinTimeout, MaxTimeout]).
 func (s *Service) SetTimeout(d time.Duration) time.Duration {
 	if d == 0 {
 		d = DefaultTimeout
 	}
-	if d < MinTimeout {
-		d = MinTimeout
-	}
-	if d > MaxTimeout {
-		d = MaxTimeout
-	}
+	d = min(max(d, MinTimeout), MaxTimeout)
 	s.mu.Lock()
 	s.timeout = d
 	s.mu.Unlock()
@@ -211,28 +178,10 @@ func New(engine *policy.Engine, log *eventlog.Logger, info Info) *Service {
 	}
 }
 
-// AskPair registers (or refreshes) a pending pair entry for an unknown
-// controller and asks any subscribed front-end (the portal web console) to
-// decide. Behavior matrix:
-//
-//   - already decided (e.g. user clicked the URL minutes ago)   → return p.trust
-//   - subs > 0 and undecided  → block up to s.timeout for a live decision;
-//     on timeout return false but LEAVE the entry intact (pairTTL) so the
-//     user can still click the URL later.
-//   - subs == 0 and undecided → return false immediately (fast-fail the dial)
-//     but LEAVE the entry intact so the user can approve retroactively.
-//
-// This decouples controller-dial timing from portal-tab timing: the AI gets a
-// reject + URL right away, the user clicks it whenever, the next dial finds the
-// fp already trusted and goes through.
-//
-// An approval is collected once. The dial that receives it is the one the
-// agent records in its trust store; keeping the verdict around afterwards
-// would answer "trusted" to that key again later — after the owner revoked it,
-// with nobody asked.
-//
-// A new fingerprint while maxPendingPairs requests are already waiting gets
-// ErrTooManyPairings and no entry.
+// AskPair registers (or refreshes) a pending pairing for fp. Collected verdicts
+// are single-use (deleted on read so a revoked key cannot replay an approval);
+// undecided entries stay alive for pairTTL to allow retroactive portal approval.
+// Returns ErrTooManyPairings when maxPendingPairs requests are already waiting.
 func (s *Service) AskPair(fp, name, label string) (bool, error) {
 	return s.askPair(fp, name, label, true)
 }
@@ -449,12 +398,7 @@ func (s *Service) Ask(req policy.Request) policy.Decision {
 	}
 }
 
-// State returns a snapshot for a front-end.
-//
-// It prunes first. Until it did, pairTTL only ever elapsed for a controller that
-// dialled again — askPair was the sole pruner — so a request nobody retried
-// stayed in this snapshot forever. The portal kept drawing a card the device
-// would no longer honour, and pressing it read as a dead button (issue #79).
+// State returns a snapshot for a front-end, pruning expired pairs first (#79).
 func (s *Service) State() State {
 	s.mu.Lock()
 	s.pruneExpiredPairsLocked()
@@ -491,21 +435,7 @@ func (s *Service) Decide(id, verdict string) bool {
 	if p == nil {
 		return false
 	}
-	var d policy.Decision
-	switch verdict {
-	case "y", "yes":
-		d = policy.Decision{Allow: true}
-	case "a":
-		if p.view.Kind == string(policy.KindLogs) {
-			d = policy.Decision{Allow: true}
-		} else {
-			d = policy.Decision{Allow: true, Remember: true, Scope: policy.ScopeDir}
-		}
-	case "g":
-		d = policy.Decision{Allow: true, Remember: true, Scope: policy.ScopeGlobal}
-	default:
-		d = policy.Decision{Allow: false}
-	}
+	d := policy.ParseVerdict(verdict, policy.Kind(p.view.Kind))
 	select {
 	case p.decided <- d:
 	default:

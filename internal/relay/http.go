@@ -3,7 +3,6 @@ package relay
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -149,7 +148,7 @@ func (q *sideQueue) pushRingLocked(c dataChunk) {
 	}
 	q.ring[idx] = c
 	q.rlen++
-	q.ch <- c.data // never waits: the reservation holds this chunk's slot
+	q.ch <- c.Data // never waits: the reservation holds this chunk's slot
 	select {
 	case q.notify <- struct{}{}:
 	default:
@@ -182,18 +181,8 @@ func (q *sideQueue) attach(pool *residency, ns string) {
 	}
 }
 
-// maxSeqAhead bounds how far past the next expected write a sequenced /h/up may
-// be. A writer keeps eight in flight, but when one of them is retried, or just
-// slow to get one of the writer's connections, the writer goes on posting the
-// ones after it — dozens on a fast link — and each is held here until the gap
-// fills. A write past the window is sent back to be tried again later (see
-// acceptUpload). One inside it has to be admissible before the gap fills, or it
-// would wait for room on one of the writer's connections, and with four of
-// them waiting the write that fills the gap has no connection left to go out
-// on. So the window is what one direction's budget holds in the largest
-// writes, less the room kept for the missing write and one more to spare; a
-// namespace's share has the same room left with the session's other direction
-// full. seqWindowLocked works it out for a direction's actual budget.
+// maxSeqAhead bounds how far past nextSeq a sequenced /h/up may sit in seqHeld,
+// reserving room for the missing write plus one spare so gap-fillers never deadlock.
 const maxSeqAhead = uint64(maxResidentPerDirection/maxUploadBytes - 2)
 
 // seqWindowLocked is maxSeqAhead for this direction's budget. Caller holds
@@ -373,15 +362,15 @@ func (q *sideQueue) enqueueLocked(c dataChunk, reserved int64) error {
 	select {
 	case <-q.done:
 		q.keepLocked(reserved, 0)
-		c.release()
+		c.Release()
 		return errQueueClosed
 	default:
 	}
-	q.keepLocked(reserved, int64(len(c.data)))
-	if len(c.data) > 0 {
+	q.keepLocked(reserved, int64(len(c.Data)))
+	if len(c.Data) > 0 {
 		q.pushRingLocked(c)
 	} else {
-		c.release()
+		c.Release()
 	}
 	return nil
 }
@@ -399,19 +388,19 @@ func (q *sideQueue) commitSeq(seq uint64, c dataChunk, reserved int64) error {
 	select {
 	case <-q.done:
 		q.keepLocked(reserved, 0)
-		c.release()
+		c.Release()
 		return errQueueClosed
 	default:
 	}
 	if _, held := q.seqHeld[seq]; held || seq < q.seqNext {
 		q.keepLocked(reserved, 0)
-		c.release()
+		c.Release()
 		return nil
 	}
 	if seq > q.seqNext {
-		q.keepLocked(reserved, int64(len(c.data)))
-		if len(c.data) == 0 {
-			c.release()
+		q.keepLocked(reserved, int64(len(c.Data)))
+		if len(c.Data) == 0 {
+			c.Release()
 		}
 		if q.seqHeld == nil {
 			q.seqHeld = map[uint64]dataChunk{}
@@ -429,10 +418,10 @@ func (q *sideQueue) commitSeq(seq uint64, c dataChunk, reserved int64) error {
 			break
 		}
 		delete(q.seqHeld, q.seqNext)
-		if len(next.data) > 0 {
+		if len(next.Data) > 0 {
 			q.pushRingLocked(next) // its slot has been held since it was admitted
 		} else {
-			next.release()
+			next.Release()
 		}
 	}
 	// A write that waited for room as out of order may be the next one now,
@@ -452,7 +441,7 @@ func (q *sideQueue) pushSeq(seq uint64, b []byte) bool {
 	case err != nil:
 		return false
 	}
-	return q.commitSeq(seq, dataChunk{data: bytes.Clone(b)}, n) == nil
+	return q.commitSeq(seq, dataChunk{Data: bytes.Clone(b)}, n) == nil
 }
 
 // push enqueues a copy of b, waiting for room, or reports false once the queue
@@ -462,7 +451,7 @@ func (q *sideQueue) push(b []byte) bool {
 	if q.reserve(context.Background(), n) != nil {
 		return false
 	}
-	return q.enqueue(dataChunk{data: bytes.Clone(b)}, n) == nil
+	return q.enqueue(dataChunk{Data: bytes.Clone(b)}, n) == nil
 }
 
 func (q *sideQueue) close() {
@@ -488,7 +477,7 @@ func (q *sideQueue) free() {
 	}
 	for q.rlen > 0 {
 		c := q.popRingLocked()
-		c.release()
+		c.Release()
 	}
 	q.ring = nil
 	q.rhead = 0
@@ -500,14 +489,14 @@ func (q *sideQueue) free() {
 		}
 	}
 	for k, c := range q.seqHeld {
-		c.release()
+		c.Release()
 		delete(q.seqHeld, k)
 	}
 	q.seqHeld = nil
-	q.head.release()
+	q.head.Release()
 	q.unacked = nil
 	for k, b := range q.assigned {
-		b.releaseAll()
+		b.ReleaseAll()
 		delete(q.assigned, k)
 	}
 	q.assigned = nil
@@ -551,7 +540,7 @@ func (q *sideQueue) settled() bool {
 	}
 	q.ackMu.Lock()
 	defer q.ackMu.Unlock()
-	return !q.inflight && len(q.assigned) == 0 && len(q.head.data) == 0 && q.rlen == 0 && len(q.ch) == 0
+	return !q.inflight && len(q.assigned) == 0 && len(q.head.Data) == 0 && q.rlen == 0 && len(q.ch) == 0
 }
 
 // undelivered reports whether a poll is taking bytes out of this direction
@@ -602,7 +591,7 @@ func (q *sideQueue) take(ctx context.Context, ack uint64, timeout time.Duration)
 // maxDrainLimit.
 func (q *sideQueue) takeUpTo(ctx context.Context, ack uint64, timeout time.Duration, limit int) (data []byte, seq uint64, closed, ok bool) {
 	batch, seq, closed, ok := q.takeBatchUpTo(ctx, ack, timeout, limit)
-	return batch.flatten(), seq, closed, ok
+	return batch.Flatten(), seq, closed, ok
 }
 
 // takeBatchUpTo is the zero-copy scatter-gather form of takeUpTo. The returned
@@ -619,7 +608,7 @@ func (q *sideQueue) takeBatchUpTo(ctx context.Context, ack uint64, timeout time.
 	q.dropAcked(ack)
 	for k := ack + 1; k <= q.seq; k++ {
 		if b, exists := q.assigned[k]; exists {
-			b.retainAll()
+			b.RetainAll()
 			q.ackMu.Unlock()
 			return b, k, false, true
 		}
@@ -627,19 +616,19 @@ func (q *sideQueue) takeBatchUpTo(ctx context.Context, ack uint64, timeout time.
 	q.ackMu.Unlock()
 
 	batch, closed = q.drainUpTo(ctx, timeout, limit)
-	if batch.total == 0 {
+	if batch.Total == 0 {
 		return chunkBatch{}, 0, closed, true
 	}
 	q.ackMu.Lock()
 	if q.freed {
 		q.ackMu.Unlock()
-		batch.releaseAll()
+		batch.ReleaseAll()
 		return chunkBatch{}, 0, true, true
 	}
 	q.seq++
 	seq = q.seq
 	q.assign(seq, batch)
-	batch.retainAll()
+	batch.RetainAll()
 	q.ackMu.Unlock()
 	return batch, seq, false, true
 }
@@ -654,11 +643,11 @@ func (q *sideQueue) dropAcked(ack uint64) {
 	for k, b := range q.assigned {
 		if k <= ack {
 			delete(q.assigned, k)
-			gone += int64(b.total)
-			b.releaseAll()
+			gone += int64(b.Total)
+			b.ReleaseAll()
 		} else if k < first {
 			first = k
-			q.unacked = b.firstData()
+			q.unacked = b.FirstData()
 		}
 	}
 	q.releaseLocked(gone, 0)
@@ -670,7 +659,7 @@ func (q *sideQueue) assign(seq uint64, batch chunkBatch) {
 	}
 	q.assigned[seq] = batch
 	if q.unacked == nil {
-		q.unacked = batch.firstData()
+		q.unacked = batch.FirstData()
 	}
 	if q.changed != nil {
 		close(q.changed)
@@ -683,7 +672,7 @@ func (q *sideQueue) assign(seq uint64, batch chunkBatch) {
 // assignment stream. Replays bypass turn entirely.
 func (q *sideQueue) takeWindow(ctx context.Context, ack, want uint64, timeout time.Duration, limit int) (data []byte, seq uint64, closed, ok bool) {
 	batch, seq, closed, ok := q.takeWindowBatch(ctx, ack, want, timeout, limit)
-	return batch.flatten(), seq, closed, ok
+	return batch.Flatten(), seq, closed, ok
 }
 
 // takeWindowBatch is the zero-copy scatter-gather form of takeWindow. The
@@ -710,7 +699,7 @@ func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeo
 		q.ackMu.Lock()
 		q.dropAcked(ack)
 		if b, exists := q.assigned[want]; exists {
-			b.retainAll()
+			b.RetainAll()
 			q.ackMu.Unlock()
 			return b, want, false, true
 		}
@@ -754,22 +743,22 @@ func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeo
 		}
 		batch, closed = q.drainUpTo(drainCtx, timeout, limit)
 		q.ackMu.Lock()
-		if batch.total > 0 {
+		if batch.Total > 0 {
 			if q.freed {
 				q.inflight = false
 				q.ackMu.Unlock()
 				q.release()
-				batch.releaseAll()
+				batch.ReleaseAll()
 				return chunkBatch{}, 0, true, true
 			}
 			q.seq = want
 			q.assign(want, batch)
-			batch.retainAll()
+			batch.RetainAll()
 		}
 		q.inflight = false
 		q.ackMu.Unlock()
 		q.release()
-		if batch.total == 0 {
+		if batch.Total == 0 {
 			return chunkBatch{}, 0, closed, true
 		}
 		return batch, want, false, true
@@ -782,7 +771,7 @@ func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeo
 // so two readers never drain the same direction at once.
 func (q *sideQueue) pollDrain(ctx context.Context, timeout time.Duration) (data []byte, closed, ok bool) {
 	batch, closed, ok := q.pollDrainBatch(ctx, timeout)
-	return batch.flatten(), closed, ok
+	return batch.Flatten(), closed, ok
 }
 
 // pollDrainBatch is the zero-copy scatter-gather form of pollDrain. The
@@ -798,48 +787,25 @@ func (q *sideQueue) pollDrainBatch(ctx context.Context, timeout time.Duration) (
 	// Nothing will be re-sent to this reader, so the bytes leave the relay as
 	// soon as they are taken.
 	q.ackMu.Lock()
-	q.releaseLocked(int64(batch.total), 0)
+	q.releaseLocked(int64(batch.Total), 0)
 	q.ackMu.Unlock()
 	return batch, closed, true
 }
 
-// maxDrainBytes is a hard cap on how much one drain coalesces into a single
-// down-poll response. Uncapped, a reader that fell behind is handed everything
-// the writer queued meanwhile — megabytes in one response — and on issue #57's
-// 60 KB/s link a response that large could not finish downloading inside the
-// client's request bound, so it was cut in half and the TLS stream lost a chunk
-// out of its middle.
-//
-// The size is chosen against that link. 2 MiB at 60 KB/s takes about 34 s to
-// download, and the client bounds one request at 5 minutes, so a full response
-// finishes in roughly a ninth of its budget even after the 20 s the poll may
-// have parked on the relay first. Larger buys nothing there and only makes the
-// re-send after a truncated body more expensive; smaller costs throughput
-// everywhere else, because serial polling cannot carry more than maxDrainBytes
-// per round trip (2 MiB / 100 ms RTT = 20 MiB/s, against 256 KiB / 100 ms RTT
-// = 2.5 MiB/s).
-//
-// It bounds the response because a chunk that would overshoot is split and its
-// tail served first next time, not appended whole. Chunks are bounded by
-// limits.RelayHTTPUploadBytes on the /h/up path but not on the in-process
-// bridge, which is why the split has to exist at all. What one direction holds
-// in all is bounded by maxResidentPerDirection.
-const maxDrainBytes = 2 << 20
-
-// maxDrainLimit bounds what a reader may ask one chunk to carry (DownMaxParam).
-// A reader that downloads a full chunk quickly asks for more, because each
-// poll costs a round trip and each response starts on a fresh HTTP stream: on
-// the relay's CDN path, from a mainland home line, 2 MiB responses moved a
-// median 0.6 MB/s and 16 MiB responses 4.2 MB/s (2026-09-23). A reader on a
-// slow link never grows its chunk, so issue #57's link keeps 2 MiB.
-const maxDrainLimit = 16 << 20
+const (
+	// maxDrainBytes is the default per-poll coalescing cap (overshooting chunks are
+	// split into q.head); bounded so slow links finish within client timeouts (#57).
+	maxDrainBytes = 2 << 20
+	// maxDrainLimit caps adaptive DownMaxParam requests on fast CDN paths.
+	maxDrainLimit = 16 << 20
+)
 
 // drain returns bytes available within timeout, coalescing queued chunks up to
 // maxDrainBytes. closed is true only when the queue is closed and no more bytes
 // remain. Callers hold the queue's turn.
 func (q *sideQueue) drain(ctx context.Context, timeout time.Duration) (data []byte, closed bool) {
 	batch, closed := q.drainUpTo(ctx, timeout, maxDrainBytes)
-	return batch.flatten(), closed
+	return batch.Flatten(), closed
 }
 
 // drainAvailableLocked collects already-queued chunks (head first, then ring)
@@ -850,19 +816,19 @@ func (q *sideQueue) drainAvailableLocked(limit int) chunkBatch {
 	var batch chunkBatch
 	taken := 0
 	appendCapped := func(c dataChunk) {
-		if room := limit - batch.total; len(c.data) > room {
-			c.slab.retain()
-			q.head = dataChunk{data: c.data[room:], slab: c.slab}
-			c.data = c.data[:room:room]
+		if room := limit - batch.Total; len(c.Data) > room {
+			c.Slab.Retain()
+			q.head = dataChunk{Data: c.Data[room:], Slab: c.Slab}
+			c.Data = c.Data[:room:room]
 		}
-		batch.add(c)
+		batch.Add(c)
 	}
-	if len(q.head.data) > 0 {
+	if len(q.head.Data) > 0 {
 		head := q.head
 		q.head = dataChunk{}
 		appendCapped(head)
 	}
-	for batch.total < limit && q.rlen > 0 {
+	for batch.Total < limit && q.rlen > 0 {
 		c := q.popRingLocked()
 		taken++
 		appendCapped(c)
@@ -880,7 +846,7 @@ func (q *sideQueue) drainUpTo(ctx context.Context, timeout time.Duration, limit 
 		return chunkBatch{}, false
 	}
 	q.ackMu.Lock()
-	if batch := q.drainAvailableLocked(limit); batch.total > 0 {
+	if batch := q.drainAvailableLocked(limit); batch.Total > 0 {
 		q.ackMu.Unlock()
 		return batch, false
 	}
@@ -907,7 +873,7 @@ func (q *sideQueue) drainUpTo(ctx context.Context, timeout time.Duration, limit 
 		select {
 		case <-q.notify:
 			q.ackMu.Lock()
-			if batch := q.drainAvailableLocked(limit); batch.total > 0 {
+			if batch := q.drainAvailableLocked(limit); batch.Total > 0 {
 				q.ackMu.Unlock()
 				return batch, false
 			}
@@ -926,7 +892,7 @@ func (q *sideQueue) drainUpTo(ctx context.Context, timeout time.Duration, limit 
 			q.ackMu.Lock()
 			batch := q.drainAvailableLocked(limit)
 			q.ackMu.Unlock()
-			if batch.total > 0 {
+			if batch.Total > 0 {
 				return batch, false
 			}
 			return chunkBatch{}, true
@@ -995,37 +961,13 @@ func (s *httpSession) free() {
 }
 
 const (
-	httpAgentTTL = 40 * time.Second
-	// httpAgentsPerNS bounds how many distinct device names one namespace may
-	// hold in the HTTP registry at once. Without it a single token could poll
-	// /h/poll?device=<unique> in a loop and grow the registry without bound —
-	// one client took the relay from 21 MB to 700 MB in a local run (audit
-	// 2026-08-28, SEC-A-01). Real namespaces have a handful of devices; this
-	// only stops the flood, and only new names past the cap (existing devices
-	// keep polling).
-	httpAgentsPerNS = 256
-	// httpSessionsPerNS bounds the HTTP sessions one namespace has dialed
-	// and the relay still holds. Each holds memory beyond the bytes it
-	// carries, and a session stays registered until both ends have closed it
-	// or the sweeper retires it, so without a count one account could open
-	// sessions until the relay-wide limit below was all its own. A person or
-	// an AI working through the CLI or MCP has a handful open at once.
-	httpSessionsPerNS = 64
-	// httpSessionsTotal bounds every HTTP session the relay holds, the
-	// portal's included (see Relay.maxSessions).
-	httpSessionsTotal = 4096
-	// httpSessionIdle reaps a session neither party has polled for this long.
-	// A live session is polled at least every downPollWait (20s); an abandoned
-	// one is not, so 3× is comfortably clear of a slow but live command.
-	httpSessionIdle = 3 * downPollWait
-	downPollWait    = 20 * time.Second
-	// unackedRetention is how long a session holding an unacknowledged chunk
-	// survives without a request. The relay can finish writing a chunk long
-	// before its reader has it: proxies buffer what it wrote, and a reader on
-	// a shaped link (20-60 KB/s over TLS on TCP) can take minutes to download
-	// a large chunk and poll again. Reaping at httpSessionIdle would delete
-	// bytes it is still receiving.
-	unackedRetention = 10 * time.Minute
+	httpAgentTTL      = 40 * time.Second
+	httpAgentsPerNS   = 256              // caps distinct HTTP agent names per namespace (SEC-A-01)
+	httpSessionsPerNS = 64               // caps live HTTP sessions per dialing namespace
+	httpSessionsTotal = 4096             // global HTTP session cap (see Relay.maxSessions)
+	httpSessionIdle   = 3 * downPollWait // idle session reap threshold
+	downPollWait      = 20 * time.Second
+	unackedRetention  = 10 * time.Minute // grace period for slow links draining an unacked chunk
 )
 
 func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
@@ -1446,12 +1388,12 @@ func readUpload(w http.ResponseWriter, req *http.Request, n int64) (dataChunk, e
 	}
 	if req.ContentLength > 0 && req.ContentLength <= n {
 		slab := getUploadSlab(int(req.ContentLength))
-		buf := slab.buf[:req.ContentLength:req.ContentLength]
+		buf := slab.Buf[:req.ContentLength:req.ContentLength]
 		if _, err := io.ReadFull(req.Body, buf); err != nil {
-			slab.release()
+			slab.Release()
 			return dataChunk{}, err
 		}
-		return dataChunk{data: buf, slab: slab}, nil
+		return dataChunk{Data: buf, Slab: slab}, nil
 	}
 	r := http.MaxBytesReader(w, req.Body, n)
 	body, err := io.ReadAll(r)
@@ -1461,7 +1403,7 @@ func readUpload(w http.ResponseWriter, req *http.Request, n int64) (dataChunk, e
 	if cap(body) > len(body)+len(body)/8 {
 		body = bytes.Clone(body)
 	}
-	return dataChunk{data: body}, nil
+	return dataChunk{Data: body}, nil
 }
 
 func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
@@ -1505,7 +1447,7 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 		closed bool
 		served bool
 	)
-	defer func() { batch.releaseAll() }()
+	defer func() { batch.ReleaseAll() }()
 	wantParam, hasWant := queryParam(rawQuery, httpconn.DownWantParam)
 	if ackParam, _ := queryParam(rawQuery, httpconn.DownAckParam); ackParam != "" {
 		ack, err := strconv.ParseUint(ackParam, 10, 64)
@@ -1537,7 +1479,7 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 	// Allow downPoll's carrier-failure retry to reconnect before treating an
 	// abandoned idle poll as a disconnected controller. Data-bearing retries
 	// and deliberate numbered-prefetch cancellation keep their existing paths.
-	if req.Context().Err() != nil && batch.total == 0 && clientPoll != 0 && !hasWant {
+	if req.Context().Err() != nil && batch.Total == 0 && clientPoll != 0 && !hasWant {
 		r.controllerPollCancelled(sid, s, clientPoll)
 		return
 	}
@@ -1550,11 +1492,11 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "session closed", http.StatusGone)
 		return
 	}
-	if closed && batch.total == 0 {
+	if closed && batch.Total == 0 {
 		r.writeSessionClosed(w, s)
 		return
 	}
-	if batch.total == 0 {
+	if batch.Total == 0 {
 		w.WriteHeader(http.StatusNoContent) // no data this round; client re-polls
 		return
 	}
@@ -1566,9 +1508,9 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 	// Cloudflare edge and tunnel, a 16 MiB response of unknown length slowed
 	// to 0.2 MB/s part way through while the same bytes with a length moved
 	// 2.2-2.9 MB/s (2026-09-23).
-	w.Header().Set("Content-Length", strconv.Itoa(batch.total))
+	w.Header().Set("Content-Length", strconv.Itoa(batch.Total))
 	w.WriteHeader(http.StatusOK)
-	batch.writeTo(w)
+	batch.WriteTo(w)
 	// The reader cannot poll again before it has the chunk, so its idle time
 	// starts once the chunk is written, not when the poll arrived.
 	r.hmu.Lock()
@@ -1643,27 +1585,9 @@ func (r *Relay) handleHClose(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// releaseDrainedSession retires a gracefully closed session once *both*
-// directions have been taken. Reaching the end of one direction says nothing
-// about the other: a controller that has read everything it was sent still
-// leaves the agent holding an unacknowledged chunk and a split tail, and
-// retiring the session on the first EOF would 404 those away — including a
-// chunk a poll has already pulled out of the queue but not yet recorded, which
-// is why settled covers a take in flight and not just the fields it writes.
-//
-// A session torn down any other way (credential revocation, dial failure, the
-// idle sweeper) is already gone from the registry and this is a no-op.
-//
-// Every site that can make the last of those conditions true calls this
-// afterwards — each poll, each read on the in-process bridge, and the close
-// itself, which is what shuts the second queue. One call alone would not do:
-// whoever looks first may look while another reader still has a chunk in hand,
-// and a check that came too early is only harmless if someone checks again.
-//
-// When the far side never comes back to drain its direction, none of them can
-// succeed and the session is retired by the idle sweeper instead: reapHTTP
-// scans every httpAgentTTL and drops a session no one has polled for
-// httpSessionIdle.
+// releaseDrainedSession retires a gracefully closed session once both directions
+// are settled (no queued bytes, split tail, unacked chunk, or in-flight take).
+// Called after every poll, bridge read, and close; abandoned peers are reaped by reapHTTP.
 func (r *Relay) releaseDrainedSession(sid string, s *httpSession) {
 	if !s.toClient.settled() || !s.toAgent.settled() {
 		return
@@ -1757,35 +1681,14 @@ func (r *Relay) startHTTPReaper() {
 }
 
 const (
-	// deviceGoneAfter is how long an HTTP agent may go with no /h/poll in
-	// flight before the relay takes its process for gone. It has to outlast
-	// the longest gap a live agent leaves: an answered poll whose answer is
-	// still crossing the device's link, or never arrives, ends on the agent's
-	// 35 s client timeout, and the next poll goes out 2 s later. At 15 s a
-	// device on a slow link lost every session it held whenever the answer to
-	// its poll queued behind its own transfer (a device serving a pull at
-	// 0.3-0.7 MB/s, 2026-10-13; reproduced with a push at 400 KB/s). It can be
-	// no longer than httpAgentTTL, past which the reaper drops the agent and
-	// its sessions end anyway. A replaced or deregistered agent does not wait
-	// for it: its sessions end on the next scan.
-	deviceGoneAfter = 40 * time.Second
-	deviceGoneScan  = 5 * time.Second
-	// sessionEndDeviceGone is the X-Wanctl-Session-End value for a session
-	// the relay ended because the device's agent went away.
-	sessionEndDeviceGone = "device-gone"
+	// deviceGoneAfter must outlast the agent's 35s poll timeout + 2s backoff while <= httpAgentTTL.
+	deviceGoneAfter      = 40 * time.Second
+	deviceGoneScan       = 5 * time.Second
+	sessionEndDeviceGone = "device-gone" // X-Wanctl-Session-End header value
 )
 
-// endSessionsOfGoneAgents ends the sessions whose HTTP agent process is gone:
-// replaced by another instance (a self-update, or a supervisor restarting a
-// crashed agent), deregistered, dropped from the registry, or silent for
-// deviceGoneAfter (killed, or the machine went off the network).
-//
-// Without it a controller waiting on a command kept polling its side of the
-// session, which is exactly what keeps a session alive, and hung until someone
-// killed it (2026-09-29, a 5090 self-update). The mirror case, a controller
-// that vanished, is reapHTTP's clientSeen check. A session whose device polls
-// on, however long its command or approval takes, is never touched: the check
-// is on the agent's registration poll, not on the session.
+// endSessionsOfGoneAgents ends sessions whose HTTP agent was replaced, deregistered,
+// dropped, or silent on /h/poll for deviceGoneAfter so controllers fail instead of hanging.
 func (r *Relay) endSessionsOfGoneAgents(now time.Time) {
 	var gone []*httpSession
 	r.hmu.Lock()
@@ -1890,9 +1793,4 @@ func (r *Relay) reapHTTP(now time.Time) {
 		}
 	}
 	r.resident.report(now, sessions)
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
 }

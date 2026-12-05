@@ -329,24 +329,11 @@ func openCUHelperMainUsing(in io.Reader, out io.Writer, first Job, checkSession 
 		}
 		if peer != nil {
 			callCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
-			var raw json.RawMessage
 			var err error
-			if job.Request.Discover {
-				raw, err = peer.Discover(callCtx)
-				reply.Discovery = raw
-			} else {
-				raw, err = peer.Call(callCtx, job.Request.Tool, job.Request.Arguments)
-				reply.Result = raw
-			}
+			reply, err = callOpenCUPeer(callCtx, peer, job.Request)
 			stop()
 			if err != nil {
-				var rpc *opencu.RPCError
-				if errors.As(err, &rpc) {
-					reply.RPCError = rpc.Raw
-					reply.Message = rpc.Error()
-				} else {
-					return 1
-				}
+				return 1
 			}
 		}
 		if WriteResult(out, protocol.DesktopResult{OpenCU: &reply}, nil) != nil {
@@ -362,6 +349,23 @@ func openCUHelperMainUsing(in io.Reader, out io.Writer, first Job, checkSession 
 			return 0
 		}
 	}
+}
+
+func callOpenCUPeer(ctx context.Context, peer *opencu.Client, req protocol.DesktopRequest) (protocol.OpenCUResult, error) {
+	var r protocol.OpenCUResult
+	var err error
+	if req.Discover {
+		r.Discovery, err = peer.Discover(ctx)
+	} else {
+		r.Result, err = peer.Call(ctx, req.Tool, req.Arguments)
+	}
+	var rpc *opencu.RPCError
+	if errors.As(err, &rpc) {
+		r.RPCError = rpc.Raw
+		r.Message = rpc.Error()
+		return r, nil
+	}
+	return r, err
 }
 
 // PauseForUpdate drains desktop work and closes idle peers before replacing the

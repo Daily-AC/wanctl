@@ -2,14 +2,14 @@ package relay
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"log"
 	"os"
 	"time"
+
+	"wanctl/internal/relay/pgutil"
+	"wanctl/internal/relay/upstream"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -42,10 +42,7 @@ func OpenPG(dsn string) (*PGStore, error) {
 }
 
 // HashToken returns the canonical stored form of a raw token.
-func HashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
-}
+func HashToken(token string) string { return upstream.HashToken(token) }
 
 // Resolve looks up a non-revoked, non-expired token of an account that is not
 // disabled and returns its namespace.
@@ -64,9 +61,8 @@ func (p *PGStore) Resolve(token string) (string, bool) {
 	return ns, true
 }
 
-// ACLGrant reports a live cross-namespace grant. Nothing stops the same pair
-// from holding two live rows, so the managing one wins: the owner turned
-// management on for this grantee and revoking is how they turn it off.
+// ACLGrant reports a live cross-namespace grant; if two live rows exist for the
+// same pair, the managing row wins.
 func (p *PGStore) ACLGrant(callerNS, targetNS, device string) (Grant, bool) {
 	var manage bool
 	err := p.db.QueryRow(
@@ -94,121 +90,32 @@ func (p *PGStore) Audit(namespace, device, event string) {
 // Close releases the connection pool.
 func (p *PGStore) Close() error { return p.db.Close() }
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-type sqlQuerier interface {
-	Query(query string, args ...any) (*sql.Rows, error)
-	QueryRow(query string, args ...any) *sql.Row
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-type sqlExecer interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
+type (
+	rowScanner = pgutil.RowScanner
+	sqlQuerier = pgutil.SQLQuerier
+	sqlExecer  = pgutil.SQLExecer
+)
 
 func scanRows[T any](q sqlQuerier, scan func(rowScanner) (T, error), query string, args ...any) ([]T, error) {
-	rows, err := q.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	return collectRows(rows, scan)
+	return pgutil.ScanRows(q, scan, query, args...)
 }
-
 func scanRowsContext[T any](ctx context.Context, q sqlQuerier, scan func(rowScanner) (T, error), query string, args ...any) ([]T, error) {
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	return collectRows(rows, scan)
+	return pgutil.ScanRowsContext(ctx, q, scan, query, args...)
 }
-
-func collectRows[T any](rows *sql.Rows, scan func(rowScanner) (T, error)) ([]T, error) {
-	defer rows.Close()
-	out := []T{}
-	for rows.Next() {
-		item, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, rows.Close()
-}
-
-func scanString(r rowScanner) (string, error) {
-	var s string
-	return s, r.Scan(&s)
-}
-
-func (p *PGStore) withTx(fn func(*sql.Tx) error) error {
-	return p.withTxContext(context.Background(), fn)
-}
-
+func scanString(r rowScanner) (string, error)          { return pgutil.ScanString(r) }
+func (p *PGStore) withTx(fn func(*sql.Tx) error) error { return pgutil.WithTx(p.db, fn) }
 func (p *PGStore) withTxContext(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return pgutil.WithTxContext(ctx, p.db, fn)
 }
-
 func withTxValue[T any](p *PGStore, fn func(*sql.Tx) (T, error)) (T, error) {
-	return withTxValueContext(context.Background(), p, fn)
+	return pgutil.WithTxValue(p.db, fn)
 }
-
 func withTxValueContext[T any](ctx context.Context, p *PGStore, fn func(*sql.Tx) (T, error)) (T, error) {
-	var zero T
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return zero, err
-	}
-	defer tx.Rollback()
-	out, err := fn(tx)
-	if err != nil {
-		return zero, err
-	}
-	if err := tx.Commit(); err != nil {
-		return zero, err
-	}
-	return out, nil
+	return pgutil.WithTxValueContext(ctx, p.db, fn)
 }
-
 func execAffected(db sqlExecer, query string, args ...any) (int64, error) {
-	res, err := db.Exec(query, args...)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return pgutil.ExecAffected(db, query, args...)
 }
-
-func optionalRow(err error) (bool, error) {
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-func nullTimePtr(t sql.NullTime) *time.Time {
-	if !t.Valid {
-		return nil
-	}
-	v := t.Time
-	return &v
-}
-
-func nullTime(t sql.NullTime) any {
-	if t.Valid {
-		return t.Time
-	}
-	return nil
-}
+func optionalRow(err error) (bool, error)   { return pgutil.OptionalRow(err) }
+func nullTimePtr(t sql.NullTime) *time.Time { return pgutil.NullTimePtr(t) }
+func nullTime(t sql.NullTime) any           { return pgutil.NullTime(t) }

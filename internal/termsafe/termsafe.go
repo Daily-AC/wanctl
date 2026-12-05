@@ -1,22 +1,6 @@
-// Package termsafe makes text that came from somewhere else safe to put on a
-// terminal.
-//
-// A terminal acts on some of the bytes it is sent: ESC starts a sequence that
-// can move the cursor, erase and rewrite what is already on screen, retitle the
-// window, or reach whatever else the terminal emulator implements; the C1
-// controls (U+0080–U+009F) do the same in one character on terminals that
-// honour them. A device's command output, file contents and error messages are
-// chosen by whoever controls that device, so shown raw they can make a
-// controller's terminal display something other than what the device sent.
-//
-// Everything here replaces such characters with a visible escape in Go's
-// quoting style — \x1b, \u009b — and leaves printable text alone, including
-// every valid non-ASCII character. Bytes that are not valid UTF-8 are escaped
-// too: on the UTF-8 terminals wanctl prints to they are not text, and a lone
-// byte in 0x80–0x9F is a C1 control to a terminal that reads 8-bit input.
-//
-// This is for display only. Anything written to a pipe or a file must keep its
-// bytes, so the choice of where to apply it belongs to the caller.
+// Package termsafe escapes untrusted terminal control characters (C0, DEL,
+// C1 U+0080-U+009F) and invalid UTF-8 bytes into visible \xNN/\uNNNN forms for
+// interactive terminal display only (do not apply to pipes or files).
 package termsafe
 
 import (
@@ -24,10 +8,8 @@ import (
 	"unicode/utf8"
 )
 
-// Escape returns s with terminal control characters made visible. Newline and
-// tab survive; a carriage return survives only as part of CRLF, because on its
-// own it lets the text overwrite what was printed before it on the same line.
-// Meant for a message a person reads, such as an error from a device.
+// Escape makes terminal control characters visible, preserving LF, TAB, and CRLF
+// (bare CR is escaped to prevent line overwriting).
 func Escape(s string) string {
 	b := []byte(s)
 	out := make([]byte, 0, len(b))
@@ -44,11 +26,8 @@ func Escape(s string) string {
 	return string(out)
 }
 
-// Writer streams output to a terminal with control characters made visible.
-// Newline, carriage return and tab pass through: output that redraws its own
-// line with \r, like a progress bar, keeps working. A character split across
-// two writes is held until the rest arrives, so multi-byte text is never
-// escaped by accident; Flush writes out anything still held.
+// Writer streams escaped terminal output (preserving LF, CR, TAB for progress bars)
+// and buffers trailing partial UTF-8 runes until Write completes or Flush runs.
 type Writer struct {
 	w    io.Writer
 	held []byte

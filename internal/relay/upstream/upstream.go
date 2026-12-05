@@ -1,0 +1,237 @@
+// Package upstream implements relay token-store abstractions, static/chained
+// stores, delegation-aware access resolution, and the caching satellite client.
+package upstream
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"wanctl/internal/delegation"
+)
+
+// TokenStore resolves an access/registration token to its namespace.
+type TokenStore interface {
+	Resolve(token string) (namespace string, ok bool)
+}
+
+// HashToken returns the canonical SHA-256 hex stored form of a raw token.
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// RestrictedToken identifies delegated/scoped credentials that namespace-only
+// lookups must refuse by prefix.
+func RestrictedToken(token string) bool {
+	return strings.HasPrefix(token, "wfd_") || strings.HasPrefix(token, delegation.ScopedTokenPrefix)
+}
+
+// ResolveAccess preserves device scope when a store supports delegation.
+// Legacy Resolve must never accept restricted credentials.
+func ResolveAccess(store TokenStore, token string) (delegation.Access, bool) {
+	if scoped, ok := store.(interface {
+		ResolveAccess(string) (delegation.Access, bool)
+	}); ok {
+		a, valid := scoped.ResolveAccess(token)
+		if !valid || a.Namespace == "" {
+			return delegation.Access{}, false
+		}
+		if RestrictedToken(token) && !a.Delegated {
+			return delegation.Access{}, false
+		}
+		if (a.ExecOnly != "") != strings.HasPrefix(token, delegation.ScopedTokenPrefix) {
+			return delegation.Access{}, false
+		}
+		if a.CredentialID == "" {
+			a.CredentialID = HashToken(token)
+		}
+		// Scoped tokens have no controller binding; all other delegations require one.
+		if a.Delegated && (a.GrantID == "" || (a.ControllerFingerprint == "" && a.ExecOnly == "") || len(a.Devices) == 0 || a.ExpiresAt.IsZero() || !time.Now().Before(a.ExpiresAt)) {
+			return delegation.Access{}, false
+		}
+		if a.ExecOnly != "" && (!a.Delegated || len(a.Devices) != 1) {
+			return delegation.Access{}, false
+		}
+		return a, true
+	}
+	if RestrictedToken(token) {
+		return delegation.Access{}, false
+	}
+	ns, ok := store.Resolve(token)
+	return delegation.Access{Namespace: ns, CredentialID: HashToken(token)}, ok
+}
+
+type envTokenStore map[string]string
+
+// Env builds a static TokenStore from "token:ns,token:ns".
+func Env(spec string) TokenStore {
+	m := envTokenStore{}
+	for _, pair := range strings.Split(spec, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		if i := strings.LastIndex(pair, ":"); i > 0 {
+			m[pair[:i]] = pair[i+1:]
+		}
+	}
+	return m
+}
+
+func (m envTokenStore) Resolve(token string) (string, bool) {
+	if RestrictedToken(token) {
+		return "", false
+	}
+	ns, ok := m[token]
+	return ns, ok
+}
+
+// Chain tries each TokenStore in order and returns the first hit.
+type Chain []TokenStore
+
+func (c Chain) Resolve(token string) (string, bool) {
+	for _, ts := range c {
+		if ns, ok := ts.Resolve(token); ok {
+			return ns, ok
+		}
+	}
+	return "", false
+}
+
+func (c Chain) ResolveAccess(token string) (delegation.Access, bool) {
+	for _, ts := range c {
+		if access, ok := ResolveAccess(ts, token); ok {
+			return access, true
+		}
+	}
+	return delegation.Access{}, false
+}
+
+// Store resolves tokens via another relay's admin API (/admin/tokens/resolve
+// and /admin/tokens/inspect) with TTL caching for non-delegated credentials.
+type Store struct {
+	url    string
+	secret string
+	hc     *http.Client
+
+	mu    sync.Mutex
+	cache map[string]entry
+}
+
+type entry struct {
+	ns     string
+	ok     bool
+	expiry time.Time
+}
+
+const (
+	hitTTL  = 5 * time.Minute
+	missTTL = 30 * time.Second
+)
+
+// New builds a Store resolving against upstreamURL with secret.
+func New(upstreamURL, secret string) *Store {
+	return &Store{
+		url:    upstreamURL,
+		secret: secret,
+		hc:     &http.Client{Timeout: 5 * time.Second},
+		cache:  map[string]entry{},
+	}
+}
+
+func (u *Store) postAdmin(path, token string) (*http.Response, error) {
+	body, _ := json.Marshal(map[string]string{"token": token})
+	req, err := http.NewRequest(http.MethodPost, u.url+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Admin-Secret", u.secret)
+	req.Header.Set("Content-Type", "application/json")
+	return u.hc.Do(req)
+}
+
+func (u *Store) cacheGet(token string) (entry, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	e, hit := u.cache[token]
+	return e, hit && time.Now().Before(e.expiry)
+}
+
+func (u *Store) cachePut(token, ns string, ok bool, ttl time.Duration) {
+	u.mu.Lock()
+	u.cache[token] = entry{ns: ns, ok: ok, expiry: time.Now().Add(ttl)}
+	u.mu.Unlock()
+}
+
+// Resolve implements TokenStore.
+func (u *Store) Resolve(token string) (string, bool) {
+	if RestrictedToken(token) {
+		return "", false
+	}
+	if e, hit := u.cacheGet(token); hit {
+		return e.ns, e.ok
+	}
+	resp, err := u.postAdmin("/admin/tokens/resolve", token)
+	if err != nil {
+		return "", false // fail closed without caching transient errors
+	}
+	defer resp.Body.Close()
+
+	ns, ok := "", false
+	if resp.StatusCode == http.StatusOK {
+		var out struct{ Namespace string }
+		if json.NewDecoder(resp.Body).Decode(&out) == nil && out.Namespace != "" {
+			ns, ok = out.Namespace, true
+		}
+	} else if resp.StatusCode != http.StatusNotFound {
+		return "", false // 403/5xx: fail closed without caching
+	}
+
+	ttl := missTTL
+	if ok {
+		ttl = hitTTL
+	}
+	u.cachePut(token, ns, ok, ttl)
+	return ns, ok
+}
+
+// ResolveAccess resolves full or delegated credentials via /admin/tokens/inspect.
+// Delegated grants are never cached so revocation propagates via session leases.
+func (u *Store) ResolveAccess(token string) (delegation.Access, bool) {
+	if e, hit := u.cacheGet(token); hit && e.ok {
+		return delegation.Access{Namespace: e.ns, CredentialID: HashToken(token)}, true
+	}
+	resp, err := u.postAdmin("/admin/tokens/inspect", token)
+	if err != nil {
+		return delegation.Access{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		if RestrictedToken(token) {
+			return delegation.Access{}, false
+		}
+		// Pre-delegation upstream has no /inspect route; fall back for full tokens only.
+		ns, ok := u.Resolve(token)
+		return delegation.Access{Namespace: ns, CredentialID: HashToken(token)}, ok
+	}
+	if resp.StatusCode != http.StatusOK {
+		return delegation.Access{}, false
+	}
+	var a delegation.Access
+	if json.NewDecoder(resp.Body).Decode(&a) != nil || a.Namespace == "" {
+		return delegation.Access{}, false
+	}
+	if a.CredentialID == "" {
+		a.CredentialID = HashToken(token)
+	}
+	if !a.Delegated {
+		u.cachePut(token, a.Namespace, true, hitTTL)
+	}
+	return a, true
+}

@@ -9,42 +9,14 @@ import (
 	"wanctl/internal/limits"
 )
 
-// The HTTP tunnel keeps the bytes it relays in memory until the far side has
-// them, so what it holds has to be bounded by something other than how fast a
-// reader reads: a tenant controls both ends of its own sessions and can simply
-// never read. A byte is counted from the moment a write is admitted — before
-// its body is read, so a write that has to wait holds no memory while it waits —
-// until it leaves: acknowledged by its reader, handed to a reader that does not
-// acknowledge, or dropped with its session.
+// HTTP tunnel bytes are accounted from write admission (before body read) until
+// acknowledged, handed to an unacked reader, or dropped with the session.
 const (
-	// maxResidentPerDirection bounds one direction of one session. It is sized
-	// so that it never limits an honest transfer: a windowed reader holds up to
-	// httpconn.DownWindowSize chunks of 4 MiB unacknowledged (16 MiB), a writer
-	// keeps eight 1 MiB uploads in flight (8 MiB), and the queue needs a few MiB
-	// behind the reader so that its next chunk comes out full — a short chunk
-	// drops the reader back to one poll per round trip. With 16 MiB the reader's
-	// window alone could fill it.
-	maxResidentPerDirection = 32 << 20
-
-	// maxResidentPerNamespace bounds the sessions one namespace dialed, taken
-	// together. Without it one account that never reads could fill the
-	// relay-wide budget and make every other account's writes wait for as long
-	// as it keeps its sessions alive. It admits one session with both
-	// directions full.
+	maxResidentPerDirection = 32 << 20 // >16 MiB window + 8 MiB upload queue
 	maxResidentPerNamespace = 2 * maxResidentPerDirection
-
-	// maxResidentTotal bounds every session on the relay together. The Go
-	// collector lets the heap grow to about twice what is live, so this keeps
-	// the process near half a gigabyte at worst on a 2 GB host it shares.
-	maxResidentTotal = 256 << 20
-
-	// maxUploadBytes is the largest write the tunnel accepts; room for one is
-	// what an out-of-order write must leave free (see sideQueue.reserveLocked).
-	maxUploadBytes = limits.RelayHTTPUploadBytes
-
-	// residencyReportEvery is how often, at most, the sweeper logs what the
-	// tunnel held, and only after it held something.
-	residencyReportEvery = 10 * time.Minute
+	maxResidentTotal        = 256 << 20 // keeps worst-case Go heap ~512 MiB
+	maxUploadBytes          = limits.RelayHTTPUploadBytes
+	residencyReportEvery    = 10 * time.Minute
 )
 
 // residency is the account every direction of every HTTP session draws on:

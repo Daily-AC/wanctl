@@ -96,13 +96,7 @@ func (g *Grants) BindChat(nonce, chatID string) (Grant, error) {
 	record, exists := g.active[nonce]
 	g.cleanupLocked(now)
 	if !exists {
-		if _, spent := g.consumed[nonce]; spent {
-			return Grant{}, ErrNonceConsumed
-		}
-		if _, expired := g.expired[nonce]; expired {
-			return Grant{}, ErrGrantExpired
-		}
-		return Grant{}, ErrGrantNotFound
+		return Grant{}, g.missingErrLocked(nonce)
 	}
 	if !now.Before(record.ExpiresAt) {
 		return Grant{}, ErrGrantExpired
@@ -126,17 +120,11 @@ func (g *Grants) Consume(nonce, chatID, eventID string) (Grant, error) {
 	g.initLocked()
 	record, exists := g.active[nonce]
 	g.cleanupLocked(now)
-	if _, exists := g.events[eventID]; exists {
+	if _, seen := g.events[eventID]; seen {
 		return Grant{}, ErrEventDuplicate
 	}
 	if !exists {
-		if _, spent := g.consumed[nonce]; spent {
-			return Grant{}, ErrNonceConsumed
-		}
-		if _, expired := g.expired[nonce]; expired {
-			return Grant{}, ErrGrantExpired
-		}
-		return Grant{}, ErrGrantNotFound
+		return Grant{}, g.missingErrLocked(nonce)
 	}
 	if !now.Before(record.ExpiresAt) {
 		delete(g.active, nonce)
@@ -152,6 +140,16 @@ func (g *Grants) Consume(nonce, chatID, eventID string) (Grant, error) {
 	delete(g.active, nonce)
 	g.consumed[nonce] = record.ExpiresAt
 	return record, nil
+}
+
+func (g *Grants) missingErrLocked(nonce string) error {
+	if _, spent := g.consumed[nonce]; spent {
+		return ErrNonceConsumed
+	}
+	if _, expired := g.expired[nonce]; expired {
+		return ErrGrantExpired
+	}
+	return ErrGrantNotFound
 }
 
 func (g *Grants) currentTime() time.Time {
@@ -183,19 +181,15 @@ func (g *Grants) cleanupLocked(now time.Time) {
 			g.expired[nonce] = now.Add(expiredGrantRetention)
 		}
 	}
-	for nonce, expiresAt := range g.consumed {
-		if !now.Before(expiresAt) {
-			delete(g.consumed, nonce)
-		}
-	}
-	for eventID, expiresAt := range g.events {
-		if !now.Before(expiresAt) {
-			delete(g.events, eventID)
-		}
-	}
-	for nonce, removeAt := range g.expired {
-		if !now.Before(removeAt) {
-			delete(g.expired, nonce)
+	pruneExpired(g.consumed, now)
+	pruneExpired(g.events, now)
+	pruneExpired(g.expired, now)
+}
+
+func pruneExpired(m map[string]time.Time, now time.Time) {
+	for k, exp := range m {
+		if !now.Before(exp) {
+			delete(m, k)
 		}
 	}
 }

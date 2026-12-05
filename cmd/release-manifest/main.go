@@ -94,22 +94,15 @@ func main() {
 		}
 		fmt.Println(config.EnvOr("WANCTL_RELAY", config.DefaultRelay))
 	case "rsa-public-key-xml":
-		// With a public key file, this renders the XML the Windows installer must
-		// carry without needing the private key — that is how the publisher
-		// checks a downloaded installer against the release's own public key.
 		if len(os.Args) != 2 && len(os.Args) != 3 {
 			fatalf("usage: release-manifest rsa-public-key-xml [RSA_PUBLIC_KEY_FILE]")
 		}
-		var pub *rsa.PublicKey
+		rsaPath := ""
 		if len(os.Args) == 3 {
-			pub, err = rsaPublicKeyFromPEM(os.Args[2])
-		} else {
-			var key *rsa.PrivateKey
-			if key, err = rsaSigningKey(); err == nil {
-				pub = &key.PublicKey
-			}
+			rsaPath = os.Args[2]
 		}
-		if err == nil {
+		var pub *rsa.PublicKey
+		if pub, err = loadRSAPublicKey(rsaPath); err == nil {
 			fmt.Println(rsaPublicKeyXML(pub))
 		}
 	default:
@@ -231,18 +224,8 @@ func verify(dir, publicKeyFile, rsaPublicKeyFile string) error {
 		return err
 	}
 
-	// The scripts' signature covers the same bytes; a release where the two
-	// disagree would install fine via `wanctl update` and fail for every new
-	// user, so check both before publishing.
-	var rsaPub *rsa.PublicKey
-	if rsaPublicKeyFile != "" {
-		rsaPub, err = rsaPublicKeyFromPEM(rsaPublicKeyFile)
-	} else {
-		var rsaKey *rsa.PrivateKey
-		if rsaKey, err = rsaSigningKey(); err == nil {
-			rsaPub = &rsaKey.PublicKey
-		}
-	}
+	// Verify the script RSA signature over the exact same manifest bytes.
+	rsaPub, err := loadRSAPublicKey(rsaPublicKeyFile)
 	if err != nil {
 		return err
 	}
@@ -293,21 +276,35 @@ func rsaPublicKeyFromPEM(path string) (*rsa.PublicKey, error) {
 	return pub, nil
 }
 
-// rsaSigningKey loads the script-facing signing key from WANCTL_RELEASE_RSA_KEY,
-// base64-encoded PKCS#8 DER — same shape as WANCTL_RELEASE_SIGNING_KEY (single
-// line, so CI secret masking works), different algorithm.
-func rsaSigningKey() (*rsa.PrivateKey, error) {
-	encoded := strings.TrimSpace(os.Getenv("WANCTL_RELEASE_RSA_KEY"))
+func loadRSAPublicKey(path string) (*rsa.PublicKey, error) {
+	if path != "" {
+		return rsaPublicKeyFromPEM(path)
+	}
+	key, err := rsaSigningKey()
+	if err != nil {
+		return nil, err
+	}
+	return &key.PublicKey, nil
+}
+
+func decodeEnvKey(name, emptyMsg string) ([]byte, error) {
+	encoded := strings.TrimSpace(os.Getenv(name))
 	if encoded == "" {
-		return nil, errorsNew("WANCTL_RELEASE_RSA_KEY is required; the install scripts cannot verify a release without it")
+		return nil, errorsNew(emptyMsg)
 	}
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return nil, errorsNew("WANCTL_RELEASE_RSA_KEY is not valid base64")
+		return nil, errorsNew(name + " is not valid base64")
 	}
-	// Accept both DER encodings: `openssl genpkey -outform DER` emits PKCS#1 for
-	// RSA, while other tooling emits PKCS#8. Rejecting one of them would mean
-	// whoever generates the key has to know which flag produced it.
+	return raw, nil
+}
+
+// rsaSigningKey loads base64 PKCS#8 or PKCS#1 DER from WANCTL_RELEASE_RSA_KEY (>=2048 bits).
+func rsaSigningKey() (*rsa.PrivateKey, error) {
+	raw, err := decodeEnvKey("WANCTL_RELEASE_RSA_KEY", "WANCTL_RELEASE_RSA_KEY is required; the install scripts cannot verify a release without it")
+	if err != nil {
+		return nil, err
+	}
 	var key *rsa.PrivateKey
 	if parsed, pkcs8Err := x509.ParsePKCS8PrivateKey(raw); pkcs8Err == nil {
 		rsaKey, ok := parsed.(*rsa.PrivateKey)
@@ -326,26 +323,17 @@ func rsaSigningKey() (*rsa.PrivateKey, error) {
 	return key, nil
 }
 
-// rsaPublicKeyXML renders an RSA public key in the .NET XML format, the only
-// one PowerShell 5.1 can import without ImportSubjectPublicKeyInfo (which is
-// .NET Core and up). Modulus is big-endian with leading zero bytes stripped,
-// matching what RSACryptoServiceProvider.FromXmlString expects.
+// rsaPublicKeyXML renders .NET XML for PowerShell 5.1 RSACryptoServiceProvider.FromXmlString.
 func rsaPublicKeyXML(pub *rsa.PublicKey) string {
-	modulus := pub.N.Bytes()
-	exponent := big.NewInt(int64(pub.E)).Bytes()
 	return fmt.Sprintf("<RSAKeyValue><Modulus>%s</Modulus><Exponent>%s</Exponent></RSAKeyValue>",
-		base64.StdEncoding.EncodeToString(modulus),
-		base64.StdEncoding.EncodeToString(exponent))
+		base64.StdEncoding.EncodeToString(pub.N.Bytes()),
+		base64.StdEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()))
 }
 
 func signingKey() (ed25519.PrivateKey, error) {
-	encoded := strings.TrimSpace(os.Getenv("WANCTL_RELEASE_SIGNING_KEY"))
-	if encoded == "" {
-		return nil, errorsNew("WANCTL_RELEASE_SIGNING_KEY is required; refusing to create an unsigned release")
-	}
-	raw, err := base64.StdEncoding.DecodeString(encoded)
+	raw, err := decodeEnvKey("WANCTL_RELEASE_SIGNING_KEY", "WANCTL_RELEASE_SIGNING_KEY is required; refusing to create an unsigned release")
 	if err != nil {
-		return nil, errorsNew("WANCTL_RELEASE_SIGNING_KEY is not valid base64")
+		return nil, err
 	}
 	switch len(raw) {
 	case ed25519.SeedSize:

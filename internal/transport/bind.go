@@ -5,19 +5,8 @@ import (
 	"syscall"
 )
 
-// LAN connections must reach a host on a directly-connected subnet. When a VPN
-// or proxy TUN (e.g. Clash/mihomo on 198.18.0.0/15) steals the default route,
-// the kernel's route lookup sends our LAN dial into the tunnel and it fails with
-// "no route to host". Source-address binding doesn't help because the route
-// lookup still picks the tunnel.
-//
-// The fix is to pin the socket to the physical interface that actually owns the
-// destination's subnet, bypassing the routing table entirely (IP_BOUND_IF on
-// macOS). This is transparent to the user — no proxy reconfiguration needed.
-
-// bindControl is a net.Dialer.Control hook that binds the socket to the physical
-// interface whose subnet contains the destination IP. If no such interface is
-// found (destination not on a local subnet), it leaves routing untouched.
+// bindControl pins LAN dials to the physical interface owning the destination
+// subnet (bypassing TUN/proxy default routes such as IP_BOUND_IF on macOS).
 func bindControl(network, address string, c syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
