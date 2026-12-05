@@ -386,12 +386,9 @@ func (e Engine) Run(ctx context.Context, controller string, snapshot protocol.De
 					}
 				}
 			case "focus":
-				var matches []protocol.DesktopWindow
-				for _, w := range snapshot.Windows {
-					if (a.PID != 0 && w.PID == a.PID) || (a.Title != "" && containsTitle(w.Title, a.Title)) {
-						matches = append(matches, w)
-					}
-				}
+				matches := filterWindows(snapshot.Windows, func(w protocol.DesktopWindow) bool {
+					return (a.PID != 0 && w.PID == a.PID) || (a.Title != "" && containsTitle(w.Title, a.Title))
+				})
 				if len(matches) != 1 {
 					err = errors.New("focus must identify exactly one window in the screenshot")
 					break
@@ -422,12 +419,9 @@ func (e Engine) Run(ctx context.Context, controller string, snapshot protocol.De
 					if err != nil {
 						break
 					}
-					var matches []protocol.DesktopWindow
-					for _, w := range windows {
-						if (a.Title != "" && containsTitle(w.Title, a.Title)) || (a.Title == "" && w.PID == ar.PID) {
-							matches = append(matches, w)
-						}
-					}
+					matches := filterWindows(windows, func(w protocol.DesktopWindow) bool {
+						return (a.Title != "" && containsTitle(w.Title, a.Title)) || (a.Title == "" && w.PID == ar.PID)
+					})
 					if len(matches) > 1 {
 						err = errors.New("program started but window selector is ambiguous")
 						break
@@ -531,6 +525,16 @@ func desktopInitError(prefix string, err error) string {
 		return ErrLocked.Error()
 	}
 	return prefix + err.Error()
+}
+
+func filterWindows(windows []protocol.DesktopWindow, keep func(protocol.DesktopWindow) bool) []protocol.DesktopWindow {
+	var out []protocol.DesktopWindow
+	for _, w := range windows {
+		if keep(w) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func containsTitle(title, fragment string) bool {

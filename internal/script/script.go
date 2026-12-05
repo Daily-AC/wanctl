@@ -1,3 +1,6 @@
+// Package script encodes scripts as shell-inert base64 payloads (UTF-16LE for
+// PowerShell -EncodedCommand) to avoid double-parse quoting bugs and PS 5.1 ANSI
+// fallback on BOM-less files.
 package script
 
 import (
@@ -13,44 +16,12 @@ import (
 	"unicode/utf8"
 )
 
-// Running a script on a remote device used to mean composing one shell command
-// string and hoping it survived the trip. It usually didn't, and the two ways it
-// failed both looked like the remote machine's fault rather than a quoting
-// problem:
-//
-//  1. `wanctl exec` hands the command to the device's shell as *source*. On
-//     Windows that shell is PowerShell, so a command like
-//     `powershell -Command "... $_.Name ..."` is parsed twice — the outer
-//     PowerShell expands `$_` and `$null` to nothing before the inner one ever
-//     sees them. The script then dies with
-//     `The term '.Name' is not recognized`, which reads like a PowerShell bug.
-//  2. Pushing a .ps1 and running it with -File dodges that, but Windows
-//     PowerShell 5.1 reads a BOM-less file as the ANSI code page. Any non-ASCII
-//     text comes back mojibake; if it sits inside a "double-quoted string" the
-//     mangled bytes eat the closing quote and PowerShell starts echoing the
-//     script instead of running it.
-//
-// Command removes both by never letting the script be shell source and
-// never letting the interpreter guess an encoding: the bytes are base64'd (and
-// for PowerShell, transcoded to the UTF-16LE that -EncodedCommand mandates), so
-// what crosses the wire is `[A-Za-z0-9+/=]` — inert under every shell we target.
-
-// maxCommand caps the generated command string. Windows command lines top
-// out near 32767 characters and -oneshot builds a real command line, so leave
-// room for the interpreter invocation and the UTF-8 prologue the agent prepends.
-const maxCommand = 24000
-
-// psPrologue silences PowerShell's progress records for the duration of
-// the script. A child PowerShell whose stderr is a pipe rather than a console
-// serialises progress records as CLIXML, and cmdlets like Get-NetIPConfiguration
-// emit dozens of them — hundreds of lines of `<Obj S="progress">` burying the
-// script's actual output. Progress bars have no meaning down a relayed pipe, so
-// dropping them costs nothing and is what makes the output readable.
-//
-// It is deliberately only ProgressPreference: ErrorActionPreference and the
-// error stream are the script author's business, and a tool that quietly changed
-// them would hide real failures.
-const psPrologue = "$ProgressPreference='SilentlyContinue';\n"
+const (
+	// maxCommand leaves headroom under Windows' ~32767-char command-line limit.
+	maxCommand = 24000
+	// psPrologue suppresses CLIXML progress spam over piped stderr without altering error handling.
+	psPrologue = "$ProgressPreference='SilentlyContinue';\n"
+)
 
 // Interp is the interpreter a script is handed to on the device.
 type Interp string
@@ -92,23 +63,15 @@ func Command(interp Interp, script []byte) (string, error) {
 	var cmd string
 	switch interp {
 	case PowerShell:
-		// -EncodedCommand takes base64 of UTF-16LE. Feeding it that directly
-		// means the script's encoding is stated rather than guessed, which is
-		// the whole BOM class of bug gone: strip a UTF-8 BOM if present (it
-		// would otherwise survive as a stray U+FEFF token) and transcode.
 		src, err := SessionSource(interp, script)
 		if err != nil {
 			return "", err
 		}
 		enc := base64.StdEncoding.EncodeToString(utf16LE(src))
-		// Single quotes so the outer shell treats the blob as a literal even
-		// though base64 can contain '+', '/' and '='.
 		cmd = "powershell -NoProfile -NonInteractive -EncodedCommand '" + enc + "'"
 	case POSIX:
 		enc := base64.StdEncoding.EncodeToString(script)
-		// `sh` off PATH rather than /bin/sh: Android only grew a /bin/sh symlink
-		// in 11, and its shell has always been /system/bin/sh. Hardcoding the
-		// absolute path would break exactly the devices the agent supports.
+		// Use sh from PATH (Android <11 lacks /bin/sh and uses /system/bin/sh).
 		cmd = "printf %s '" + enc + "' | base64 -d | sh"
 	default:
 		return "", fmt.Errorf("unknown interpreter %q", interp)
@@ -235,25 +198,8 @@ func BomlessNonASCIIPowerShell(remotePath string, data []byte) bool {
 	return false
 }
 
-// Canonical turns a command produced by Command back into a stable name for the
-// script it carries: `script:sh:<64 hex>` or `script:powershell:<64 hex>`, where
-// the hex is the full SHA-256 of the bytes the device will actually run.
-//
-// It exists for the policy layer. `-script` deliberately hands the device a
-// base64 blob (see above), and a remembered allow-rule built from that blob is
-// a 24 KB line nobody can read in a rules list, on an approval card, or on a
-// `wanctl rules add` command line. The token is exactly as narrow a grant as
-// the blob was — same script bytes, same token; one byte different, different
-// token — but it fits on a screen and can be typed.
-//
-// The whole digest is in the token because the token IS the authorization: a
-// truncated one turns "find a second script with this hash" into a birthday
-// search over the truncation, which for 64 bits an attacker preparing a benign
-// and a malicious variant can run at around 2^32 work — get the benign one
-// approved, reuse the grant. Short is for eyes only; see Short.
-//
-// ok is false for anything that is not one of the two transports, which is the
-// signal to treat the command as the ordinary command line it is.
+// Canonical returns `script:<interp>:<sha256-hex>` for commands emitted by Command.
+// Always retains the full 256-bit digest because policy authorizes on exact equality.
 func Canonical(command string) (string, bool) {
 	interp, enc, ok := transportPayload(command)
 	if !ok {
@@ -267,23 +213,11 @@ func Canonical(command string) (string, bool) {
 	return CanonicalPrefix + string(interp) + ":" + hex.EncodeToString(sum[:]), true
 }
 
-// shortHex is how much of a token's digest is shown to a human. It is a label,
-// never a comparison: nothing matches on a prefix.
-const shortHex = 16
+const shortHex = 16 // display prefix only; never used for matching
 
-// Short abbreviates a Canonical token for a prompt or an approval card, where
-// 64 hex characters are a wall rather than information. The visible part is a
-// prefix of the real one, so a person can check the card against the rule the
-// device wrote, and the trailing … says out loud that this is not the whole
-// thing and is not what goes in `--pattern`.
-//
-// Only something this package could have produced is abbreviated: the prefix,
-// an interpreter we know, and exactly one SHA-256 in lowercase hex. Everything
-// else comes back untouched. Callers must pass Canonical's own return value
-// rather than an arbitrary command, and this check is the second lock on that:
-// `script:sh:0123456789abcdef; printf pwned` is a shell command wearing a
-// token's clothes, and abbreviating it would show a human the first half and
-// hide the part that runs (review of #108, 2026-09-18).
+// Short abbreviates a strictly valid Canonical token (known interp + 64 lowercase
+// hex chars) for display; arbitrary strings are returned untouched so trailing
+// shell commands cannot be hidden behind an ellipsis (#108).
 func Short(token string) string {
 	rest, ok := strings.CutPrefix(token, CanonicalPrefix)
 	if !ok {
@@ -317,20 +251,11 @@ func isLowerHex(s string) bool {
 	return true
 }
 
-// CanonicalPrefix marks a rule pattern that names a script rather than a
-// command line. Rule matching keys off it, so it is part of the on-disk format.
+// CanonicalPrefix marks a persisted policy rule naming a script digest.
 const CanonicalPrefix = "script:"
 
-// transportPayload recognises the two command shapes Command emits and returns
-// the interpreter and the base64 payload. The match is exact on everything
-// except the payload: these strings are generated, never typed, so a command
-// that merely resembles one is not one.
-//
-// The length check is not decoration. The prefix and the suffix share the
-// quote, so `printf %s ' | base64 -d | sh` satisfies HasPrefix and HasSuffix at
-// once while being shorter than the two together — and slicing it panicked the
-// agent from inside the text of a refusal, which any paired controller could
-// reach without being allowed to run anything at all.
+// transportPayload extracts (interp, base64) from the exact wrappers emitted by Command.
+// The length guard prevents slice panics when prefix and suffix overlap on a shared quote.
 func transportPayload(command string) (Interp, string, bool) {
 	c := strings.TrimSpace(command)
 	const (

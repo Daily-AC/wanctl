@@ -10,7 +10,6 @@ import (
 	"wanctl/internal/apppaths"
 )
 
-// fileIn returns <configdir>/name, creating the config dir if needed.
 func fileIn(name string) (string, error) {
 	dir, err := apppaths.ConfigDir()
 	if err != nil {
@@ -19,14 +18,8 @@ func fileIn(name string) (string, error) {
 	return filepath.Join(dir, name), nil
 }
 
-// TokenPath is where the OAuth-enrolled agent token is stored.
-func TokenPath() (string, error) { return fileIn("token") }
-
-// StoredToken returns the token saved by `wanctl start`/`wanctl login`, or ""
-// if none. Errors are
-// swallowed (treated as "no token") so it composes cleanly as an EnvOr default.
-func StoredToken() string {
-	p, err := TokenPath()
+func readTrimmed(name string) string {
+	p, err := fileIn(name)
 	if err != nil {
 		return ""
 	}
@@ -37,18 +30,16 @@ func StoredToken() string {
 	return strings.TrimSpace(string(b))
 }
 
-// SaveToken writes the token to the config dir with owner-only permissions.
-func SaveToken(token string) error {
-	p, err := TokenPath()
+func writeTrimmed(name, value string) error {
+	p, err := fileIn(name)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, []byte(strings.TrimSpace(token)+"\n"), 0o600)
+	return os.WriteFile(p, []byte(strings.TrimSpace(value)+"\n"), 0o600)
 }
 
-// ClearToken removes the stored token (logout). Missing file is not an error.
-func ClearToken() error {
-	p, err := TokenPath()
+func removeFile(name string) error {
+	p, err := fileIn(name)
 	if err != nil {
 		return err
 	}
@@ -58,42 +49,37 @@ func ClearToken() error {
 	return nil
 }
 
-// LabelPath is where the controller's self-description is persisted. A device
-// asked to pair an unknown controller shows this to its owner, so it is the
-// difference between "trust SHA256:… from bogon?" and a question a human can
-// actually answer.
+func readInt(name string) int {
+	n, _ := strconv.Atoi(readTrimmed(name))
+	return n
+}
+
+// TokenPath is where the OAuth-enrolled agent token is stored.
+func TokenPath() (string, error) { return fileIn("token") }
+
+// StoredToken returns the token saved by `wanctl start`/`wanctl login`, or "".
+func StoredToken() string { return readTrimmed("token") }
+
+// SaveToken writes the token to the config dir with owner-only permissions.
+func SaveToken(token string) error { return writeTrimmed("token", token) }
+
+// ClearToken removes the stored token (logout). Missing file is not an error.
+func ClearToken() error { return removeFile("token") }
+
+// LabelPath is where the controller's self-description is persisted for pairing prompts.
 func LabelPath() (string, error) { return fileIn("label") }
 
-// StoredLabel returns the persisted controller label, or "" if none.
-func StoredLabel() string {
-	p, err := LabelPath()
-	if err != nil {
-		return ""
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
+// StoredLabel returns the persisted controller label, or "".
+func StoredLabel() string { return readTrimmed("label") }
 
-// SaveLabel persists the controller label. An empty value clears it.
+// SaveLabel persists the controller label; an empty value clears it.
 func SaveLabel(label string) error {
-	p, err := LabelPath()
-	if err != nil {
-		return err
-	}
 	if strings.TrimSpace(label) == "" {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		return nil
+		return removeFile("label")
 	}
-	return os.WriteFile(p, []byte(strings.TrimSpace(label)+"\n"), 0o600)
+	return writeTrimmed("label", label)
 }
 
-// settingFiles maps `wanctl config` keys to their file in the config dir —
-// same one-file-per-value layout as token/mode/label.
 var settingFiles = map[string]string{
 	"relay":        "relay",
 	"portal":       "portal",
@@ -105,22 +91,13 @@ var settingFiles = map[string]string{
 // KnownSetting reports whether key is a persistable endpoint setting.
 func KnownSetting(key string) bool { _, ok := settingFiles[key]; return ok }
 
-// StoredSetting returns the persisted value for a setting, or "" if none.
-// Errors read as "not set" so it composes as a resolution layer.
+// StoredSetting returns the persisted value for key, or "".
 func StoredSetting(key string) string {
 	name, ok := settingFiles[key]
 	if !ok {
 		return ""
 	}
-	p, err := fileIn(name)
-	if err != nil {
-		return ""
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
+	return readTrimmed(name)
 }
 
 // SaveSetting persists a setting with owner-only permissions.
@@ -129,11 +106,7 @@ func SaveSetting(key, value string) error {
 	if !ok {
 		return fmt.Errorf("unknown setting %q", key)
 	}
-	p, err := fileIn(name)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(p, []byte(strings.TrimSpace(value)+"\n"), 0o600)
+	return writeTrimmed(name, value)
 }
 
 // RemoveSetting deletes a persisted setting. Missing file is not an error.
@@ -142,14 +115,7 @@ func RemoveSetting(key string) error {
 	if !ok {
 		return fmt.Errorf("unknown setting %q", key)
 	}
-	p, err := fileIn(name)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	return removeFile(name)
 }
 
 // SettingsDir returns the directory settings persist in, for display.
@@ -161,84 +127,29 @@ func SettingsDir() string {
 	return dir
 }
 
-// PIDPath / LogPath locate the background agent's pid and log files.
+// PIDPath and LogPath locate the background agent's pid and log files.
 func PIDPath() (string, error) { return fileIn("agent.pid") }
 func LogPath() (string, error) { return fileIn("agent.log") }
 
 // ReadPID returns the recorded background-agent pid, or 0 if none recorded.
-func ReadPID() int {
-	p, err := PIDPath()
-	if err != nil {
-		return 0
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return 0
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return pid
-}
+func ReadPID() int { return readInt("agent.pid") }
 
 // WritePID records the background-agent pid.
-func WritePID(pid int) error {
-	p, err := PIDPath()
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(p, []byte(strconv.Itoa(pid)+"\n"), 0o600)
-}
+func WritePID(pid int) error { return writeTrimmed("agent.pid", strconv.Itoa(pid)) }
 
 // RemovePID clears the recorded pid (on stop). Missing file is not an error.
-func RemovePID() error {
-	p, err := PIDPath()
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
-}
+func RemovePID() error { return removeFile("agent.pid") }
 
-// ManagedPIDPath records that the current agent is owned by an external
-// supervisor. The pid in the file prevents a stale marker from changing the
-// lifecycle of a later, independently started agent.
+// ManagedPIDPath records that the current agent is owned by an external supervisor.
 func ManagedPIDPath() (string, error) { return fileIn("agent.managed") }
+func ManagedPID() int                 { return readInt("agent.managed") }
+func WriteManagedPID(pid int) error   { return writeTrimmed("agent.managed", strconv.Itoa(pid)) }
 
-func ManagedPID() int {
-	p, err := ManagedPIDPath()
-	if err != nil {
-		return 0
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return 0
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return pid
-}
-
-func WriteManagedPID(pid int) error {
-	p, err := ManagedPIDPath()
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(p, []byte(strconv.Itoa(pid)+"\n"), 0o600)
-}
-
-// RemoveManagedPID only removes the marker owned by pid. This avoids an old
-// agent deleting the marker of a supervisor replacement that has already won
-// the startup race.
+// RemoveManagedPID removes the supervisor marker only if owned by pid so an old
+// agent cannot delete a replacement's marker.
 func RemoveManagedPID(pid int) error {
 	if ManagedPID() != pid {
 		return nil
 	}
-	p, err := ManagedPIDPath()
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
+	return removeFile("agent.managed")
 }

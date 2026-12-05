@@ -86,17 +86,11 @@ func actionFromEvent(event *callback.CardActionTriggerEvent) (CardAction, error)
 	return action, nil
 }
 
-// handlerBudget is how long the callback waits for the handler's toast text.
-// Feishu closes the callback at ~3s and then redelivers the event, which would
-// drive a second decision attempt for the same tap (event-ID dedup catches it,
-// but silently). Answering early keeps the contract even if a handler is
-// mistakenly written to block on the device RPC.
+// handlerBudget stays under Feishu's ~3s callback timeout to prevent redelivery.
 const handlerBudget = 2 * time.Second
 
-// replyWithin runs h and returns its toast, or a placeholder if h outlives the
-// budget. h is NOT cancelled on timeout: by then it may already be committing a
-// decision, and abandoning that half-way would be worse than a vague toast. Its
-// own card update remains the authoritative outcome the user sees.
+// replyWithin returns h's toast within budget or a placeholder without canceling h,
+// since h may already be committing a decision and updates the card authoritatively.
 func replyWithin(ctx context.Context, budget time.Duration, h ActionHandler, a CardAction) string {
 	done := make(chan string, 1)
 	go func() { done <- h(ctx, a).ToastText }()

@@ -1,29 +1,6 @@
-// Package androiddns gives the Android build a DNS resolver that actually
-// resolves.
-//
-// Android has no /etc/resolv.conf: name resolution goes through netd, which the
-// platform exposes only via bionic's libc. A cgo-enabled binary picks that up
-// for free, but wanctl ships CGO_ENABLED=0 static binaries on every platform,
-// so the Go resolver falls back to its compiled-in default of 127.0.0.1:53 and
-// every lookup dies with "connection refused" before a single byte reaches the
-// relay. Measured on an Android 16 arm64 device, 2026-08-05:
-//
-//	lookup relay.example on [::1]:53: read: connection refused
-//
-// The alternatives were an NDK/cgo release toolchain (drags a C cross-compiler
-// into the release pipeline for one platform, and gives up static linking) or
-// DNS-over-HTTPS against an IP literal (works, but adds an HTTP dependency to
-// the bottom of the network stack). Pointing the pure-Go resolver at explicit
-// nameservers is the smallest change that restores resolution, and it stays
-// inside the resolver Go already ships.
-//
-// getprop net.dns1 is deliberately not consulted: netd stopped publishing it
-// around Android 8, and it reads empty on every modern device (verified empty
-// on the Android 16 probe above). A value that is absent exactly when you need
-// it is worse than no lookup at all.
-//
-// The selection logic lives here without a build tag so it is testable on any
-// host; only the DefaultResolver swap in install_android.go is Android-only.
+// Package androiddns configures explicit nameservers for CGO_ENABLED=0 Android
+// builds, where bionic/netd is unreachable and /etc/resolv.conf is absent.
+// getprop net.dns1 is ignored because netd stopped publishing it after Android 8.
 package androiddns
 
 import (
@@ -34,31 +11,15 @@ import (
 	"time"
 )
 
-// FallbackNameservers are used when nothing on the device tells us better. Two
-// public resolvers with different operators and jurisdictions, so one being
-// blocked or hijacked does not take resolution down: AliDNS first because
-// wanctl's relay and its users are in mainland China, where it is both closest
-// and least likely to be interfered with.
+// FallbackNameservers span independent operators (AliDNS first for CN relays).
 var FallbackNameservers = []string{"223.5.5.5:53", "8.8.8.8:53", "1.1.1.1:53"}
 
-// EnvVar lets an operator override the nameservers, which is the escape hatch
-// for a device that must resolve private names (a corporate split-horizon zone,
-// a VPN-only relay hostname). Comma-separated; a bare address gets :53.
+// EnvVar overrides nameservers (comma-separated; bare addresses get :53).
 const EnvVar = "WANCTL_DNS"
 
-// Nameservers decides which DNS servers this Android device should use, in
-// descending order of how much it knows about the network:
-//
-//  1. WANCTL_DNS — an explicit operator decision, always wins.
-//  2. /etc/resolv.conf — if a future Android, a proot distro, or a rooted setup
-//     provides one, the stock Go resolver already handles it correctly, so we
-//     return nil and leave net.DefaultResolver alone.
-//  3. $PREFIX/etc/resolv.conf — Termux keeps its resolv.conf under its own
-//     prefix, where Go never looks. Reading it honours whatever the user
-//     configured for their Termux environment.
-//  4. FallbackNameservers.
-//
-// A nil return means "change nothing".
+// Nameservers returns the resolver list in precedence order: WANCTL_DNS,
+// /etc/resolv.conf (nil = keep stock Go resolver), $PREFIX/etc/resolv.conf
+// (Termux), or FallbackNameservers.
 func Nameservers(getenv func(string) string, readFile func(string) ([]byte, error)) []string {
 	if v := strings.TrimSpace(getenv(EnvVar)); v != "" {
 		if servers := parseList(v); len(servers) > 0 {

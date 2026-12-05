@@ -110,35 +110,13 @@ type Message struct {
 	OneShot bool   `json:"oneshot,omitempty"`
 	Cwd     string `json:"cwd,omitempty"` // working directory for the command (policy scope)
 
-	// exec: when the output passes SpillAfter bytes, the device keeps the whole
-	// thing in a file under its temp dir and names that file in the exit
-	// message, so a controller that can only carry a truncated tail back to its
-	// caller can still say where the rest is. Zero — every controller that does
-	// not ask — means nothing is ever written. An agent from before this field
-	// existed decodes it into nothing and answers with no Path, which is what
-	// tells the controller to say the full output was not kept.
+	// exec output spill-to-file fields (0 = disabled; SpillKept < Size when capped)
 	SpillAfter int64 `json:"spill_after,omitempty"`
+	SpillKept  int64 `json:"spill_kept,omitempty"`
 
-	// exec exit: how much of the output the device's own copy actually holds,
-	// when that is less than Size. A spill file is capped, so a truly enormous
-	// output leaves the device holding its first MaxSpillBytes and the
-	// controller showing its last; saying so is what keeps a caller from
-	// grepping the file for a line that was never written to it.
-	SpillKept int64 `json:"spill_kept,omitempty"`
-
-	// exec: run through an elevation channel (Android; see internal/elevate).
-	// Elevate is the request; Via optionally pins one channel ("su",
-	// "adb") instead of letting the device pick. Both are omitted by every
-	// controller that does not ask for elevation, so an older device rejects
-	// the command it cannot honour rather than silently running it unelevated:
-	// Elevate arrives as an unknown field there, and the exit path below treats
-	// a device that never echoes ElevatedVia as one that did not elevate.
-	Elevate bool   `json:"elevate,omitempty"`
-	Via     string `json:"via,omitempty"`
-
-	// exit: which channel actually ran an elevated command. The controller
-	// prints it, and its absence on an elevated request is an error rather
-	// than a shrug.
+	// exec elevation (Android; omitted unless elevating; ElevatedVia echoed on exit)
+	Elevate     bool   `json:"elevate,omitempty"`
+	Via         string `json:"via,omitempty"`
 	ElevatedVia string `json:"elevated_via,omitempty"`
 
 	// exit
@@ -150,45 +128,22 @@ type Message struct {
 	Running bool   `json:"running,omitempty"` // poll resp: true = job still running (Code not yet meaningful)
 
 	// error / reject
-	Reason string `json:"reason,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	PairingURL string `json:"pairing_url,omitempty"` // reject: portal URL for retroactive TOFU pairing
 
-	// reject: when a controller's first connection lands on an unknown
-	// fingerprint and the device couldn't get a live human decision, the device
-	// fills PairingURL so the controller can surface it to its operator. Opening
-	// the URL lands on the portal's pair-confirmation page (after SSO if needed)
-	// and a single click trusts the controller; the next dial then goes through.
-	PairingURL string `json:"pairing_url,omitempty"`
-
-	// file_put / file_get / file_meta. On an exit message Path and Size instead
-	// name the spill file the device wrote for an over-long command output.
+	// file_put / file_get / file_meta (or spill file on exit)
 	Path string `json:"path,omitempty"`
 	Size int64  `json:"size,omitempty"`
 	Mode uint32 `json:"mode,omitempty"` // file permission bits
 
-	// file_read reuses Path, Offset (1-based first line) and Limit (max lines).
-	// file_edit reuses Path and adds the replacement itself.
-	Old         string `json:"old,omitempty"`             // edit: the string to find; never empty
-	New         string `json:"new,omitempty"`             // edit: what to put there; empty means delete
-	All         bool   `json:"all,omitempty"`             // edit: replace every occurrence instead of refusing on >1
-	ExpectedSHA string `json:"expected_sha256,omitempty"` // edit: refuse unless the file still hashes to this
-	Content     string `json:"content,omitempty"`         // write: the whole new text of the file
-
-	// Edits is the other shape a file_edit takes: several replacements applied
-	// to the same file in one request, each matching the text as it was BEFORE
-	// any of them ran. It is exclusive with Old/New — a request carrying both
-	// is refused rather than resolved by precedence — and All has no meaning
-	// here, because an entry that matches more than once is the error.
-	//
-	// One request rather than several is not only a round trip saved: the whole
-	// set is checked before anything is written, so a batch that would half
-	// apply leaves the file exactly as it was.
-	Edits []FileEdit `json:"edits,omitempty"`
-
-	// File carries the outcome of a file_read or file_edit. It rides on a
-	// file_result message and also on the error that refuses one, because the
-	// numbers a caller needs to recover — the file's current hash, how many
-	// occurrences were actually found — are exactly what the refusal is about.
-	File *FileResult `json:"file,omitempty"`
+	// file_read reuses Path, Offset (1-based line), Limit (max lines).
+	Old         string      `json:"old,omitempty"`             // edit: text to find; never empty
+	New         string      `json:"new,omitempty"`             // edit: replacement; empty deletes
+	All         bool        `json:"all,omitempty"`             // edit: replace all occurrences
+	ExpectedSHA string      `json:"expected_sha256,omitempty"` // edit: optimistic concurrency hash
+	Content     string      `json:"content,omitempty"`         // write: full file text
+	Edits       []FileEdit  `json:"edits,omitempty"`           // atomic multi-edit (exclusive with Old/New)
+	File        *FileResult `json:"file,omitempty"`            // file_read/file_edit result (also populated on refusal)
 
 	// logs
 	LogType string `json:"log_type,omitempty"`
@@ -219,22 +174,12 @@ type FileEdit struct {
 	New string `json:"new"` // what to put there; empty deletes Old
 }
 
-// File operation limits. MaxReadBytes bounds what one file_read returns, so a
-// caller that asks for a line range inside a huge file gets a bounded reply
-// rather than a 16 MiB frame; MaxEditBytes bounds the file a file_edit will
-// rewrite, matching the inline push cap. DefaultReadLines is the line budget a
-// caller that names none gets.
+// File operation limits.
 const (
-	MaxReadBytes     = 256 << 10 // 256 KiB of returned content
-	MaxEditBytes     = 8 << 20   // 8 MiB, the largest file an edit will rewrite
+	MaxReadBytes     = 256 << 10 // max returned bytes per file_read
+	MaxEditBytes     = 8 << 20   // max file size rewritten by file_edit
 	DefaultReadLines = 2000
-
-	// MaxBatchEdits caps the entries in one file_edit. Each entry is searched
-	// for across the whole file, so the work a single request can ask for grows
-	// with the product of the two; without a cap an authenticated controller
-	// could spend a device's CPU with one small frame. Sixty-four is far more
-	// than a human-sized patch and far less than a weapon.
-	MaxBatchEdits = 64
+	MaxBatchEdits    = 64 // bounds O(edits * fileSize) CPU per request
 )
 
 // FileResult is what a device reports after a file_read or a file_edit.

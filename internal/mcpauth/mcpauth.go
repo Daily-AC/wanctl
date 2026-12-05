@@ -1,17 +1,6 @@
-// Package mcpauth holds the sealed credentials the hosted MCP endpoint's
-// OAuth 2.1 flow hands out. It exists as its own package because two packages
-// need the same format and neither may import the other: the relay mints these
-// (internal/relay, which owns the database and the admin API) and the MCP
-// server verifies them (internal/mcp, which owns the tools).
-//
-// The format is the one internal/mcp used for its rebind credentials until
-// v0.19.0 removed them: an AES-GCM envelope whose key is HKDF-derived from the
-// relay's MCP seed. That
-// matters more than it sounds. It means an OAuth access token needs no new
-// key, no new rotation story and no server-side lookup to be useful: the MCP
-// server opens it and has the namespace and the relay token in hand. Rotating
-// WANCTL_MCP_SEED still invalidates every credential of every kind at once,
-// which is the property the deployment docs already promise.
+// Package mcpauth seals and verifies OAuth 2.1 credentials shared between
+// internal/relay (issuer) and internal/mcp (verifier) using AES-GCM with keys
+// HKDF-derived from WANCTL_MCP_SEED so seed rotation invalidates all tokens.
 package mcpauth
 
 import (
@@ -32,14 +21,8 @@ import (
 )
 
 const (
-	// AccessPrefix marks a bearer token a client sends as
-	// `Authorization: Bearer woa1.…`. The prefix is what lets the MCP endpoint
-	// tell an OAuth bearer apart from anything else a client might send, and
-	// what lets a leaked string be recognized in a log.
-	AccessPrefix = "woa1."
-	// GrantPrefix marks the long-lived envelope the relay stores next to a
-	// refresh token. It never leaves the relay.
-	GrantPrefix = "wog1."
+	AccessPrefix = "woa1." // client bearer token prefix
+	GrantPrefix  = "wog1." // relay-stored refresh grant envelope (never leaves relay)
 
 	accessAudience = "wanctl-mcp-oauth"
 	grantAudience  = "wanctl-mcp-oauth-grant"

@@ -11,7 +11,7 @@
     }
   ],
   "L1": {
-    "cmd": "go test -json -count=1 ./internal/adb ./internal/admission ./internal/androiddns ./internal/androidverb ./internal/apppaths ./internal/catalog ./internal/clientip ./internal/config ./internal/console ./internal/delegation ./internal/eventlog ./internal/httpstream ./internal/lark ./internal/limits ./internal/mcpauth ./internal/notify ./internal/policy ./internal/portal ./internal/protocol ./internal/relayhttp ./internal/release ./internal/script ./internal/serverlog ./internal/sessionauth ./internal/termsafe ./internal/versionmeta ./internal/webfetch",
+    "cmd": "go test -json -count=1 ./internal/adb ./internal/admission ./internal/androiddns ./internal/androidverb ./internal/apppaths ./internal/catalog ./internal/clientip ./internal/config ./internal/console ./internal/delegation ./internal/eventlog ./internal/httpstream ./internal/lark ./internal/limits ./internal/mcpauth ./internal/notify ./internal/policy ./internal/portal ./internal/protocol ./internal/relay/contact ./internal/relay/dist ./internal/relay/docstore ./internal/relay/httpkit ./internal/relay/migrate ./internal/relay/pgutil ./internal/relay/slabpool ./internal/relay/upstream ./internal/relayhttp ./internal/release ./internal/script ./internal/serverlog ./internal/sessionauth ./internal/termsafe ./internal/versionmeta ./internal/webfetch",
     "count": "go-json"
   },
   "L2": [

@@ -111,30 +111,13 @@ func (c *androidOpenCUConnection) Close() {
 	c.once.Do(func() { c.peer.Close(); c.cancel(); c.stream.Close(); c.release() })
 }
 
-// StoppedByPerson reports the engine's stop notice, which it sends when the
-// person makes the stop gesture, whether or not a call is running.
 func (c *androidOpenCUConnection) StoppedByPerson() bool { return c.peer.StoppedByPerson() }
 func (c *androidOpenCUConnection) Do(ctx context.Context, req protocol.DesktopRequest) (protocol.OpenCUResult, error) {
-	var r protocol.OpenCUResult
-	var err error
-	if req.Discover {
-		r.Discovery, err = c.peer.Discover(ctx)
-	} else {
-		r.Result, err = c.peer.Call(ctx, req.Tool, req.Arguments)
-	}
-	var rpc *opencu.RPCError
-	if errors.As(err, &rpc) {
-		r.RPCError = rpc.Raw
-		r.Message = rpc.Error()
-		err = nil
-	}
-	return r, err
+	return callOpenCUPeer(ctx, c.peer, req)
 }
 
-// The diagnostic is drained in full, retaining at most 512 bytes of its first
-// line. Quoting escapes control/format characters and invalid UTF-8 bytes.
-// For the engine process only a line in its error-code form is passed on (see
-// engineError). It is never included in audit/notification summaries.
+// firstDiagnostic drains stderr while retaining at most 512 bytes of line 1
+// (never included in audit/notification summaries).
 type firstDiagnostic struct {
 	mu    sync.Mutex
 	line  []byte
@@ -249,15 +232,8 @@ func (o *limitedOutput) Write(b []byte) (int, error) {
 }
 func (o *limitedOutput) String() string { return string(o.b) }
 
-// requireShellOwnedJar is a shell prefix that exits unless q names a regular
-// file (not a symlink) owned by the shell user, uid 2000, with mode 0644 or
-// stricter.
-//
-// /data/local/tmp is writable only by shell and root, and both already hold
-// the identity the engine runs as, so the copy needs no protection from them
-// between the device hash check and the start. Anything else (another owner,
-// group or other write, execute or special bits) is refused, at verification
-// and again at launch.
+// requireShellOwnedJar requires q to be a regular file (not symlink) owned by
+// shell (uid 2000) with mode 0644 or stricter, checked at verify and launch.
 func requireShellOwnedJar(q string) string {
 	return `case "$(stat -c '%u %A' ` + q + ` 2>/dev/null)" in '2000 -'[r-][w-]-[r-]--[r-]--) ;; *) echo 'ENGINE_FILE_REFUSED: the engine jar is not a regular file owned by the shell user with mode 0644 or stricter' >&2; exit 1 ;; esac; `
 }

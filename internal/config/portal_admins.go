@@ -6,8 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -109,12 +110,7 @@ func (p *PortalAdmins) List() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_ = p.loadLocked()
-	out := make([]string, 0, len(p.set))
-	for fp := range p.set {
-		out = append(out, fp)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(p.set))
 }
 
 func (p *PortalAdmins) Contains(fp string) bool {
@@ -135,7 +131,7 @@ func (p *PortalAdmins) Add(fingerprints ...string) error {
 	if err := p.loadLocked(); err != nil {
 		return err
 	}
-	next := cloneSet(p.set)
+	next := maps.Clone(p.set)
 	for _, fp := range parsed {
 		next[fp] = struct{}{}
 	}
@@ -162,25 +158,16 @@ func (p *PortalAdmins) Remove(fp string) error {
 	if len(p.set) == 1 {
 		return ErrLastPortalAdmin
 	}
-	next := cloneSet(p.set)
+	next := maps.Clone(p.set)
 	delete(next, target)
 	return p.saveLocked(next)
 }
 
-func cloneSet(src map[string]struct{}) map[string]struct{} {
-	dst := make(map[string]struct{}, len(src))
-	for key := range src {
-		dst[key] = struct{}{}
-	}
-	return dst
-}
-
 func (p *PortalAdmins) saveLocked(next map[string]struct{}) error {
-	fingerprints := make([]string, 0, len(next))
-	for fp := range next {
-		fingerprints = append(fingerprints, fp)
+	fingerprints := slices.Sorted(maps.Keys(next))
+	if fingerprints == nil {
+		fingerprints = []string{}
 	}
-	sort.Strings(fingerprints)
 	data, err := json.MarshalIndent(portalAdminsFile{Version: portalAdminsVersion, Fingerprints: fingerprints}, "", "  ")
 	if err != nil {
 		return err

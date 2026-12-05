@@ -39,11 +39,11 @@ type httpSessionConn struct {
 }
 
 func (c *httpSessionConn) releaseReadBatchLocked() {
-	if c.readBatch.total == 0 {
+	if c.readBatch.Total == 0 {
 		return
 	}
-	for i := c.readIdx; i < c.readBatch.count(); i++ {
-		c.readBatch.at(i).slab.release()
+	for i := c.readIdx; i < c.readBatch.Count(); i++ {
+		c.readBatch.At(i).Slab.Release()
 	}
 	c.readBatch = chunkBatch{}
 	c.readIdx = 0
@@ -59,9 +59,9 @@ func (c *httpSessionConn) Read(p []byte) (int, error) {
 	if c.settle != nil {
 		defer c.settle()
 	}
-	for c.readBatch.total == 0 {
+	for c.readBatch.Total == 0 {
 		batch, closed, _ := c.readQ.pollDrainBatch(context.Background(), downPollWait)
-		if batch.total > 0 {
+		if batch.Total > 0 {
 			c.readBatch = batch
 			c.readIdx = 0
 			c.readOff = 0
@@ -71,14 +71,14 @@ func (c *httpSessionConn) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 	}
-	cur := c.readBatch.at(c.readIdx)
-	n := copy(p, cur.data[c.readOff:])
+	cur := c.readBatch.At(c.readIdx)
+	n := copy(p, cur.Data[c.readOff:])
 	c.readOff += n
-	if c.readOff == len(cur.data) {
-		cur.slab.release()
+	if c.readOff == len(cur.Data) {
+		cur.Slab.Release()
 		c.readIdx++
 		c.readOff = 0
-		if c.readIdx >= c.readBatch.count() {
+		if c.readIdx >= c.readBatch.Count() {
 			c.readBatch = chunkBatch{}
 			c.readIdx = 0
 		}

@@ -76,11 +76,7 @@ func ValidateURL(raw string) error {
 	return err
 }
 
-// ValidateDestination validates provider-specific configuration. Feishu
-// signing is deliberately rejected: the official signing formula could not be
-// verified in the implementation environment, and Feishu and DingTalk reverse
-// the HMAC key/data roles. Shipping a guessed signature is worse than requiring
-// the verified IP allow-list or keyword controls.
+// ValidateDestination validates provider-specific webhook configuration.
 func ValidateDestination(dst Destination) error {
 	u, err := parseValidatedURL(dst.URL)
 	if err != nil {
@@ -198,14 +194,8 @@ func feishuBody(e Event, keyword, secret string, now time.Time) ([]byte, error) 
 	return json.Marshal(card)
 }
 
-// FeishuSign implements Feishu's custom-bot signature, which is deliberately
-// NOT the same construction as DingTalk's: Feishu signs the EMPTY string using
-// "{timestamp}\n{secret}" as the HMAC key and counts the timestamp in seconds,
-// whereas DingTalk signs "{timestamp}\n{secret}" keyed by the secret in
-// milliseconds. Getting the direction wrong yields a well-formed signature that
-// the server always rejects, so the unit test pins a vector computed from
-// Feishu's own documented sample rather than from this code.
-// Source: https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot
+// FeishuSign computes Feishu's custom-bot signature: HMAC-SHA256 of empty data
+// keyed by "{timestampSec}\n{secret}" (opposite key/data order from DingTalk).
 func FeishuSign(secret string, timestampSec int64) string {
 	mac := hmac.New(sha256.New, []byte(strconv.FormatInt(timestampSec, 10)+"\n"+secret))
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))

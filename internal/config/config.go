@@ -93,26 +93,14 @@ func Transport() string {
 	return t
 }
 
-// ReleaseBase resolves where signed release artifacts are downloaded from:
-// WANCTL_RELEASE_BASE, then `wanctl config set release_base=…`, then the build
-// default. Empty means no release page is configured and callers fall back to
-// the relay's /dl mirror.
-//
-// The persisted layer is what lets someone who cannot reach the build's release
-// page — an official build bakes GitHub — point `wanctl update` at a mirror
-// once instead of exporting an environment variable for every invocation.
+// ReleaseBase returns the base URL for signed release downloads (empty = relay /dl mirror).
 func ReleaseBase() string {
 	base, _ := Setting("release_base")
 	return base
 }
 
-// AutoUpdateEnabled reports whether a running agent may replace its own binary
-// with a newer signed release. Read at every check rather than once at start,
-// so `wanctl config set auto_update=off` takes effect without a restart.
-//
-// Anything other than the exact word "off" is on: the switch is a safety
-// release for someone who wants their binary left alone, and a typo in it must
-// not silently strand a device on an old build.
+// AutoUpdateEnabled reports whether the agent may self-update (re-read live on
+// each check; anything other than the exact value "off" is enabled).
 func AutoUpdateEnabled() bool {
 	v, _ := Setting("auto_update")
 	return v != "off"

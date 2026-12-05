@@ -2,7 +2,6 @@ package relay
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"wanctl/internal/relay/httpkit"
 	"wanctl/internal/serverlog"
 )
 
@@ -28,11 +28,7 @@ func (r *Relay) adminOK(req *http.Request) bool {
 
 // secretOK checks only the shared admin secret (no Postgres backend needed).
 func (r *Relay) secretOK(req *http.Request) bool {
-	if r.adminSecret == "" {
-		return false
-	}
-	got := req.Header.Get("X-Admin-Secret")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(r.adminSecret)) == 1
+	return httpkit.SecretOK(req, r.adminSecret)
 }
 
 func (r *Relay) registerAdmin(mux *http.ServeMux) {

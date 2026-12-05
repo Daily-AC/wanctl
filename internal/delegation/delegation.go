@@ -9,54 +9,25 @@ import (
 	"time"
 )
 
-// MaxGrantMinutes is the longest access an owner may approve. A full day,
-// because the grant now has to outlive the work rather than the conversation:
-// a web AI starts a build, a render or an install, the human closes the tab and
-// comes back in the same chat hours later to read the result. Everything that
-// used to restate "a grant lives at most an hour" — the browser ticket
-// envelope, the per-grant job allowance, the retention floor, the manifest —
-// derives from this one number instead.
-const MaxGrantMinutes = 1440
-
-// RequestWindow is how long an unapproved browser ticket may still create or
-// hold its pending request. It is also the slack between a ticket's timestamp
-// and the earliest moment a grant approved on it can start running.
-const RequestWindow = 10 * time.Minute
-
-// TicketLifetime bounds a browser ticket's own timestamp. A ticket has to stay
-// readable for as long as the grant it may carry: the request can be created up
-// to RequestWindow after the ticket was issued, and the owner may then approve
-// MaxGrantMinutes on it. Anything shorter would expire the session URL out from
-// under a grant that is still valid, which is exactly the long-task case.
-const TicketLifetime = RequestWindow + MaxGrantMinutes*time.Minute
-
-// MinRetention is the floor for deleting inactive delegation records. Deletion
-// may never free a request ID that a live ticket can still name, and retention
-// is measured from the request row's own created_at — at worst RequestWindow
-// after the ticket was issued, so the row must survive MaxGrantMinutes from
-// there. An extra hour keeps that strictly, not exactly, satisfied.
-const MinRetention = MaxGrantMinutes*time.Minute + time.Hour
-
-// Job ledger allowance. The old flat 64 was sized for a one-hour grant; kept
-// flat, a day-long grant would have spent it in the first hour and then refused
-// every further operation while still being valid. The rate is therefore per
-// approved hour, and the old number survives as the floor so that short grants
-// are unchanged.
 const (
+	// MaxGrantMinutes is the longest owner-approved grant (24 h); ticket,
+	// job-ledger, and retention limits derive from this value.
+	MaxGrantMinutes = 1440
+	// RequestWindow is how long an unapproved browser ticket stays valid.
+	RequestWindow = 10 * time.Minute
+	// TicketLifetime bounds a browser ticket timestamp across request + max grant.
+	TicketLifetime = RequestWindow + MaxGrantMinutes*time.Minute
+	// MinRetention is the deletion floor for inactive delegation rows.
+	MinRetention = MaxGrantMinutes*time.Minute + time.Hour
+
 	JobsPerGrantHour = 64
 	MinJobsPerGrant  = 64
 )
 
-// MaxJobs is the number of jobs one grant's ledger accepts, the single place
-// that turns an approved duration into that allowance. Partial hours round up:
-// a 15-minute grant and a 61-minute one are both charged a whole hour, so the
-// owner never has to reason about the boundary.
+// MaxJobs returns the job-ledger allowance for granted (partial hours round up, floored at MinJobsPerGrant).
 func MaxJobs(granted time.Duration) int {
 	hours := int((granted + time.Hour - 1) / time.Hour)
-	if n := hours * JobsPerGrantHour; n > MinJobsPerGrant {
-		return n
-	}
-	return MinJobsPerGrant
+	return max(hours*JobsPerGrantHour, MinJobsPerGrant)
 }
 
 var (
@@ -85,18 +56,11 @@ type Access struct {
 	ExpiresAt             time.Time `json:"expires_at,omitempty"`
 	Devices               []Device  `json:"devices,omitempty"`
 	ControllerFingerprint string    `json:"controller_fingerprint,omitempty"`
-	// GrantedMinutes is the whole window the owner approved, not what is left
-	// of it. The job allowance is a property of the approval, so it must not
-	// shrink as the grant runs down.
-	GrantedMinutes int `json:"granted_minutes,omitempty"`
-	// ExecOnly marks a scoped command token (docs/adr/0021): the one command
-	// its holder may run on its one device. Empty for every other credential.
-	// A scoped token is a delegated credential with no controller binding.
-	ExecOnly string `json:"exec_only,omitempty"`
+	GrantedMinutes        int       `json:"granted_minutes,omitempty"` // full approved window (not remaining)
+	ExecOnly              string    `json:"exec_only,omitempty"`       // scoped command token (docs/adr/0021); unbound to controller
 }
 
-// ScopedTokenPrefix starts every scoped command token. Like "wfd_" it lets each
-// namespace-only code path refuse the credential by prefix, with no lookup.
+// ScopedTokenPrefix marks scoped command tokens so namespace-only lookups refuse by prefix.
 const ScopedTokenPrefix = "wcs_"
 
 func (a Access) Allows(target string) bool {
@@ -128,9 +92,7 @@ type Request struct {
 	TokenID               int        `json:"token_id,omitempty"`
 }
 
-// GrantedDuration is the window the owner approved: the decision instant to the
-// token's expiry, both written by the same transaction. It is zero unless the
-// request was approved, which is the only state that has a duration at all.
+// GrantedDuration returns the approved window (ExpiresAt - DecidedAt), or 0 if unapproved.
 func (r Request) GrantedDuration() time.Duration {
 	if r.DecidedAt == nil || r.ExpiresAt == nil {
 		return 0
@@ -181,12 +143,9 @@ type Job struct {
 }
 
 type JobStore interface {
-	// FindJob reads the job a (grant, rid) pair already names, without creating
-	// one. A client recovering a lost response has to be able to find its job
-	// even when the adapter cannot start anything new.
+	// FindJob reads an existing (grant, rid) job without creating one.
 	FindJob(ctx context.Context, grant, rid string) (Job, error)
-	// BeginJob atomically records an operation before execution. Existing IDs
-	// return new=false and cannot be executed again, including after restart.
+	// BeginJob atomically records an op before execution; existing IDs return new=false.
 	BeginJob(context.Context, string, string, string, json.RawMessage) (Job, bool, error)
 	FinishJob(context.Context, string, string, string, json.RawMessage) error
 	GetJob(context.Context, string, string) (Job, error)

@@ -108,19 +108,6 @@ func (r *Relay) oauthEnabled() bool {
 	return len(r.mcpSeed) > 0 && r.oauthStore != nil && r.admin != nil && publicOrigin() != ""
 }
 
-// publicOrigin returns the configured relay origin (never derived from Host).
-func publicOrigin() string {
-	origin := strings.TrimRight(os.Getenv("WANCTL_PUBLIC_ORIGIN"), "/")
-	if origin == "" {
-		return ""
-	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return ""
-	}
-	return origin
-}
-
 func portalOrigin() string {
 	return strings.TrimRight(os.Getenv("WANCTL_PORTAL"), "/")
 }

@@ -1,21 +1,6 @@
-// Package androidverb turns a handful of high-frequency Android operations
-// into commands worth typing, on top of the elevation channel that makes them
-// possible at all (internal/elevate).
-//
-// The elevation channel already gives a controller the whole adb surface —
-// `wanctl exec --elevate -- pm list packages` works with nothing in this
-// package. What it does not give is a good shape for the parts of that surface
-// where the raw tool is awkward over a pipe: `screencap` writes a PNG to
-// stdout, `input text` needs its argument escaped in a way that is easy to get
-// wrong, and "list the installed apps" is three different tools depending on
-// what you want to know.
-//
-// So these verbs are a thin translation layer and nothing more. Each one turns
-// into exactly one shell command, run through the same channel, gated by the
-// same elevated policy class, and recorded in the same audit log. Nothing here
-// can do anything a controller could not do by hand; it exists so that the
-// common cases do not require remembering which of `pm`, `am`, `cmd` and
-// `dumpsys` owns the operation this week.
+// Package androidverb translates structured high-frequency Android verbs into
+// single POSIX-quoted shell commands executed via internal/elevate under the
+// same elevated policy class and audit log.
 package androidverb
 
 import (
@@ -80,14 +65,7 @@ var verbs = map[string]builder{
 	"logcat":     logcat,
 }
 
-// splitArgs parses the command the way a shell would, so a quoted argument
-// survives as one word.
-//
-// The controller joins argv with spaces before it reaches the wire, and a local
-// shell has usually eaten the quotes before that (the hazard v0.1.12 documents
-// and warns about). Parsing here recovers the case where the quotes did survive
-// — an MCP caller, or `exec -script` — and produces a clean refusal rather than
-// a mangled command for input that is not a single simple command at all.
+// splitArgs parses a single simple shell command with literal-only arguments.
 func splitArgs(command string) ([]string, bool) {
 	f, err := syntax.NewParser().Parse(strings.NewReader(command), "")
 	if err != nil || len(f.Stmts) != 1 {
@@ -98,15 +76,10 @@ func splitArgs(command string) ([]string, bool) {
 		return nil, false
 	}
 	var argv []string
-	printer := syntax.NewPrinter()
 	for _, w := range call.Args {
 		lit, ok := literal(w)
 		if !ok {
-			// A word with an expansion in it ($x, `cmd`, a glob). Not something
-			// a verb argument should contain, and not something to guess at.
-			var sb strings.Builder
-			printer.Print(&sb, w)
-			return nil, false
+			return nil, false // reject expansions/globs in verb arguments
 		}
 		argv = append(argv, lit)
 	}
@@ -159,13 +132,7 @@ func usage(format string, a ...any) error {
 	return fmt.Errorf(format, a...)
 }
 
-// screenshot writes a PNG to stdout.
-//
-// `screencap -p` is the whole implementation. The reason this is a verb rather
-// than advice in the docs is the failure it prevents: run it without redirecting
-// and a megabyte of PNG goes to the terminal. The controller's `wanctl
-// screenshot` wrapper redirects for you; this refuses arguments it does not
-// understand so a typo cannot silently produce a broken file.
+// screenshot writes a PNG to stdout; rejects arguments to catch typos.
 func screenshot(args []string) (string, error) {
 	if len(args) != 0 {
 		return "", usage("screenshot takes no arguments on the device " +
@@ -203,64 +170,36 @@ func input(args []string) (string, error) {
 	return "/system/bin/input " + quoteAll(args), nil
 }
 
-// app is the one noun over the several tools that own application state.
+var appPkgTemplates = map[string]string{
+	"info":      "/system/bin/dumpsys package %s",
+	"uninstall": "/system/bin/pm uninstall %s",
+	"start":     "/system/bin/monkey -p %s -c android.intent.category.LAUNCHER 1",
+	"stop":      "/system/bin/am force-stop %s",
+	"clear":     "/system/bin/pm clear %s",
+}
+
 func app(args []string) (string, error) {
 	if len(args) == 0 {
 		return "", usage("app needs a subcommand: list [-3|-s] | info PKG | install APK | uninstall PKG | start PKG | stop PKG | clear PKG")
 	}
 	sub, rest := args[0], args[1:]
-	needPkg := func() (string, error) {
-		if len(rest) != 1 {
-			return "", usage("app %s needs exactly one package name", sub)
-		}
-		return rest[0], nil
-	}
 	switch sub {
 	case "list":
-		// -3 third-party only, -s system only; anything else is a filter word
-		// pm already understands, so pass it through quoted.
 		return "/system/bin/pm list packages " + quoteAll(rest), nil
-	case "info":
-		pkg, err := needPkg()
-		if err != nil {
-			return "", err
-		}
-		return "/system/bin/dumpsys package " + quote(pkg), nil
 	case "install":
 		if len(rest) != 1 {
 			return "", usage("app install needs one APK path ON THE DEVICE " +
 				"(push it there first: wanctl push <device> local.apk /data/local/tmp/a.apk)")
 		}
 		return "/system/bin/pm install -r " + quote(rest[0]), nil
-	case "uninstall":
-		pkg, err := needPkg()
-		if err != nil {
-			return "", err
-		}
-		return "/system/bin/pm uninstall " + quote(pkg), nil
-	case "start":
-		pkg, err := needPkg()
-		if err != nil {
-			return "", err
-		}
-		// The launcher intent rather than a guessed activity name: the
-		// component a package launches with is not derivable from its name.
-		return "/system/bin/monkey -p " + quote(pkg) + " -c android.intent.category.LAUNCHER 1", nil
-	case "stop":
-		pkg, err := needPkg()
-		if err != nil {
-			return "", err
-		}
-		return "/system/bin/am force-stop " + quote(pkg), nil
-	case "clear":
-		pkg, err := needPkg()
-		if err != nil {
-			return "", err
-		}
-		return "/system/bin/pm clear " + quote(pkg), nil
-	default:
-		return "", usage("unknown app subcommand %q: want list, info, install, uninstall, start, stop or clear", sub)
 	}
+	if tmpl, ok := appPkgTemplates[sub]; ok {
+		if len(rest) != 1 {
+			return "", usage("app %s needs exactly one package name", sub)
+		}
+		return fmt.Sprintf(tmpl, quote(rest[0])), nil
+	}
+	return "", usage("unknown app subcommand %q: want list, info, install, uninstall, start, stop or clear", sub)
 }
 
 // settingsNamespaces is the closed set Android accepts. Checking it here turns
@@ -310,12 +249,7 @@ func prop(args []string) (string, error) {
 	}
 }
 
-// logcat defaults to dumping and exiting rather than following.
-//
-// A following logcat over a request/response exec never returns, and the
-// controller has no way to say "stop" on that path — it would look like a hang.
-// `-d` is therefore the default, and anyone who wants a live tail can pass
-// their own flags and use `wanctl exec_async` to hold it.
+// logcat defaults to dumping (-d) rather than following forever over exec.
 func logcat(args []string) (string, error) {
 	for _, a := range args {
 		if a == "-f" {
@@ -338,28 +272,12 @@ func allInts(args []string) bool {
 	return true
 }
 
-// wanctlOnly are the verbs that name no program on any device wanctl runs on:
-// real Android spells them `pm`/`cmd package`, `getprop`/`setprop` and
-// `screencap`, and no desktop has them either. Sent without --elevate they
-// therefore reach the device shell and die with exit 127 — "app: inaccessible
-// or not found" — which reads as a broken device rather than as a missing flag.
-//
-// The other verbs (input, settings, logcat) ARE real Android binaries. A
-// controller may legitimately run them unelevated and get the platform's own
-// answer, so they are deliberately not listed here.
+// wanctlOnly lists synthetic verbs with no underlying Android binary (input,
+// settings, and logcat are real binaries that may legitimately run unelevated).
 var wanctlOnly = map[string]bool{"app": true, "prop": true, "screenshot": true}
 
-// NeedsElevation reports that command names a wanctl verb which only exists on
-// the elevated path, so the caller can say so instead of letting the shell
-// report a missing program.
-//
-// goos gates it, because these verbs are Android's: on a desktop `app` and
-// `prop` and `screenshot` are ordinary words, and a machine may well have a
-// program by one of those names that the controller means to run. Answering
-// such a command with "add --elevate" would be both wrong and unfixable —
-// there is no elevation channel on a desktop to turn on (review of #108,
-// 2026-09-18). Taken as a parameter rather than read from runtime so the
-// decision can be tested from either side, as elevate.Configure does.
+// NeedsElevation reports whether command invokes a wanctl-only Android verb.
+// Gated on goos=="android" so desktop programs with the same names are unaffected (#108).
 func NeedsElevation(goos, command string) (string, bool) {
 	if goos != "android" {
 		return "", false

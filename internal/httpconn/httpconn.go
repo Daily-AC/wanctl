@@ -1,32 +1,8 @@
-// Package httpconn provides a net.Conn that tunnels bytes over plain HTTP, so
-// the end-to-end TLS handshake and framed protocol can run through any reverse
-// proxy — including ones (like thunderbox's nginx edge) that strip the WebSocket
-// Upgrade header AND buffer streaming responses. It is the proxy-agnostic
-// alternative to wsconn.
-//
-// A session uses two HTTP request shapes against the relay, both finite
-// request/response pairs (no upgrade, no streaming body) so a buffering proxy
-// forwards them promptly:
-//
-//	up:   POST /h/up?session=&role=     — one request per Write, body = bytes.
-//	down: GET  /h/down?session=&role=&ack= — long-poll: returns available bytes
-//	      (200), 204 if none within the poll window (client re-polls), or 410 when
-//	      the session is closed (-> io.EOF).
-//
-// The down direction is acknowledged. Every data-bearing 200 carries a
-// monotonic X-Wanctl-Down-Seq, and the next poll reports the highest sequence
-// the reader has fully received in ack=. The relay holds a delivered chunk
-// until it is acked and re-sends it otherwise, because an HTTP response that
-// only half arrives would otherwise punch a hole in the middle of the
-// end-to-end TLS stream — which the TLS layer reports, several minutes into a
-// slow push, as "tls: bad record MAC" (issue #57).
-//
-// Re-polling after a response the carrier failed to deliver is safe only
-// against a relay that does hold that chunk. A relay from before this protocol
-// dequeues before it answers, so the same retry would resume at the chunk after
-// the lost bytes and skip them silently. The relay therefore marks every
-// /h/down answer with X-Wanctl-Down-Ack, and a reader that has not seen it on
-// this session fails the read instead of retrying.
+// Package httpconn tunnels a net.Conn over finite HTTP request/response pairs
+// (POST /h/up and long-poll GET /h/down -> 200/204/410) for proxies that strip
+// WebSocket upgrades or buffer streaming bodies. Down responses carry monotonic
+// X-Wanctl-Down-Seq and are held by the relay until acknowledged via ack=
+// (issue #57); retries are allowed only after seeing X-Wanctl-Down-Ack.
 package httpconn
 
 import (
@@ -97,95 +73,37 @@ type conn struct {
 
 const (
 	DownWindowSize = 4
-	// laneCount is how many relay connections a process moves session bytes
-	// over. Lane 0 is the one relayhttp.Shared keeps warm, and it carries what
-	// has to stay fast: an agent's /h/poll, every new session's handshake and
-	// every small write. Anything queued on that connection behind a bulk
-	// request waits for the bulk to cross the link first, on a slow uplink 8-22
-	// s per hop (a device serving a pull at 0.3-0.7 MB/s, 2026-10-13), long
-	// enough for the relay to take the agent's poll for silence and end every
-	// session it held. So bulk never takes lane 0: full upload batches and
-	// windowed downloads stripe over lanes 1..DownWindowSize, one lane per
-	// poll the download window keeps in flight, which is the four connections
-	// bulk had when it still shared lane 0.
-	laneCount = 1 + DownWindowSize
-	// writeBatchBytes is as much as the relay accepts in one /h/up. Upload is
-	// one request at a time, so it cannot move more than a batch per round
-	// trip: at the 0.5 s round trip of a CDN edge on another continent, 256 KiB
-	// batches capped a push at about 400 KiB/s whatever the link could carry.
+	// Lane 0 is shared/warm for /h/poll, handshakes, and small writes; bulk uploads
+	// and windowed downloads stripe over lanes 1..DownWindowSize to avoid HoL blocking.
+	laneCount       = 1 + DownWindowSize
 	writeBatchBytes = int(limits.RelayHTTPUploadBytes)
 	writeFlushDelay = 5 * time.Millisecond
 
-	// upWindow is how many /h/up a writer keeps in flight once the relay
-	// orders them. One at a time moved a batch per round trip, about 1 MiB/s
-	// at the round trip of a CDN edge on another continent.
-	upWindow = 2 * DownWindowSize
-	// upAttempts bounds retries of one /h/up. Retrying is safe only against a
-	// relay that orders writes, because it recognises the repeat by its
-	// sequence and does not queue it twice.
-	upAttempts   = 4
+	upWindow     = 2 * DownWindowSize // max concurrent /h/up when relay signals UpSeqCapabilityHeader
+	upAttempts   = 4                  // retry cap (safe only when relay deduplicates by seq)
 	upRetryDelay = 250 * time.Millisecond
 
-	// UpSeqParam carries a write's place in its direction's stream, starting
-	// at 1. UpSeqCapabilityHeader is how a relay says it holds out-of-order
-	// writes until the gap fills and drops repeats.
 	UpSeqParam                 = "seq"
 	UpSeqCapabilityHeader      = "X-Wanctl-Up-Seq"
 	DownWindowCapabilityHeader = "X-Wanctl-Down-Window"
 	DownWantParam              = "want"
-
-	// DownSeqHeader carries the sequence number of a data-bearing down-poll
-	// response; DownAckParam is the query parameter the next poll reports the
-	// last fully received sequence in. A poll without DownAckParam is a
-	// pre-acknowledgement client and the relay serves it the old way.
-	DownSeqHeader = "X-Wanctl-Down-Seq"
-	DownAckParam  = "ack"
-
-	// DownAckCapabilityHeader is how a relay says it holds a delivered chunk
-	// until it is acked. A relay without it dequeues before it answers, so a
-	// poll it failed to deliver is bytes that no longer exist anywhere and
-	// re-polling would resume at the chunk after them. Retrying is therefore
-	// gated on having seen this (or a sequence header) on this session.
+	DownSeqHeader              = "X-Wanctl-Down-Seq"
+	DownAckParam               = "ack"
+	// DownAckCapabilityHeader gates down-poll retries (pre-ack relays dequeue before answering).
 	DownAckCapabilityHeader = "X-Wanctl-Down-Ack"
+	SessionEndHeader        = "X-Wanctl-Session-End" // e.g. "device-gone" on relay-initiated 410
+	DownMaxParam            = "max"
 
-	// SessionEndHeader rides on a 410 for a session the relay ended itself,
-	// naming why. "device-gone" is the one value a reader acts on today.
-	SessionEndHeader = "X-Wanctl-Session-End"
-
-	// DownMaxParam is the most bytes the reader wants in one down-poll
-	// response. A relay that does not know it answers with its own cap.
-	DownMaxParam = "max"
-
-	// downPollAttempts bounds how many times one Read retries a down poll that
-	// the carrier failed to deliver. The relay still holds the chunk, so a
-	// retry is a re-send rather than a hole; the bound is what stops a
-	// permanently broken link from spinning forever.
 	downPollAttempts = 6
 	downRetryDelay   = 250 * time.Millisecond
 
-	// A reader starts by asking for the chunk every relay has always served
-	// and doubles it while full chunks keep arriving quickly: each poll costs
-	// a round trip and a fresh HTTP stream, so bigger chunks move bulk data
-	// several times faster on a CDN path. A chunk that takes long to arrive
-	// halves it again, so one response stays well inside the client's
-	// five-minute request bound on a slow link.
+	// Adaptive per-poll chunk sizing (doubles on fast full chunks, halves on slow ones).
 	downMaxFloor   = 2 << 20
 	downMaxCeiling = 16 << 20
 	downGrowWithin = 4 * time.Second
 
-	// laneZeroDownMax is the most a device's down poll without want asks for
-	// once the relay serves the download window. That poll rides lane 0, and
-	// on a device every byte of its answer delays the agent's /h/poll and
-	// every controller's handshake: the first 2 MiB of a push at 400 KB/s held
-	// a status up for 7.5 s. A full answer opens the window, which carries the
-	// rest over the bulk lanes, at the cost of a round trip on 256 KiB-1 MiB
-	// pushes. A controller does not cap it: its lane 0 carries only its own
-	// sessions, and capping cost every 256 KiB-2 MiB pull 0.2 s or more, its
-	// bulk lanes being cold in a fresh process.
-	laneZeroDownMax = 256 << 10
-
-	// maxRetainedPending caps how large a backing array c.pending keeps across
-	// idle intervals after a flush drains it to empty.
+	// Caps agent lane-0 unwindowed down poll so initial bulk bytes don't stall /h/poll.
+	laneZeroDownMax    = 256 << 10
 	maxRetainedPending = 64 << 10
 )
 

@@ -201,34 +201,28 @@ func (s *Store) List() []Peer {
 	return out
 }
 
-// RemoveName forgets whatever is pinned under a logical name, leaving other
-// names that happen to share the same fingerprint intact — one physical device
-// is routinely pinned under several names, so forgetting one must not silently
-// forget the rest.
-func (s *Store) RemoveName(name string) error {
-	if name == "" {
-		return nil
-	}
+func (s *Store) removeWhere(match func(Peer) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, p := range s.m {
-		if p.Name == name {
+		if match(p) {
 			delete(s.m, key)
 		}
 	}
 	return s.saveLocked()
 }
 
-// Remove forgets a fingerprint.
-func (s *Store) Remove(fp string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for key, p := range s.m {
-		if p.Fingerprint == fp {
-			delete(s.m, key)
-		}
+// RemoveName forgets pins under name while leaving other names for the same fingerprint intact.
+func (s *Store) RemoveName(name string) error {
+	if name == "" {
+		return nil
 	}
-	return s.saveLocked()
+	return s.removeWhere(func(p Peer) bool { return p.Name == name })
+}
+
+// Remove forgets a fingerprint across all names.
+func (s *Store) Remove(fp string) error {
+	return s.removeWhere(func(p Peer) bool { return p.Fingerprint == fp })
 }
 
 func (s *Store) saveLocked() error {

@@ -65,11 +65,16 @@ func (c *ConsoleApprover) Ask(req Request) Decision {
 	}
 	fmt.Fprintf(c.out, "  [y] once  [a] remember this dir  [g] remember global  [n] deny: ")
 	line, _ := c.in.ReadString('\n')
-	switch strings.ToLower(strings.TrimSpace(line)) {
+	return ParseVerdict(strings.ToLower(strings.TrimSpace(line)), req.Kind)
+}
+
+// ParseVerdict maps y/yes/a/g/other into a policy Decision.
+func ParseVerdict(verdict string, kind Kind) Decision {
+	switch verdict {
 	case "y", "yes":
 		return Decision{Allow: true}
 	case "a":
-		if req.Kind == KindLogs {
+		if kind == KindLogs {
 			return Decision{Allow: true}
 		}
 		return Decision{Allow: true, Remember: true, Scope: ScopeDir}

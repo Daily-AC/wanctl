@@ -44,19 +44,9 @@ const (
 	KindWrite Kind = "write"
 	KindLogs  Kind = "logs"
 
-	// KindExecElevated is a command run through an elevation channel (root,
-	// or the device's own adbd — see internal/elevate). It is a class
-	// of its own, not a flag on KindExec, for two reasons:
-	//
-	//   - An `exec` rule must not authorize the elevated form of the same
-	//     command. "You may run `pm list packages`" and "you may run it as uid
-	//     2000" are different grants and a device owner approved only one.
-	//   - Bypass mode alone does not cover it (see Engine.Bypasses). The 自动放行
-	//     switch exists so an unattended device is usable at all; handing out
-	//     root as a side effect of that would be a decision nobody made. The
-	//     device's elevation channel is the second switch, and the two together
-	//     are the decision: on a device where both are on, an elevated command
-	//     is bypassed like any other (owner's call, 2026-09-18, issue #71).
+	// KindExecElevated runs through an elevation channel (root/adbd); kept distinct
+	// from KindExec so plain rules never authorize elevated runs and bypass requires
+	// elevation to be enabled as a second opt-in switch (issue #71).
 	KindExecElevated Kind = "exec-elevated"
 )
 
@@ -67,11 +57,7 @@ type Request struct {
 	Path string // file ops: target path
 	Cwd  string // exec: working directory (may be "")
 	Peer string // peer fingerprint/name (for logging)
-	// Via is the elevation channel the controller asked for, or "" for
-	// whichever one the device picks. It is shown to whoever approves the
-	// command and is never part of rule matching: a rule authorizes a command,
-	// not a route to running it.
-	Via string
+	Via  string // requested elevation channel (display only; never part of rule matching)
 }
 
 // Rule is one persisted allow-list entry.
@@ -219,14 +205,8 @@ func (e *Engine) AllowedFileRoot(req Request) (string, bool) {
 	return "", false
 }
 
-// Bypasses reports whether bypass mode authorizes this kind of request.
-//
-// Everything is covered except elevation, which needs the device's elevation
-// channel switched on as well. Those are two separate, off-by-default opt-ins
-// — 自动放行所有命令 and 提权通道 — and the owner has to have made both for an
-// elevated command to ride the blanket allow. A device left in bypass with no
-// elevation channel has not thereby agreed to run commands as root, and is
-// refused exactly as before.
+// Bypasses reports whether bypass mode authorizes kind. KindExecElevated
+// additionally requires elevationEnabled (two independent opt-ins).
 func (e *Engine) Bypasses(kind Kind, elevationEnabled bool) bool {
 	if e.Mode() != ModeBypass {
 		return false
@@ -269,31 +249,19 @@ func MatchCommand(p, c string) bool { return matchCommand(p, c, false) }
 func matchCommand(p, c string, psShell bool) bool {
 	p = strings.TrimSpace(p)
 	c = strings.TrimSpace(c)
-	// A script:<interp>:<digest> pattern names one script, never a command
-	// line, so it is decided first and only against the script a command
-	// actually carries. Left after the equality test below it was also matched
-	// by a command whose text happens to BE the token — and a file of that name
-	// on PATH then ran under the script's grant, which is a different program
-	// entirely (review of #108, 2026-09-18). There is no prefix form of "this
-	// script" either: a pattern that names one is satisfied by that one.
+	// Decide script:<interp>:<digest> rules before exact string equality so a
+	// literal command named like a token cannot satisfy a script rule (#108).
 	if strings.HasPrefix(p, script.CanonicalPrefix) {
 		tok, ok := script.Canonical(c)
 		return ok && tok == p
 	}
-	if c == p {
-		return true
-	}
-	if p == "*" {
+	if c == p || p == "*" {
 		return true
 	}
 	if !isSingleSimpleCommand(c) {
 		return false
 	}
-	// On a PowerShell device the POSIX parser above is blind to PowerShell's
-	// own evaluation syntax, so `ping @(Remove-Item x)` reads as one simple
-	// command and a `ping *` prefix rule would authorize it. A prefix rule
-	// never covers a command that carries such a sequence; an exact rule
-	// (handled by the c == p branch) still can (audit 2026-08-28, SEC-D1-02).
+	// Prefix rules never match PowerShell evaluation syntax (SEC-D1-02); exact rules still can.
 	if psShell && hasPowerShellEval(c) {
 		return false
 	}
@@ -382,11 +350,8 @@ func RuleFor(req Request, scope Scope) Rule {
 	return r
 }
 
-// CommandPattern is the pattern to remember for a command: the command itself,
-// or — when it is a `-script` payload — the short stable token naming that
-// script. Remembering the raw transport would store a base64 blob that is both
-// unreadable in the rules list and impossible to retype into `wanctl rules add`,
-// while granting exactly the same thing the token grants.
+// CommandPattern returns the persisted rule pattern: canonical script digest
+// for -script payloads, or trimmed cmd otherwise.
 func CommandPattern(cmd string) string {
 	cmd = strings.TrimSpace(cmd)
 	if tok, ok := script.Canonical(cmd); ok {
@@ -395,18 +360,8 @@ func CommandPattern(cmd string) string {
 	return cmd
 }
 
-// CommandLabel is how a command is shown to whoever is deciding about it: the
-// command itself, or an abbreviated script token. What is shown is a prefix of
-// what CommandPattern stores, so a person can check a card against the rule the
-// device wrote, but nothing is ever compared against the short form — the whole
-// digest is the authorization.
-//
-// Only a command that really is a script is abbreviated, and what gets
-// abbreviated is the token this package derived, never the caller's text.
-// Passing the text through Short shortened anything merely shaped like a token:
-// `script:sh:0123456789abcdef; printf pwned` reached the prompt and the portal
-// card as `script:sh:0123456789abcdef…`, so the human said yes to a command
-// whose second half they were never shown (review of #108, 2026-09-18).
+// CommandLabel returns the human display label (abbreviated canonical token
+// derived strictly via script.Canonical, never caller text directly; #108).
 func CommandLabel(cmd string) string {
 	cmd = strings.TrimSpace(cmd)
 	if tok, ok := script.Canonical(cmd); ok {
