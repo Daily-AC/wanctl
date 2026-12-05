@@ -246,7 +246,7 @@ func TestRequestHoldingACancelledSessionGetsAFreshShell(t *testing.T) {
 			protocol.Message{Command: "pwd"}, &out)
 		waiting <- execErr
 	}()
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	a.sessMu.Lock()
 	held := a.sessions["fp"] == first
 	a.sessMu.Unlock()

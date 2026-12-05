@@ -13,6 +13,7 @@ import (
 // line, bounded and escaped; for any other stderr the error says it was not
 // forwarded.
 func TestAndroidStartForwardsOnlyEngineErrorCodes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, stderr, want, never string }{
 		{"private text", "SYNTHETIC_PRIVATE_CONTENT\n", "engine stderr not forwarded: its first line is not in the engine's error-code form", "SYNTHETIC_PRIVATE_CONTENT"},
 		{"exception", "java.lang.SecurityException: SYNTHETIC_PRIVATE_CONTENT\n", "engine stderr not forwarded: its first line is not in the engine's error-code form", "SYNTHETIC_PRIVATE_CONTENT"},

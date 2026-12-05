@@ -9,6 +9,7 @@ import (
 )
 
 func TestImageScanForwardsProxyEnvironmentToTrivy(t *testing.T) {
+	t.Parallel()
 	temp := t.TempDir()
 	binDir := filepath.Join(temp, "bin")
 	artifactsDir := filepath.Join(temp, "artifacts")

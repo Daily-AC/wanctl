@@ -39,12 +39,11 @@ func waitForRemotePID(t *testing.T, pidFile string) int {
 			if err != nil {
 				t.Fatalf("pid file %q: %v", b, err)
 			}
-			// The pid is written before `wait`, so give the process a moment to
-			// actually be in the group the cancel hook kills.
-			time.Sleep(200 * time.Millisecond)
+			// The pid is written before `wait`, so give the shell a brief beat to enter `wait`.
+			time.Sleep(20 * time.Millisecond)
 			return pid
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("remote command never wrote its pid to %s", pidFile)
 	return 0
@@ -59,7 +58,7 @@ func remoteGone(pid int, d time.Duration) bool {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return true
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	return syscall.Kill(pid, 0) != nil
 }

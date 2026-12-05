@@ -60,7 +60,7 @@ func TestAgentExecOverRelay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go ag.Run(ctx)
-	time.Sleep(200 * time.Millisecond)
+	waitAgentRegistered(t, base, "tok", ag.DeviceID())
 
 	// Controller side: a separate identity, dial through the relay.
 	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
@@ -175,7 +175,7 @@ func TestAgentRunStopsOnContextCancel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- ag.Run(ctx) }()
 
-	time.Sleep(300 * time.Millisecond) // let the control channel register
+	waitAgentRegistered(t, base, "tok", ag.DeviceID())
 	cancel()
 
 	select {
@@ -203,7 +203,7 @@ func TestAutoTrustAdmissionIsLogged(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go ag.Run(ctx)
-	time.Sleep(200 * time.Millisecond)
+	waitAgentRegistered(t, base, "tok", ag.DeviceID())
 
 	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
 	cid, _ := transport.LoadOrCreateIdentity()

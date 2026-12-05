@@ -31,13 +31,75 @@ import (
 // sha256sum and app_process are substituted; no device, root identity or the
 // real /data/local/tmp is involved.
 type posixChannel struct {
-	root, bin string
+	root, bin      string
+	loaded, binary string
 	// owner is the uid stat reports for files this test owns, standing in for
 	// the shell user (2000) or for another user.
 	owner string
 	// uid is what `id -u` reports; empty means the shell user, 2000.
 	uid    string
 	before func(command string)
+}
+
+var (
+	sharedAppProcessOnce sync.Once
+	sharedAppProcessDir  string
+	sharedAppProcessErr  error
+)
+
+func cachedAppProcessBin(t *testing.T) string {
+	t.Helper()
+	sharedAppProcessOnce.Do(func() {
+		const script = "#!/bin/sh\ncat \"$CLASSPATH\" > \"$WANCTL_TEST_LOADED\"\nexec \"$WANCTL_TEST_BINARY\"\n"
+		sum := sha256.Sum256([]byte(script))
+		dir := filepath.Join(os.TempDir(), fmt.Sprintf("wanctl-appproc-%d-%x", os.Getuid(), sum[:8]))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			sharedAppProcessErr = err
+			return
+		}
+		path := filepath.Join(dir, "app_process")
+		if fi, err := os.Stat(path); err == nil && !fi.IsDir() && fi.Size() == int64(len(script)) {
+			sharedAppProcessDir = dir
+			return
+		}
+		tmp, err := os.CreateTemp(dir, "app_process-*")
+		if err != nil {
+			sharedAppProcessErr = err
+			return
+		}
+		tmpName := tmp.Name()
+		if _, err := tmp.WriteString(script); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			sharedAppProcessErr = err
+			return
+		}
+		if err := tmp.Chmod(0o700); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			sharedAppProcessErr = err
+			return
+		}
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmpName)
+			sharedAppProcessErr = err
+			return
+		}
+		if err := os.Rename(tmpName, path); err != nil {
+			os.Remove(tmpName)
+			if fi, serr := os.Stat(path); serr == nil && !fi.IsDir() {
+				sharedAppProcessDir = dir
+				return
+			}
+			sharedAppProcessErr = err
+			return
+		}
+		sharedAppProcessDir = dir
+	})
+	if sharedAppProcessErr != nil {
+		t.Fatal(sharedAppProcessErr)
+	}
+	return sharedAppProcessDir
 }
 
 func (c *posixChannel) Kind() elevate.Kind { return elevate.KindADB }
@@ -65,7 +127,11 @@ func (c *posixChannel) Stream(ctx context.Context, command, cwd string) (elevate
 	prelude := `id() { printf '` + uid + `\n'; }; ` + sum +
 		`stat() { o=$(` + stat + `) || return 1; set -- $o; [ "$1" = ` + strconv.Itoa(os.Getuid()) + ` ] && set -- ` + c.owner + ` "$2"; printf '%s %s\n' "$1" "$2"; }; `
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", prelude+command)
-	cmd.Env = append(os.Environ(), "PATH="+c.bin+":/usr/bin:/bin")
+	cmd.Env = append(os.Environ(),
+		"PATH="+c.bin+":/usr/bin:/bin",
+		"WANCTL_TEST_LOADED="+c.loaded,
+		"WANCTL_TEST_BINARY="+c.binary,
+	)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -131,7 +197,8 @@ const posixGenuineJar = "genuine release jar"
 // path and the file the app_process stand-in records the loaded bytes in.
 func posixHost(t *testing.T, binary string) (host *AndroidOpenCU, ch *posixChannel, cacheJar, deviceJar, loaded string) {
 	t.Helper()
-	files, device, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	files, device := t.TempDir(), t.TempDir()
+	bin := cachedAppProcessBin(t)
 	body := []byte(posixGenuineJar)
 	hash := fmt.Sprintf("%x", sha256.Sum256(body))
 	m := opencu.AndroidManifest{Name: "opencu-android", Version: "1.2.3", File: "opencu-android.jar", Size: int64(len(body)), SHA256: hash}
@@ -150,11 +217,7 @@ func posixHost(t *testing.T, binary string) (host *AndroidOpenCU, ch *posixChann
 	}
 	done()
 	loaded = filepath.Join(device, "loaded-by-app-process")
-	script := "#!/bin/sh\ncat \"$CLASSPATH\" > " + elevate.QuotePOSIX(loaded) + "\nexec " + elevate.QuotePOSIX(binary) + "\n"
-	if err := os.WriteFile(filepath.Join(bin, "app_process"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ch = &posixChannel{root: device, bin: bin, owner: "2000"}
+	ch = &posixChannel{root: device, bin: bin, loaded: loaded, binary: binary, owner: "2000"}
 	host = &AndroidOpenCU{Cache: cache, Elevator: elevate.NewManager(true, "", ch)}
 	return host, ch, e.Path, filepath.Join(device, "opencu-android-"+hash[:16]+".jar"), loaded
 }
@@ -162,6 +225,7 @@ func posixHost(t *testing.T, binary string) (host *AndroidOpenCU, ch *posixChann
 // What reaches the device is what the cache verified, even if the cached file
 // is replaced after acquisition by a link to some other private file.
 func TestAndroidPlacementUploadsTheVerifiedBytes(t *testing.T) {
+	t.Parallel()
 	host, _, cacheJar, deviceJar, loaded := posixHost(t, ocutest.Build(t))
 	private := filepath.Join(t.TempDir(), "private-data")
 	payload := strings.Repeat("SYNTHETIC_PRIVATE_CONTENT", 100)
@@ -197,8 +261,10 @@ func TestAndroidPlacementUploadsTheVerifiedBytes(t *testing.T) {
 // A cache path replaced by a FIFO after acquisition is never opened, so it
 // cannot hold up startup or its cancellation.
 func TestAndroidStartIsNotBlockedByAReplacedCacheFile(t *testing.T) {
+	t.Parallel()
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "completes", true: "cancelled"}[cancelled], func(t *testing.T) {
+			t.Parallel()
 			host, _, cacheJar, deviceJar, _ := posixHost(t, ocutest.Build(t))
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -246,6 +312,7 @@ func TestAndroidStartIsNotBlockedByAReplacedCacheFile(t *testing.T) {
 
 // A symlink already at the device path is refused, not followed.
 func TestAndroidPlacementRefusesASymlinkAtTheDevicePath(t *testing.T) {
+	t.Parallel()
 	host, _, _, deviceJar, loaded := posixHost(t, "unused")
 	victim := filepath.Join(t.TempDir(), "victim")
 	if err := os.WriteFile(victim, []byte("unchanged"), 0o600); err != nil {
@@ -268,8 +335,10 @@ func TestAndroidPlacementRefusesASymlinkAtTheDevicePath(t *testing.T) {
 // A device jar with the right hash but a looser mode is not reused: it is
 // replaced by a fresh copy with mode 0644 before the engine starts from it.
 func TestAndroidPlacementReplacesADeviceJarWithALooseMode(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []os.FileMode{0o666, 0o664, 0o755} {
 		t.Run(mode.String(), func(t *testing.T) {
+			t.Parallel()
 			host, _, _, deviceJar, loaded := posixHost(t, ocutest.Build(t))
 			if err := os.WriteFile(deviceJar, []byte(posixGenuineJar), 0o600); err != nil {
 				t.Fatal(err)
@@ -298,6 +367,7 @@ func TestAndroidPlacementReplacesADeviceJarWithALooseMode(t *testing.T) {
 // A jar that is not owned by the shell user is never started, even with the
 // right hash: placement cannot produce an acceptable copy, so startup fails.
 func TestAndroidStartRefusesAJarNotOwnedByTheShellUser(t *testing.T) {
+	t.Parallel()
 	host, ch, _, _, loaded := posixHost(t, ocutest.Build(t))
 	ch.owner = "1000"
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -314,8 +384,10 @@ func TestAndroidStartRefusesAJarNotOwnedByTheShellUser(t *testing.T) {
 // The launch command repeats the owner and mode check: a jar whose mode was
 // loosened, or that was replaced by a symlink, after verification is not run.
 func TestAndroidLaunchRefusesAJarChangedAfterVerification(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"mode", "symlink"} {
 		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 			host, ch, _, deviceJar, loaded := posixHost(t, ocutest.Build(t))
 			ch.before = func(command string) {
 				if !strings.Contains(command, "CLASSPATH=") {
@@ -353,8 +425,10 @@ func TestAndroidLaunchRefusesAJarChangedAfterVerification(t *testing.T) {
 // a stream that is not running as the shell user says so, on the placement
 // path and on the launch path alike.
 func TestAndroidStartReportsAWrongShellUser(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"placement", "launch"} {
 		t.Run(path, func(t *testing.T) {
+			t.Parallel()
 			host, ch, _, _, loaded := posixHost(t, ocutest.Build(t))
 			if path == "placement" {
 				ch.uid = "0"
@@ -384,6 +458,7 @@ func TestAndroidStartReportsAWrongShellUser(t *testing.T) {
 
 // A placement that cannot create its file reports the command's own reason.
 func TestAndroidPlacementReportsAnUnwritableDirectory(t *testing.T) {
+	t.Parallel()
 	if os.Getuid() == 0 {
 		t.Skip("directory permissions do not bind root")
 	}

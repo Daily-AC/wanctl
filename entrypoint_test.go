@@ -16,15 +16,9 @@ import (
 // who ran it on a controller-only box to see what the command does turned that
 // box into a controlled device. It prints the help and changes nothing now.
 func TestBareInvocationPrintsHelpAndTouchesNothing(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds a binary")
-	}
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "wanctl")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
-	cfg := filepath.Join(dir, "config")
+	t.Parallel()
+	bin := buildWanctl(t)
+	cfg := filepath.Join(t.TempDir(), "config")
 
 	cmd := exec.Command(bin)
 	// A relay is deliberately not configured: printing help must not reach the
@@ -54,16 +48,10 @@ func TestBareInvocationPrintsHelpAndTouchesNothing(t *testing.T) {
 // An unknown subcommand still fails; printing help for no arguments must not
 // turn typos into successes.
 func TestUnknownSubcommandStillFails(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds a binary")
-	}
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "wanctl")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	t.Parallel()
+	bin := buildWanctl(t)
 	cmd := exec.Command(bin, "not-a-command")
-	cmd.Env = append(os.Environ(), "WANCTL_CONFIG_DIR="+filepath.Join(dir, "config"))
+	cmd.Env = append(os.Environ(), "WANCTL_CONFIG_DIR="+filepath.Join(t.TempDir(), "config"))
 	if out, err := cmd.CombinedOutput(); err == nil {
 		t.Fatalf("unknown subcommand exited 0:\n%s", out)
 	}

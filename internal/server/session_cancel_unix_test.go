@@ -142,6 +142,7 @@ func TestCancelStopsTheRestOfTheLineAndResetsTheSession(t *testing.T) {
 // inside the kill while that request finishes normally, which is exactly the
 // interleaving that used to kill an uncancelled command with exit 137.
 func TestCancelFromAnEarlierRequestCannotReachTheNext(t *testing.T) {
+	t.Parallel()
 	session := newTestSession(t)
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -153,22 +154,40 @@ func TestCancelFromAnEarlierRequestCannotReachTheNext(t *testing.T) {
 		return session.container.Kill()
 	})
 
+	dir := t.TempDir()
+	startedFile := filepath.Join(dir, "started")
+	finishedFile := filepath.Join(dir, "finished")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	first := runAsync(session, ctx, "/bin/sleep 1")
+	first := runAsync(session, ctx, "touch "+startedFile+"; /bin/sleep 0.2; touch "+finishedFile)
 
-	time.Sleep(200 * time.Millisecond) // the command is running, the gate is armed
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first command never started")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	cancel()
 	<-entered // the cancel is inside the kill and cannot proceed
 
-	// The first command finishes on its own (the sleep is only a second) and
-	// then tries to disarm. It must block until the cancellation it armed has
-	// resolved, or that cancellation would still be in flight when the next
-	// command starts.
+	// Wait until the first command genuinely finishes on its own, then verify
+	// disarm remains blocked until the cancellation it armed has resolved.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if _, err := os.Stat(finishedFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first command never finished")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	select {
 	case r := <-first:
 		t.Fatalf("the request returned (%d, %v) while its own cancellation was still running", r.code, r.err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	close(release)
@@ -524,6 +543,7 @@ func TestContainerKillsOnce(t *testing.T) {
 // sessionWaitDelay when an escaped descendant holds stdout — and all that time
 // the group's number may already belong to someone else (#110).
 func TestContainerIsSpentWhenTheShellIsReaped(t *testing.T) {
+	t.Parallel()
 	session := newTestSession(t)
 	shell := session.cmd.Process.Pid
 	pidFile := filepath.Join(t.TempDir(), "escaped.pid")
@@ -558,6 +578,7 @@ func TestContainerIsSpentWhenTheShellIsReaped(t *testing.T) {
 // dropped the group's number, and the job kept running with nothing left that
 // could name it.
 func TestBackgroundJobEndsWithTheShell(t *testing.T) {
+	t.Parallel()
 	session := newTestSession(t)
 	pidFile := filepath.Join(t.TempDir(), "bg.pid")
 	session.Exec("/bin/sleep 600 </dev/null >/dev/null 2>&1 & echo $! > "+pidFile+"; exit", io.Discard)
@@ -583,21 +604,33 @@ func TestShellThatCannotBeContainedIsCleanedUp(t *testing.T) {
 	captureSession = func(cmd *exec.Cmd) (*sessionContainer, error) { return nil, injected }
 	t.Cleanup(func() { captureSession = restore })
 
-	settle := func() {
-		for range 40 {
-			runtime.GC()
-			time.Sleep(25 * time.Millisecond)
+	prev, stable := -1, 0
+	for range 100 {
+		runtime.GC()
+		cur := runtime.NumGoroutine()
+		if cur == prev {
+			stable++
+			if stable >= 2 {
+				break
+			}
+		} else {
+			prev, stable = cur, 0
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	settle()
 	before := runtime.NumGoroutine()
 	for range 3 {
 		if _, err := NewShellSession(wrapper); !errors.Is(err, injected) {
 			t.Fatalf("NewShellSession = %v, want the injected failure", err)
 		}
 	}
-	settle()
-	if after := runtime.NumGoroutine(); after > before+1 {
+	after := runtime.NumGoroutine()
+	for deadline := time.Now().Add(time.Second); after > before+1 && time.Now().Before(deadline); {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+		after = runtime.NumGoroutine()
+	}
+	if after > before+1 {
 		t.Fatalf("three failed starts left %d goroutines behind (%d -> %d)", after-before, before, after)
 	}
 }

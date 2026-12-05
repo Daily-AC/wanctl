@@ -119,6 +119,7 @@ func TestSessionLockDuringMonitorStartupKeepsExactError(t *testing.T) {
 }
 
 func TestSessionStateFallbackRetainsDesktopChecks(t *testing.T) {
+	t.Parallel()
 	for _, state := range []int32{wtsSessionUnlocked, wtsSessionUnknown} {
 		for _, desktopErr := range []error{nil, ErrLocked} {
 			for _, action := range []string{"screenshot", "act"} {

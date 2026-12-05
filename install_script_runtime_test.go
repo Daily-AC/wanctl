@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,105 +27,42 @@ var (
 	installTestRSAKey  *rsa.PrivateKey
 	installTestRSAPEM  string
 	installTestRSAErr  error
+
+	installTestBinOnce sync.Once
+	installTestBinDir  string
+	installTestBinErr  error
 )
 
-func getInstallTestRSAKey(t *testing.T) (*rsa.PrivateKey, string) {
+func getInstallTestBinDir(t *testing.T) string {
 	t.Helper()
-	installTestRSAOnce.Do(func() {
-		var key *rsa.PrivateKey
-		key, installTestRSAErr = rsa.GenerateKey(rand.Reader, 2048)
-		if installTestRSAErr != nil {
-			return
-		}
-		var der []byte
-		der, installTestRSAErr = x509.MarshalPKIXPublicKey(&key.PublicKey)
-		if installTestRSAErr != nil {
-			return
-		}
-		installTestRSAKey = key
-		installTestRSAPEM = strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
-	})
-	if installTestRSAErr != nil {
-		t.Fatal(installTestRSAErr)
-	}
-	return installTestRSAKey, installTestRSAPEM
-}
-
-type installHarness struct {
-	root       string
-	scriptPath string
-	distDir    string
-	binDir     string
-	homeDir    string
-	destPath   string
-	rsaKey     *rsa.PrivateKey
-}
-
-func newInstallHarness(t *testing.T) *installHarness {
-	t.Helper()
-	if _, err := exec.LookPath("openssl"); err != nil {
-		t.Fatalf("real openssl binary is required for install.sh verification tests: %v", err)
-	}
-	root := t.TempDir()
-	distDir := filepath.Join(root, "dist")
-	binDir := filepath.Join(root, "bin")
-	homeDir := filepath.Join(root, "home")
-	destPath := filepath.Join(root, "installed", "wanctl")
-	for _, dir := range []string{distDir, binDir, homeDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Reuse one 2048-bit RSA test signing keypair across subtests and render
-	// scripts/install.sh.in with the exact substitutions build-release.sh performs.
-	rsaKey, pubPEM := getInstallTestRSAKey(t)
-
-	tmpl, err := os.ReadFile(filepath.Join("scripts", "install.sh.in"))
-	if err != nil {
-		t.Fatalf("read scripts/install.sh.in: %v", err)
-	}
-	rendered := strings.NewReplacer(
-		"@WANCTL_RELEASE_RSA_PUBLIC_KEY_PEM@", pubPEM,
-		"@WANCTL_RELEASE_BASE@", "https://releases.example.invalid",
-		"@WANCTL_DEFAULT_RELAY@", "",
-	).Replace(string(tmpl))
-	if strings.Contains(rendered, "@WANCTL_") {
-		t.Fatalf("unsubstituted @WANCTL_ placeholder left in rendered install.sh")
-	}
-	scriptPath := filepath.Join(root, "install.sh")
-	if err := os.WriteFile(scriptPath, []byte(rendered), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Build a hermetic PATH containing symlinks ONLY to real system utilities
-	// (including real openssl) plus our curl/uname shims, so any wanctl already
-	// installed on the host cannot interfere with `command -v wanctl`.
-	requiredTools := []string{"openssl", "awk", "mktemp", "rm", "cat", "wc", "tr", "cp", "chmod", "mv", "mkdir", "dirname", "dd"}
-	for _, tool := range requiredTools {
-		p, err := exec.LookPath(tool)
-		if err != nil {
-			t.Fatalf("required host tool %q not found on PATH: %v", tool, err)
-		}
-		if err := os.Symlink(p, filepath.Join(binDir, tool)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	hasHasher := false
-	for _, tool := range []string{"sha256sum", "shasum"} {
-		if p, err := exec.LookPath(tool); err == nil {
-			if err := os.Symlink(p, filepath.Join(binDir, tool)); err != nil {
-				t.Fatal(err)
+	installTestBinOnce.Do(func() {
+		// Build a hermetic immutable PATH containing symlinks ONLY to real system
+		// utilities (including real openssl) plus our curl/uname shims. Caching in
+		// a user-private content-addressed dir avoids re-writing identical #! shims
+		// per test (which macOS syspolicyd serializes at ~300ms per fresh inode).
+		requiredTools := []string{"openssl", "awk", "mktemp", "rm", "cat", "wc", "tr", "cp", "chmod", "mv", "mkdir", "dirname", "dd"}
+		links := make([][2]string, 0, len(requiredTools)+2)
+		for _, tool := range requiredTools {
+			p, err := exec.LookPath(tool)
+			if err != nil {
+				installTestBinErr = fmt.Errorf("required host tool %q not found on PATH: %w", tool, err)
+				return
 			}
-			hasHasher = true
+			links = append(links, [2]string{tool, p})
 		}
-	}
-	if !hasHasher {
-		t.Fatal("neither sha256sum nor shasum found on host PATH")
-	}
-
-	// Mock curl: enforces HTTPS/TLS flags from install.sh and copies local files from MOCK_DIST_DIR.
-	curlShim := `#!/bin/sh
+		hasHasher := false
+		for _, tool := range []string{"sha256sum", "shasum"} {
+			if p, err := exec.LookPath(tool); err == nil {
+				links = append(links, [2]string{tool, p})
+				hasHasher = true
+			}
+		}
+		if !hasHasher {
+			installTestBinErr = fmt.Errorf("neither sha256sum nor shasum found on host PATH")
+			return
+		}
+		// Mock curl: enforces HTTPS/TLS flags from install.sh and copies local files from MOCK_DIST_DIR.
+		const curlShim = `#!/bin/sh
 set -eu
 out=""
 url=""
@@ -153,12 +91,8 @@ src="$MOCK_DIST_DIR/$file"
 [ -f "$src" ] || { echo "mock curl: 404 $file" >&2; exit 22; }
 cp "$src" "$out"
 `
-	if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlShim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Mock uname: returns deterministic OS/arch/operating-system values.
-	unameShim := `#!/bin/sh
+		// Mock uname: returns deterministic OS/arch/operating-system values.
+		const unameShim = `#!/bin/sh
 set -eu
 case "${1:-}" in
   -s) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
@@ -167,18 +101,145 @@ case "${1:-}" in
   *) printf '%s\n' "${MOCK_UNAME_S:-Linux}" ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte(unameShim), 0o755); err != nil {
+		h := sha256.New()
+		for _, kv := range links {
+			fmt.Fprintf(h, "%s=%s\n", kv[0], kv[1])
+		}
+		fmt.Fprintf(h, "\x00%s\x00%s", curlShim, unameShim)
+		dir := filepath.Join(os.TempDir(), fmt.Sprintf("wanctl-installbin-%d-%x", os.Getuid(), h.Sum(nil)[:8]))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			installTestBinErr = err
+			return
+		}
+		for _, kv := range links {
+			dst := filepath.Join(dir, kv[0])
+			if _, err := os.Lstat(dst); err != nil {
+				_ = os.Symlink(kv[1], dst)
+			}
+		}
+		for _, shim := range [][2]string{{"curl", curlShim}, {"uname", unameShim}} {
+			dst := filepath.Join(dir, shim[0])
+			if fi, err := os.Stat(dst); err == nil && !fi.IsDir() && fi.Size() == int64(len(shim[1])) {
+				continue
+			}
+			tmp, err := os.CreateTemp(dir, shim[0]+"-*")
+			if err != nil {
+				installTestBinErr = err
+				return
+			}
+			tmpName := tmp.Name()
+			if _, err := tmp.WriteString(shim[1]); err != nil {
+				tmp.Close()
+				os.Remove(tmpName)
+				installTestBinErr = err
+				return
+			}
+			if err := tmp.Chmod(0o755); err != nil {
+				tmp.Close()
+				os.Remove(tmpName)
+				installTestBinErr = err
+				return
+			}
+			if err := tmp.Close(); err != nil {
+				os.Remove(tmpName)
+				installTestBinErr = err
+				return
+			}
+			if err := os.Rename(tmpName, dst); err != nil {
+				os.Remove(tmpName)
+				if _, serr := os.Stat(dst); serr != nil {
+					installTestBinErr = err
+					return
+				}
+			}
+		}
+		installTestBinDir = dir
+	})
+	if installTestBinErr != nil {
+		t.Fatal(installTestBinErr)
+	}
+	return installTestBinDir
+}
+
+func getInstallTestRSAKey(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
+	installTestRSAOnce.Do(func() {
+		var key *rsa.PrivateKey
+		key, installTestRSAErr = rsa.GenerateKey(rand.Reader, 2048)
+		if installTestRSAErr != nil {
+			return
+		}
+		var der []byte
+		der, installTestRSAErr = x509.MarshalPKIXPublicKey(&key.PublicKey)
+		if installTestRSAErr != nil {
+			return
+		}
+		installTestRSAKey = key
+		installTestRSAPEM = strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
+	})
+	if installTestRSAErr != nil {
+		t.Fatal(installTestRSAErr)
+	}
+	return installTestRSAKey, installTestRSAPEM
+}
+
+type installHarness struct {
+	root        string
+	scriptPath  string
+	distDir     string
+	binDir      string
+	existingDir string
+	homeDir     string
+	destPath    string
+	rsaKey      *rsa.PrivateKey
+}
+
+func newInstallHarness(t *testing.T) *installHarness {
+	t.Helper()
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Fatalf("real openssl binary is required for install.sh verification tests: %v", err)
+	}
+	root := t.TempDir()
+	distDir := filepath.Join(root, "dist")
+	existingDir := filepath.Join(root, "existing")
+	homeDir := filepath.Join(root, "home")
+	destPath := filepath.Join(root, "installed", "wanctl")
+	for _, dir := range []string{distDir, existingDir, homeDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Reuse one 2048-bit RSA test signing keypair across subtests and render
+	// scripts/install.sh.in with the exact substitutions build-release.sh performs.
+	rsaKey, pubPEM := getInstallTestRSAKey(t)
+
+	tmpl, err := os.ReadFile(filepath.Join("scripts", "install.sh.in"))
+	if err != nil {
+		t.Fatalf("read scripts/install.sh.in: %v", err)
+	}
+	rendered := strings.NewReplacer(
+		"@WANCTL_RELEASE_RSA_PUBLIC_KEY_PEM@", pubPEM,
+		"@WANCTL_RELEASE_BASE@", "https://releases.example.invalid",
+		"@WANCTL_DEFAULT_RELAY@", "",
+	).Replace(string(tmpl))
+	if strings.Contains(rendered, "@WANCTL_") {
+		t.Fatalf("unsubstituted @WANCTL_ placeholder left in rendered install.sh")
+	}
+	scriptPath := filepath.Join(root, "install.sh")
+	if err := os.WriteFile(scriptPath, []byte(rendered), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	return &installHarness{
-		root:       root,
-		scriptPath: scriptPath,
-		distDir:    distDir,
-		binDir:     binDir,
-		homeDir:    homeDir,
-		destPath:   destPath,
-		rsaKey:     rsaKey,
+		root:        root,
+		scriptPath:  scriptPath,
+		distDir:     distDir,
+		binDir:      getInstallTestBinDir(t),
+		existingDir: existingDir,
+		homeDir:     homeDir,
+		destPath:    destPath,
+		rsaKey:      rsaKey,
 	}
 }
 
@@ -232,7 +293,7 @@ func (h *installHarness) stageSignedRelease(t *testing.T, version string, items 
 
 func (h *installHarness) installMockExistingWanctl(t *testing.T, installedVersion string) string {
 	t.Helper()
-	p := filepath.Join(h.binDir, "wanctl")
+	p := filepath.Join(h.existingDir, "wanctl")
 	script := "#!/bin/sh\nif [ \"${1:-}\" = version ]; then printf '%s\\n' '" + installedVersion + "'; exit 0; fi\nexit 0\n"
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -248,7 +309,7 @@ func (h *installHarness) run(t *testing.T, unameS, unameM, unameO, dest string) 
 	cmd := exec.Command("/bin/sh", h.scriptPath)
 	cmd.Dir = h.root
 	cmd.Env = []string{
-		"PATH=" + h.binDir,
+		"PATH=" + h.existingDir + string(os.PathListSeparator) + h.binDir,
 		"HOME=" + h.homeDir,
 		"TMPDIR=" + h.root,
 		"MOCK_DIST_DIR=" + h.distDir,
@@ -262,6 +323,7 @@ func (h *installHarness) run(t *testing.T, unameS, unameM, unameO, dest string) 
 }
 
 func TestInstallScript_ValidRSAAndSHA256Succeeds(t *testing.T) {
+	t.Parallel()
 	h := newInstallHarness(t)
 	payload := []byte("#!/bin/sh\necho wanctl-v0.26.0-linux-amd64\n")
 	h.stageSignedRelease(t, "v0.26.0", []testArtifact{
@@ -289,6 +351,7 @@ func TestInstallScript_ValidRSAAndSHA256Succeeds(t *testing.T) {
 }
 
 func TestInstallScript_RejectsTamperedManifest(t *testing.T) {
+	t.Parallel()
 	h := newInstallHarness(t)
 	payload := []byte("#!/bin/sh\necho clean-binary\n")
 	raw := h.stageSignedRelease(t, "v0.26.0", []testArtifact{
@@ -314,6 +377,7 @@ func TestInstallScript_RejectsTamperedManifest(t *testing.T) {
 }
 
 func TestInstallScript_RejectsTamperedBinarySameSize(t *testing.T) {
+	t.Parallel()
 	h := newInstallHarness(t)
 	goodPayload := []byte("#!/bin/sh\necho GOOD_PAYLOAD_0001\n")
 	evilPayload := []byte("#!/bin/sh\necho EVIL_PAYLOAD_0001\n")
@@ -343,6 +407,7 @@ func TestInstallScript_RejectsTamperedBinarySameSize(t *testing.T) {
 }
 
 func TestInstallScript_RejectsDowngradeAndSameVersion(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		installed string
@@ -353,6 +418,7 @@ func TestInstallScript_RejectsDowngradeAndSameVersion(t *testing.T) {
 		{"same_version", "v0.26.0", "v0.26.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newInstallHarness(t)
 			existingPath := h.installMockExistingWanctl(t, tc.installed)
 			beforeBytes, err := os.ReadFile(existingPath)
@@ -382,6 +448,7 @@ func TestInstallScript_RejectsDowngradeAndSameVersion(t *testing.T) {
 // contract: a device running a pre-release (v0.26.0-beta.1) MUST be allowed to
 // upgrade to the corresponding stable release (v0.26.0).
 func TestInstallScript_AllowsBetaToStableUpgrade(t *testing.T) {
+	t.Parallel()
 	h := newInstallHarness(t)
 	existingPath := h.installMockExistingWanctl(t, "v0.26.0-beta.1")
 	stablePayload := []byte("#!/bin/sh\necho wanctl-v0.26.0-stable\n")
@@ -403,6 +470,7 @@ func TestInstallScript_AllowsBetaToStableUpgrade(t *testing.T) {
 }
 
 func TestInstallScript_MultiArtifactSelectsExactBinary(t *testing.T) {
+	t.Parallel()
 	linuxBin := []byte("#!/bin/sh\necho EXACT_LINUX_AMD64_RAW\n")
 	linuxTar := []byte("FAKE_TAR_GZ_ARCHIVE_NOT_A_BINARY_LINUX_AMD64")
 	androidBin := []byte("#!/bin/sh\necho EXACT_ANDROID_ARM64_RAW\n")
@@ -433,6 +501,7 @@ func TestInstallScript_MultiArtifactSelectsExactBinary(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newInstallHarness(t)
 			h.stageSignedRelease(t, "v0.30.0", manifestItems)
 

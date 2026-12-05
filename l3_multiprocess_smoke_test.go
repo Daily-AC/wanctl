@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -168,16 +167,9 @@ func waitRelayHealthy(t *testing.T, proc *managedProc, addr string) {
 // drives separate OS processes (wanctl relay, wanctl agent, wanctl CLI
 // invocations) end-to-end across BOTH HTTP long-poll and WebSocket transports.
 func TestL3_MultiProcessBinarySmoke(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
-	binName := "wanctl"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	binPath := filepath.Join(root, binName)
-	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build wanctl binary: %v\n%s", err, out)
-	}
+	binPath := buildWanctlShared(t)
 
 	const smokeToken = "wanctl_l3_smoke_token_0000000000000000000001"
 	relayAddr := allocLoopbackAddr(t)
@@ -200,6 +192,7 @@ func TestL3_MultiProcessBinarySmoke(t *testing.T) {
 	for _, tr := range []string{"http", "ws"} {
 		tr := tr
 		t.Run("transport="+tr, func(t *testing.T) {
+			t.Parallel()
 			subRoot := t.TempDir()
 			agentHome := filepath.Join(subRoot, "agent-home")
 			agentCfg := filepath.Join(subRoot, "agent-cfg")

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"wanctl/internal/admission"
+	"wanctl/internal/httpstream"
 	"wanctl/internal/sessionauth"
 	"wanctl/internal/wsconn"
 )
@@ -424,7 +426,10 @@ func TestPeerEndpointsReturnTransportUnion(t *testing.T) {
 }
 
 func TestHTTPControllerSessionClosesWhenWSAgentDoesNotConnect(t *testing.T) {
+	t.Parallel()
 	r := New(EnvTokenStore("tok-alice:alice"))
+	clk := httpstream.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
+	r.SetClock(clk)
 	s := newPipeRelayServer(t, r.Handler())
 	ctrl := registerWSAgent(t, r, s, "tok-alice", "silent-box")
 	defer ctrl.Close()
@@ -446,12 +451,51 @@ func TestHTTPControllerSessionClosesWhenWSAgentDoesNotConnect(t *testing.T) {
 		t.Fatal("silent WS agent did not receive the open request")
 	}
 
-	started := time.Now()
-	status, _ := downloadHTTP(t, s, "tok-alice", sid, "client")
-	if status != http.StatusGone {
-		t.Fatalf("HTTP controller download status = %d, want 410", status)
+	type downRes struct {
+		status int
+		err    error
 	}
-	if elapsed := time.Since(started); elapsed < 14*time.Second || elapsed > 17*time.Second {
-		t.Fatalf("session closed after %v, want approximately 15s", elapsed)
+	downCh := make(chan downRes, 1)
+	go func() {
+		resp, err := s.request(http.MethodGet, fmt.Sprintf("/h/down?session=%s&role=client", sid), "tok-alice", nil)
+		if err != nil {
+			downCh <- downRes{err: err}
+			return
+		}
+		_, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		downCh <- downRes{status: resp.StatusCode, err: err}
+	}()
+
+	// Wait for both bridgeHTTPControllerToWS (agentSessionOpenTimeout=15s) and /h/down (20s).
+	deadline := time.Now().Add(2 * time.Second)
+	for clk.Waiters() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for bridge + /h/down timers (waiters=%d)", clk.Waiters())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// At 14s simulated time the session must still be open.
+	clk.Advance(14 * time.Second)
+	runtime.Gosched()
+	select {
+	case res := <-downCh:
+		t.Fatalf("session closed early at 14s: status=%d err=%v", res.status, res.err)
+	default:
+	}
+
+	// Advancing past 15s (to 15s+1ms) must close the session with 410 Gone immediately.
+	clk.Advance(time.Second + time.Millisecond)
+	select {
+	case res := <-downCh:
+		if res.err != nil {
+			t.Fatalf("HTTP download: %v", res.err)
+		}
+		if res.status != http.StatusGone {
+			t.Fatalf("HTTP controller download status = %d, want 410", res.status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not close after 15s virtual open timeout")
 	}
 }

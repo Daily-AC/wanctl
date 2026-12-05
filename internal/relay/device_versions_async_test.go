@@ -150,6 +150,7 @@ func TestVersionStoreFailureNeverRefusesRegistration(t *testing.T) {
 }
 
 func TestSlowVersionStoreDoesNotBlockAnotherNamespace(t *testing.T) {
+	t.Parallel()
 	entered := make(chan context.Context, 1)
 	store := &versionTestStore{write: func(ctx context.Context, ns, id, w, o string, reported bool) error {
 		if ns == "alice" {

@@ -40,7 +40,7 @@ func filePolicyConn(t *testing.T, allowedRoot string) *tls.Conn {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go ag.Run(ctx)
-	time.Sleep(200 * time.Millisecond)
+	waitAgentRegistered(t, base, "tok", ag.DeviceID())
 
 	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
 	cid, err := transport.LoadOrCreateIdentity()

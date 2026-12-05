@@ -290,6 +290,7 @@ func newDirectHTTPClient(base *http.Client) (*http.Client, func()) {
 // post-commit 503 dedup retries, and abrupt mid-stream Close(), asserting
 // exact byte-for-byte integrity and zero r.resident byte leaks.
 func TestSlabPoolStressOddSizesPartialReadsAndRetries(t *testing.T) {
+	t.Parallel()
 	t.Run("OddSizes_PartialReads_Early503_ConcurrentSessions", func(t *testing.T) {
 		clk := httpstream.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
 		r := New(EnvTokenStore("tok-alice:alice"))

@@ -1,7 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -39,6 +42,33 @@ func connectController(t *testing.T, base string) *transport.DialResult {
 	return dr
 }
 
+// waitAgentRegistered polls /peers until deviceID appears instead of blindly sleeping.
+func waitAgentRegistered(t *testing.T, base, token, deviceID string) {
+	t.Helper()
+	peersURL := httpBase(base) + "/peers"
+	want := []byte(deviceID)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req, err := http.NewRequest(http.MethodGet, peersURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admission.SetBearer(req, token)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && bytes.Contains(body, want) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent %s did not register at %s (last err=%v)", deviceID, peersURL, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func startAgent(t *testing.T, base string, appr policy.Approver, mode policy.Mode) *Agent {
 	t.Helper()
 	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
@@ -53,7 +83,7 @@ func startAgent(t *testing.T, base string, appr policy.Approver, mode policy.Mod
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go ag.Run(ctx)
-	time.Sleep(200 * time.Millisecond)
+	waitAgentRegistered(t, base, "tok", ag.DeviceID())
 	return ag
 }
 

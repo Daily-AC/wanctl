@@ -63,6 +63,7 @@ func (b *launcherOrderBackend) Check(string) error {
 }
 
 func TestLaunchRealLauncherOrderWithAndWithoutTitle(t *testing.T) {
+	t.Parallel()
 	for _, title := range []string{"路人甲", ""} {
 		name := "matching-title"
 		if title == "" {

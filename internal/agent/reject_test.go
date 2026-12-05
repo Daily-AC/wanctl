@@ -15,6 +15,7 @@ import (
 // reports EOF instead of the reason, which is what a shared CI runner caught as
 // "error = EOF, want console capability rejection".
 func TestRejectHandshakeWaitsForController(t *testing.T) {
+	t.Parallel()
 	controller, device := net.Pipe()
 	defer controller.Close()
 
@@ -60,9 +61,14 @@ func (deadlineDeafConn) SetDeadline(time.Time) error     { return nil }
 // A controller that reads its rejection and then goes quiet must not pin the
 // session open indefinitely.
 func TestRejectHandshakeStopsWaitingEventually(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out the linger deadline")
 	}
+	if rejectHandshakeLinger != 3*time.Second {
+		t.Fatalf("rejectHandshakeLinger = %v, want 3s", rejectHandshakeLinger)
+	}
+	const linger = 60 * time.Millisecond
 	rawController, rawDevice := net.Pipe()
 	controller, device := net.Conn(rawController), net.Conn(deadlineDeafConn{rawDevice})
 	defer controller.Close()
@@ -70,7 +76,7 @@ func TestRejectHandshakeStopsWaitingEventually(t *testing.T) {
 	start := time.Now()
 	returned := make(chan struct{})
 	go func() {
-		rejectHandshake(device, protocol.Message{Kind: protocol.KindReject, Reason: "denied"})
+		rejectHandshakeWithLinger(device, protocol.Message{Kind: protocol.KindReject, Reason: "denied"}, linger)
 		close(returned)
 	}()
 	if _, err := protocol.ReadMessage(controller); err != nil {
@@ -79,10 +85,10 @@ func TestRejectHandshakeStopsWaitingEventually(t *testing.T) {
 
 	select {
 	case <-returned:
-		if waited := time.Since(start); waited < rejectHandshakeLinger {
-			t.Fatalf("gave up after %v, want at least %v", waited, rejectHandshakeLinger)
+		if waited := time.Since(start); waited < linger {
+			t.Fatalf("gave up after %v, want at least %v", waited, linger)
 		}
-	case <-time.After(rejectHandshakeLinger + 2*time.Second):
+	case <-time.After(linger + 2*time.Second):
 		t.Fatal("silent controller pinned the session open past the linger deadline")
 	}
 }

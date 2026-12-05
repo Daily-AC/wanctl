@@ -50,6 +50,93 @@ func (s *agentGrantTokens) issue(token string, access delegation.Access) {
 	s.other[token] = access
 }
 func (s *agentGrantTokens) revoke() { s.mu.Lock(); s.revoked = true; s.mu.Unlock() }
+func (s *agentGrantTokens) setExpiry(exp time.Time) {
+	s.mu.Lock()
+	s.access.ExpiresAt = exp
+	s.mu.Unlock()
+}
+
+// withTempConfigDir temporarily sets WANCTL_CONFIG_DIR to a fresh TempDir for
+// synchronous Agent construction in a non-parallel parent test so its subtests
+// can run concurrently with t.Parallel() without calling t.Setenv.
+func withTempConfigDir(t *testing.T, fn func()) {
+	t.Helper()
+	prev, had := os.LookupEnv("WANCTL_CONFIG_DIR")
+	if err := os.Setenv("WANCTL_CONFIG_DIR", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if had {
+			_ = os.Setenv("WANCTL_CONFIG_DIR", prev)
+		} else {
+			_ = os.Unsetenv("WANCTL_CONFIG_DIR")
+		}
+	}()
+	fn()
+}
+
+type preparedDelegation struct {
+	a    *Agent
+	ts   *agentGrantTokens
+	srv  *httptest.Server
+	base string
+}
+
+func prepareDelegationAgent(t *testing.T, agentTransport string, mode policy.Mode, autoTrust bool) preparedDelegation {
+	t.Helper()
+	ts := &agentGrantTokens{}
+	r := relay.New(ts)
+	srv := httptest.NewServer(r.Handler())
+	t.Cleanup(srv.Close)
+	base := "ws" + strings.TrimPrefix(srv.URL, "http")
+	var a *Agent
+	var err error
+	withTempConfigDir(t, func() {
+		a, err = New(Options{RelayURL: base, Token: "owner", Name: "allowed", Mode: mode, AutoYes: autoTrust, Transport: agentTransport})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.Close)
+	return preparedDelegation{a: a, ts: ts, srv: srv, base: base}
+}
+
+func (p preparedDelegation) start(t *testing.T, controllerTransport string, ttl time.Duration) delegationFixture {
+	t.Helper()
+	t.Cleanup(func() {
+		p.a.Close()
+		p.srv.Close()
+	})
+	cid, err := transport.IdentityFromSeed(bytes.Repeat([]byte{19}, 32), "delegated-test-controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "alice/" + p.a.DeviceID()
+	p.ts.mu.Lock()
+	p.ts.access = delegation.Access{Namespace: "alice", CredentialID: "delegated-credential", Delegated: true, GrantID: "delegated-grant", ExpiresAt: time.Now().Add(time.Minute), ControllerFingerprint: cid.Fingerprint, Devices: []delegation.Device{{Namespace: "alice", ID: p.a.DeviceID(), Fingerprint: p.a.id.Fingerprint}}}
+	p.ts.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	go p.a.Run(ctx)
+	known := transport.NewMemStore()
+	if err := known.Pin(target, p.a.id.Fingerprint, false); err != nil {
+		t.Fatal(err)
+	}
+	c := client.NewWith(cid, known, p.base, "delegate", controllerTransport)
+	c.SetLabel("delegated test")
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		peers, err := c.Peers(ctx)
+		if err == nil && len(peers) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent never registered: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.ts.setExpiry(time.Now().Add(ttl))
+	return delegationFixture{a: p.a, c: c, tokens: p.ts, ctx: ctx, target: target, relayURL: p.base, ctlTransport: controllerTransport}
+}
 
 type delegationFixture struct {
 	a            *Agent

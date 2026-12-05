@@ -134,6 +134,7 @@ func acknowledge(q *sideQueue, ack uint64) {
 // for the write the others wait on, and a write further ahead than the window
 // is sent back unread to be tried again.
 func TestResidentBytesBehindAGapStayWithinTheBudget(t *testing.T) {
+	t.Parallel()
 	r, s, sid := tunnelSession(t)
 	const limit = 8 * mebibyte // a window of 6 writes
 	setDirectionLimit(s.toAgent, limit)
@@ -207,6 +208,7 @@ func dialPair(t *testing.T, url, sid string, hc *http.Client) (client, agent net
 // direction's budget: the writer is held back instead, and goes on as soon as
 // the reader catches up, with every byte intact.
 func TestResidentBytesQueuedForAnIdleReader(t *testing.T) {
+	t.Parallel()
 	r, s, sid := tunnelSession(t)
 	srv := httptest.NewServer(r.Handler())
 	defer srv.Close()
@@ -281,6 +283,7 @@ func windowTake(t *testing.T, r *Relay, sid string, ack, want uint64, max int) *
 // relay's to hold, so a reader that takes chunks and never acknowledges them
 // holds the writer back as surely as one that never reads.
 func TestResidentBytesCountChunksAReaderNeverAcknowledged(t *testing.T) {
+	t.Parallel()
 	r, s, sid := tunnelSession(t)
 	const limit = 8 * mebibyte
 	setDirectionLimit(s.toAgent, limit)
@@ -366,6 +369,7 @@ func mustHold(t *testing.T, done <-chan bool, what string) {
 // Every session on a relay draws on one budget, so many sessions that each
 // stay inside their own cannot add up to more than it.
 func TestResidentBytesRelayWideBudget(t *testing.T) {
+	t.Parallel()
 	r := New(EnvTokenStore("tok-alice:alice,tok-bob:bob"))
 	r.resident.limit = 4 * mebibyte
 	a := tenantSession(t, r, "sess-a", "alice")
@@ -392,6 +396,7 @@ func TestResidentBytesRelayWideBudget(t *testing.T) {
 // account that never reads what it queues holds back its own writes and no
 // one else's.
 func TestResidentBytesNamespaceShare(t *testing.T) {
+	t.Parallel()
 	r := New(EnvTokenStore("tok-alice:alice,tok-bob:bob"))
 	r.resident.nsLimit = 3 * mebibyte
 	a1 := tenantSession(t, r, "sess-a1", "alice")
@@ -416,6 +421,7 @@ func TestResidentBytesNamespaceShare(t *testing.T) {
 // waiting, and whatever the session held goes back to the relay however it
 // ended: nothing that left the registry stays counted.
 func TestResidentBytesReleasedWhenSessionsEnd(t *testing.T) {
+	t.Parallel()
 	r := New(EnvTokenStore("tok-alice:alice"))
 	h := r.Handler()
 	// fill leaves a session holding bytes in every state there is: queued,
@@ -523,6 +529,7 @@ func (l *lostOnce) RoundTrip(req *http.Request) (*http.Response, error) {
 // after it, far past the window the relay holds. Those are sent back to be
 // tried again rather than refused outright, so the transfer survives it.
 func TestUploadRetriedBehindAFastWriter(t *testing.T) {
+	t.Parallel()
 	r, _, sid := tunnelSession(t)
 	srv := httptest.NewServer(r.Handler())
 	defer srv.Close()
@@ -602,6 +609,7 @@ func TestCloseCarriesAWritersLastBytes(t *testing.T) {
 // the same time, as the far side's answers do. The budget here is the least
 // that keeps a writer moving (see maxResidentPerDirection).
 func TestTransferCompletesWhileTheBudgetBinds(t *testing.T) {
+	t.Parallel()
 	r, s, sid := tunnelSession(t)
 	const limit = 9 * mebibyte
 	setDirectionLimit(s.toAgent, limit)

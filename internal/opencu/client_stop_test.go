@@ -53,6 +53,7 @@ func waitStopped(t *testing.T, c *Client) {
 
 // A stop the peer announces after a call is recorded without another call.
 func TestClientRecordsAStopAnnouncedBetweenCalls(t *testing.T) {
+	t.Parallel()
 	c, _ := startStopPeer(t, ocutest.BuildStopPeer(t), "after-call")
 	waitStopped(t, c)
 }
@@ -61,12 +62,14 @@ func TestClientRecordsAStopAnnouncedBetweenCalls(t *testing.T) {
 // stop announced then is recorded, and ordinary output then (a large log
 // notification) is read to its end and not taken for a stop.
 func TestClientCloseReadsOutputDeliveredAfterThePeerExits(t *testing.T) {
+	t.Parallel()
 	binary := ocutest.BuildStopPeer(t)
 	for _, tc := range []struct {
 		when    string
 		stopped bool
 	}{{"on-exit", true}, {"late-stop-on-exit", true}, {"late-output-on-exit", false}} {
 		t.Run(tc.when, func(t *testing.T) {
+			t.Parallel()
 			c, _ := startStopPeer(t, binary, tc.when)
 			if c.StoppedByPerson() {
 				t.Fatal("stop recorded before it was announced")
@@ -82,6 +85,7 @@ func TestClientCloseReadsOutputDeliveredAfterThePeerExits(t *testing.T) {
 // Output the client can no longer read (here a non-JSON line) could hide a
 // later stop, so the peer counts as stopped, and no further request is sent.
 func TestClientTreatsUnreadableOutputAsStoppedAndSendsNothing(t *testing.T) {
+	t.Parallel()
 	c, log := startStopPeer(t, ocutest.BuildStopPeer(t), "garbage")
 	waitStopped(t, c)
 	if _, err := c.Call(context.Background(), "get_app_state", json.RawMessage(`{}`)); !errors.Is(err, ErrNotSent) {
@@ -95,6 +99,7 @@ func TestClientTreatsUnreadableOutputAsStoppedAndSendsNothing(t *testing.T) {
 // After the peer's output ended normally, a call is not sent and says so; a
 // clean end is not a stop.
 func TestClientDoesNotSendAfterThePeerExited(t *testing.T) {
+	t.Parallel()
 	c, log := startStopPeer(t, ocutest.BuildStopPeer(t), "exit-after-call")
 	select {
 	case <-c.readDone:
@@ -111,6 +116,7 @@ func TestClientDoesNotSendAfterThePeerExited(t *testing.T) {
 
 // Other log notifications are not a stop.
 func TestClientIgnoresOtherNotifications(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command(ocutest.Build(t))
 	cmd.Env = append(os.Environ(), "OPENCU_TEST_LOG="+t.TempDir()+"/calls")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

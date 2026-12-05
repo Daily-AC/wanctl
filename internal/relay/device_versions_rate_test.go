@@ -23,6 +23,7 @@ type rateVersionRecord struct {
 // Send a burst rather than waiting for an ACK/write after every message: the
 // required behavior deliberately drops intermediate pending values.
 func TestInvariant6VersionsValidationIsolationAndRate(t *testing.T) {
+	t.Parallel()
 	t.Run("rate", func(t *testing.T) {
 		if deviceVersionWriteInterval != 10*time.Second {
 			t.Fatal("production rate changed")

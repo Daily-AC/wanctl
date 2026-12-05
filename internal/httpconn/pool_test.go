@@ -109,6 +109,7 @@ func TestWriteStreamingCrossesBatchBoundariesAndCapsPending(t *testing.T) {
 // writeLoop may still be reading req.Body after client.Do returns. Retries and
 // subsequent writes must never race with that in-flight writeLoop.
 func TestUploadSlabSafeAcrossEarly503Reply(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		received = make(map[uint64][]byte)

@@ -135,10 +135,19 @@ type Service struct {
 	pend      map[string]*pending
 	pairs     map[string]*pendingPair // keyed by controller fingerprint
 	subs      map[chan struct{}]struct{}
-	trustedFn func() []TrustedController // supplies the trusted-controller list (set by the agent)
-	pendingFn func(Pending)              // best-effort observer; never runs on the approval path
-	pairingFn func(PendingPairing)       // best-effort observer; called only for a new pairing entry
-	notified  map[string]time.Time       // fingerprints recently reported to pairingFn (pairNotifyWindow)
+	trustedFn func() []TrustedController           // supplies the trusted-controller list (set by the agent)
+	pendingFn func(Pending)                        // best-effort observer; never runs on the approval path
+	pairingFn func(PendingPairing)                 // best-effort observer; called only for a new pairing entry
+	notified  map[string]time.Time                 // fingerprints recently reported to pairingFn (pairNotifyWindow)
+	after     func(time.Duration) <-chan time.Time // optional timer seam for tests; nil uses time.After
+}
+
+// SetAfter installs a timer function used by Ask to wait for approval expiry
+// (nil restores time.After). Intended for deterministic tests.
+func (s *Service) SetAfter(fn func(time.Duration) <-chan time.Time) {
+	s.mu.Lock()
+	s.after = fn
+	s.mu.Unlock()
 }
 
 // SetTimeout changes how long Ask and AskPair wait for a decision, and returns
@@ -395,7 +404,11 @@ func (s *Service) Ask(req policy.Request) policy.Decision {
 	s.mu.Lock()
 	hasFrontend := len(s.subs) > 0
 	wait := s.timeout
+	after := s.after
 	s.mu.Unlock()
+	if after == nil {
+		after = time.After
+	}
 	if !hasFrontend {
 		// No console front-end is listening (headless: no portal session, no TTY
 		// prompt). Deny by default rather than blocking until timeout; operators
@@ -431,7 +444,7 @@ func (s *Service) Ask(req policy.Request) policy.Decision {
 	select {
 	case d := <-p.decided:
 		return d
-	case <-time.After(wait):
+	case <-after(wait):
 		return policy.Decision{Allow: false}
 	}
 }

@@ -16,6 +16,7 @@ import (
 
 // TestBuilds ensures the whole module compiles and vets cleanly.
 func TestBuilds(t *testing.T) {
+	t.Parallel()
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); err != nil {
 		t.Fatalf("build failed: %v\n%s", err, out)
 	}

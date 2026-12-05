@@ -318,10 +318,18 @@ func TestLiveOpenCURefreshWithoutReconnect(t *testing.T) {
 						if dec.Decode(&m) != nil {
 							return
 						}
-						reports <- m["opencu_version"]
+						select {
+						case reports <- m["opencu_version"]:
+						case <-r.Context().Done():
+							return
+						}
 					}
 				} else if r.URL.Path == "/h/poll" {
-					reports <- r.URL.Query().Get("opencu_version")
+					select {
+					case reports <- r.URL.Query().Get("opencu_version"):
+					case <-r.Context().Done():
+						return
+					}
 					select {
 					case <-time.After(10 * time.Millisecond):
 					case <-r.Context().Done():

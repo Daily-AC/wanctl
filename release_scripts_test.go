@@ -6,17 +6,20 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	wanrelease "wanctl/internal/release"
 )
 
 func TestCheckPromotion(t *testing.T) {
+	t.Parallel()
 	script, err := filepath.Abs("scripts/check-promotion.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +35,7 @@ func TestCheckPromotion(t *testing.T) {
 		{name: "highest beta is ten", highestMismatch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			git := func(args ...string) string {
 				t.Helper()
@@ -114,6 +118,7 @@ func TestCheckPromotion(t *testing.T) {
 // both signatures and validation run the real scripts and manifest tool. No
 // production key, Android SDK, GitHub write or multi-platform compiler is used.
 func TestReleaseScriptsBetaAndStable(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds the manifest tool")
 	}
@@ -176,18 +181,23 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("WANCTL_RELEASE_SIGNING_KEY", base64.StdEncoding.EncodeToString(priv.Seed()))
-	t.Setenv("WANCTL_RELEASE_RSA_KEY", base64.StdEncoding.EncodeToString(x509.MarshalPKCS1PrivateKey(rsaKey)))
-	t.Setenv("WANCTL_RELEASE_PREVIOUS_PUBLIC_KEYS", "")
-	t.Setenv("WANCTL_RELEASE_BASE", "https://example.invalid/releases/latest/download")
-	t.Setenv("WANCTL_SKIP_APK", "")
-	t.Setenv("WANCTL_TEST_MANIFEST_TOOL", tool)
-	t.Setenv("ANDROID_NDK_HOME", filepath.Join(root, "ndk"))
-	t.Setenv("PATH", filepath.Join(root, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	capture := filepath.Join(root, "gh-args")
+	baseEnv := append(os.Environ(),
+		"WANCTL_RELEASE_SIGNING_KEY="+base64.StdEncoding.EncodeToString(priv.Seed()),
+		"WANCTL_RELEASE_RSA_KEY="+base64.StdEncoding.EncodeToString(x509.MarshalPKCS1PrivateKey(rsaKey)),
+		"WANCTL_RELEASE_PREVIOUS_PUBLIC_KEYS=",
+		"WANCTL_RELEASE_BASE=https://example.invalid/releases/latest/download",
+		"WANCTL_SKIP_APK=",
+		"WANCTL_TEST_MANIFEST_TOOL="+tool,
+		"ANDROID_NDK_HOME="+filepath.Join(root, "ndk"),
+		"PATH="+filepath.Join(root, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"WANCTL_TEST_GH_ARGS="+capture,
+	)
 	run := func(script string, args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command("sh", append([]string{filepath.Join(root, "scripts", script)}, args...)...)
 		cmd.Dir = root
+		cmd.Env = baseEnv
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -258,8 +268,6 @@ set -eu
 if [ "$2" = view ]; then exit 1; fi
 printf '%s\n' "$@" > "$WANCTL_TEST_GH_ARGS"
 `), 0755)
-	capture := filepath.Join(root, "gh-args")
-	t.Setenv("WANCTL_TEST_GH_ARGS", capture)
 	for _, tag := range []string{"v1.2.3", "v1.2.3-beta.1"} {
 		must("build-release.sh", tag)
 		must("publish-release.sh", tag, "release")
@@ -284,12 +292,34 @@ printf '%s\n' "$@" > "$WANCTL_TEST_GH_ARGS"
 	if out, err := run("validate-release.sh", "v1.2.3", "release"); err == nil || !strings.Contains(out, "missing or unexpected files") {
 		t.Fatalf("stable accepted missing APK: %v %s", err, out)
 	}
+	type badCase struct{ script, suffix string }
+	var badCases []badCase
 	for _, script := range []string{"build-release.sh", "validate-release.sh", "publish-release.sh"} {
 		for _, suffix := range []string{"-beta", "-beta.0", "-beta.01", "-rc.1", "-alpha.1", "-Beta.1", "+meta", "-beta.1+meta", "-beta.1.2"} {
-			if out, err := run(script, "v1.2.3"+suffix, "release", "notes.md"); err == nil || !strings.Contains(out, "invalid release version") {
-				t.Fatalf("%s accepted %s: %v %s", script, suffix, err, out)
-			}
+			badCases = append(badCases, badCase{script, suffix})
 		}
+	}
+	errCh := make(chan string, len(badCases))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, bc := range badCases {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(bc badCase) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			cmd := exec.Command("sh", filepath.Join(root, "scripts", bc.script), "v1.2.3"+bc.suffix, "release", "notes.md")
+			cmd.Dir = root
+			cmd.Env = baseEnv
+			if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "invalid release version") {
+				errCh <- fmt.Sprintf("%s accepted %s: %v %s", bc.script, bc.suffix, err, out)
+			}
+		}(bc)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
 	}
 }
 
