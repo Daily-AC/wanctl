@@ -130,7 +130,7 @@ func (p *PGStore) RecordNotifyHealth(health NotifyHealth) error {
 	_, err := p.db.Exec(
 		`INSERT INTO notify_health
 		   (namespace, device, attempted_at, result, http_status, provider_code, error, consecutive_failures)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $4 = 'success' THEN 0 WHEN $8 > 0 THEN $8 ELSE 1 END)
 		 ON CONFLICT (namespace, device) DO UPDATE
 		   SET attempted_at = EXCLUDED.attempted_at, result = EXCLUDED.result,
 		       http_status = EXCLUDED.http_status, provider_code = EXCLUDED.provider_code,

@@ -945,15 +945,29 @@ func (p *PGStore) ListUsers() ([]string, error) {
 	return scanRows(p.db, scanString, `SELECT DISTINCT namespace FROM users WHERE namespace <> '' ORDER BY namespace`)
 }
 
-// RemoveDevice unbinds a device from a namespace (and any ACL grants or approval-phone designation).
+// RemoveDevice unbinds a device and its device-scoped records from a namespace atomically.
 func (p *PGStore) RemoveDevice(namespace, device string) error {
-	if _, err := p.db.Exec(`DELETE FROM devices WHERE owner_namespace=$1 AND device_id=$2`, namespace, device); err != nil {
-		return err
-	}
-	_, _ = p.db.Exec(`DELETE FROM acl WHERE owner_namespace=$1 AND device=$2`, namespace, device)
-	// A designation must not outlive its device (ADR 0015).
-	_, _ = p.db.Exec(`DELETE FROM approval_phone WHERE namespace=$1 AND device=$2`, namespace, device)
-	return nil
+	return p.withTx(func(tx *sql.Tx) error {
+		stmts := []string{
+			`DELETE FROM devices WHERE owner_namespace=$1 AND device_id=$2`,
+			`DELETE FROM acl WHERE owner_namespace=$1 AND device=$2`,
+			// A designation must not outlive its device (ADR 0015).
+			`DELETE FROM approval_phone WHERE namespace=$1 AND device=$2`,
+			`DELETE FROM device_notify WHERE namespace=$1 AND device=$2`,
+			`DELETE FROM device_lark_approval WHERE namespace=$1 AND device=$2`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(q, namespace, device); err != nil {
+				return err
+			}
+		}
+		if device != "" {
+			if _, err := tx.Exec(`DELETE FROM notify_health WHERE namespace=$1 AND device=$2`, namespace, device); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (p *PGStore) ListACL(namespace string) ([]map[string]any, error) {

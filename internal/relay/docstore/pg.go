@@ -2,6 +2,9 @@ package docstore
 
 import (
 	"database/sql"
+	"errors"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"wanctl/internal/protocol"
 	"wanctl/internal/relay/pgutil"
@@ -77,15 +80,28 @@ func UpsertGroup(db *sql.DB, g protocol.DocGroup) (protocol.DocGroup, error) {
 
 // DeleteGroup removes a group, returning ErrGroupHasArticles if non-empty.
 func DeleteGroup(db *sql.DB, id int) error {
-	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM docs WHERE group_id = $1`, id).Scan(&n); err != nil {
-		return err
-	}
-	if n > 0 {
-		return ErrGroupHasArticles
-	}
-	_, err := db.Exec(`DELETE FROM doc_groups WHERE id = $1`, id)
-	return err
+	return pgutil.WithTx(db, func(tx *sql.Tx) error {
+		var exists int
+		found, err := pgutil.OptionalRow(tx.QueryRow(`SELECT 1 FROM doc_groups WHERE id = $1 FOR UPDATE`, id).Scan(&exists))
+		if err != nil || !found {
+			return err
+		}
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM docs WHERE group_id = $1`, id).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrGroupHasArticles
+		}
+		if _, err := tx.Exec(`DELETE FROM doc_groups WHERE id = $1`, id); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+				return ErrGroupHasArticles
+			}
+			return err
+		}
+		return nil
+	})
 }
 
 // UpsertArticle creates or updates an article by slug, resolving GroupSlug when
