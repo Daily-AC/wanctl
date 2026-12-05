@@ -344,6 +344,7 @@ func pushOverFaultyCarrier(t *testing.T, payload []byte, carrier *faultyCarrier)
 // link a down-poll response is cut short, and before the fix the receiving side
 // swallowed the read error and fed the truncated bytes straight into TLS.
 func TestPushSurvivesTruncatedDownPoll(t *testing.T) {
+	t.Parallel()
 	payload := make([]byte, 20<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -368,6 +369,7 @@ func TestPushSurvivesTruncatedDownPoll(t *testing.T) {
 // TestPushSurvivesDroppedDownPoll covers the other half of a flaky carrier: the
 // down poll itself fails after the relay has already dequeued the bytes.
 func TestPushSurvivesDroppedDownPoll(t *testing.T) {
+	t.Parallel()
 	payload := make([]byte, 8<<20)
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
@@ -497,6 +499,7 @@ func awaitPendingDrains(n int) bool {
 // poll took the first and the retry took the second, overwriting the first's
 // unacknowledged chunk, and the reader silently resumed at the second.
 func TestOverlappingDownPollsOnTheWireDoNotLoseAChunk(t *testing.T) {
+	t.Parallel()
 	r, s, sid := tunnelSession(t)
 	var entered atomic.Int32
 	counted := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -663,6 +666,7 @@ func TestAbandonedPollKeepsItsChunkForTheNextPoll(t *testing.T) {
 // resumes at the chunk after the bytes that were lost — a silent hole in the
 // stream. The read has to fail instead.
 func TestDownPollRetriesOnlyAgainstAnAcknowledgingRelay(t *testing.T) {
+	t.Parallel()
 	// The fault lands on the second data-bearing poll, after one has already
 	// been answered: mid-stream, which is where issue #57 bites.
 	faults := map[string]*faultyCarrier{
@@ -990,6 +994,7 @@ func TestGracefulCloseRetiresASessionAReaderWasParkedOn(t *testing.T) {
 // works through two megabytes. The reviewer's probe hit it on the first
 // attempt for both ways a session ends.
 func TestRetirementWaitsForAPollHoldingAChunk(t *testing.T) {
+	t.Parallel()
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	for _, viaBridge := range []bool{false, true} {
 		name := "peer posts /h/close"

@@ -139,6 +139,7 @@ func windowRelay(payload []byte, up func(seq uint64, body []byte)) *httptest.Ser
 }
 
 func TestLaneFailuresReplay32MiB(t *testing.T) {
+	t.Parallel()
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 2<<20)
 	var mu sync.Mutex
 	uploads := map[uint64][]byte{}
@@ -571,6 +572,7 @@ func (l *slowLink) RoundTrip(req *http.Request) (*http.Response, error) {
 // is the first chunk of a download before its window opens, capped at
 // laneZeroDownMax, so nothing waits behind more than that.
 func TestPollAndHandshakesNeverQueueBehindBulk(t *testing.T) {
+	t.Parallel()
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 1<<20) // 16 MiB
 	var mu sync.Mutex
 	uploaded := 0

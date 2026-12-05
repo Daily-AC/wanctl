@@ -21,6 +21,7 @@ type readResult struct {
 // is the largest frame the protocol carries, with room for the TLS records it
 // travels in, and a message past it ends the connection.
 func TestAcceptedConnReadsUpToTheLargestFrame(t *testing.T) {
+	t.Parallel()
 	got := make(chan readResult, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -62,24 +63,38 @@ func TestAcceptedConnReadsUpToTheLargestFrame(t *testing.T) {
 }
 
 func TestDialedConnReadsUpToTheLargestFrame(t *testing.T) {
+	t.Parallel()
+	done := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer c.CloseNow()
+		go func() {
+			<-done
+			_ = c.CloseNow()
+		}()
 		c.Write(r.Context(), websocket.MessageBinary, make([]byte, MaxMessageBytes))
 		c.Write(r.Context(), websocket.MessageBinary, make([]byte, MaxMessageBytes+1<<20))
-		<-r.Context().Done()
+		select {
+		case <-done:
+		case <-r.Context().Done():
+		}
 	}))
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	nc, _, err := Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
 	if err != nil {
+		close(done)
 		t.Fatal(err)
 	}
-	defer nc.Close()
+	defer func() {
+		close(done)
+		srv.CloseClientConnections()
+		_ = nc.Close()
+	}()
 	got := make(chan readResult, 1)
 	go func() {
 		n, err := io.Copy(io.Discard, nc)

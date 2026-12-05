@@ -11,33 +11,42 @@ import (
 // One namespace cannot grow the HTTP registry without bound by polling a fresh
 // device name each time (audit 2026-08-28, SEC-A-01).
 func TestHTTPPollCapsDistinctDevicesPerNamespace(t *testing.T) {
+	t.Parallel()
 	r := New(EnvTokenStore("tok:teamA"))
 	h := r.Handler()
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	poll := func(device string) int {
-		req, _ := http.NewRequest("GET", srv.URL+"/h/poll?device="+device, nil)
-		req.Header.Set("Authorization", "Bearer tok")
-		ctx, cancel := context.WithTimeout(req.Context(), 60*time.Millisecond)
-		defer cancel()
-		resp, err := http.DefaultClient.Do(req.WithContext(ctx))
-		if err != nil {
-			return 0
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
+	// Exercise the full HTTP handler for all httpAgentsPerNS devices using a
+	// pre-cancelled context so each poll registers immediately without waiting
+	// out the long-poll window (256 * 60ms = 15.4s of idle sleeps).
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
 	for i := 0; i < httpAgentsPerNS; i++ {
-		poll("dev" + itoa(i))
+		req := httptest.NewRequest("GET", "/h/poll?device=dev"+itoa(i), nil).WithContext(cancelledCtx)
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("device dev%d: status %d, want 200", i, rec.Code)
+		}
 	}
-	if got := poll("one-too-many"); got != http.StatusTooManyRequests {
+	req, _ := http.NewRequest("GET", srv.URL+"/h/poll?device=one-too-many", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	ctx, cancelOver := context.WithTimeout(req.Context(), 2*time.Second)
+	defer cancelOver()
+	resp, err := srv.Client().Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatalf("device past the cap request failed: %v", err)
+	}
+	resp.Body.Close()
+	if got := resp.StatusCode; got != http.StatusTooManyRequests {
 		t.Fatalf("device past the cap: status %d, want 429", got)
 	}
 	r.hmu.Lock()
 	n := r.countNamespaceAgentsLocked("teamA")
 	r.hmu.Unlock()
-	if n > httpAgentsPerNS {
+	if n != httpAgentsPerNS {
 		t.Fatalf("registry holds %d entries, cap is %d", n, httpAgentsPerNS)
 	}
 }

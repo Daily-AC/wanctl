@@ -175,6 +175,7 @@ func TestReleaseWorkflowSupplyChain(t *testing.T) {
 }
 
 func TestReleaseWorkflowChannelCommands(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(".github/workflows/release.yml")
 	if err != nil {
 		t.Fatal(err)
@@ -204,29 +205,39 @@ func TestReleaseWorkflowChannelCommands(t *testing.T) {
 		}
 		return strings.Join(lines, "\n")
 	}
-	t.Setenv("WANCTL_RELEASE_SIGNING_KEY", "test")
-	t.Setenv("WANCTL_RELEASE_RSA_KEY", "test")
-	t.Setenv("WANCTL_ANDROID_KEYSTORE_B64", "")
-	t.Setenv("WANCTL_ANDROID_KEYSTORE_PASS", "")
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	baseEnv := append(os.Environ(),
+		"WANCTL_RELEASE_SIGNING_KEY=test",
+		"WANCTL_RELEASE_RSA_KEY=test",
+		"WANCTL_ANDROID_KEYSTORE_B64=",
+		"WANCTL_ANDROID_KEYSTORE_PASS=",
+		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	runBash := func(script string, extraEnv ...string) ([]byte, error) {
+		cmd := exec.Command("bash", "-eu", "-c", script)
+		cmd.Env = append(slices.Clone(baseEnv), extraEnv...)
+		return cmd.CombinedOutput()
+	}
 	for _, tag := range []string{"v1.2.3-beta.1", "v1.2.3"} {
 		t.Run(tag, func(t *testing.T) {
-			t.Setenv("GITHUB_REF_NAME", tag)
+			t.Parallel()
 			beta := strings.Contains(tag, "-beta.")
-			out, err := exec.Command("bash", "-eu", "-c", body("Validate release secrets")).CombinedOutput()
+			out, err := runBash(body("Validate release secrets"), "GITHUB_REF_NAME="+tag)
 			if (err == nil) != beta {
 				t.Fatalf("keystore gate for %s: %v\n%s", tag, err, out)
 			}
-			t.Setenv("WANCTL_ANDROID_KEYSTORE_B64", "test")
-			t.Setenv("WANCTL_ANDROID_KEYSTORE_PASS", "test")
-			if out, err := exec.Command("bash", "-eu", "-c", body("Validate release secrets")).CombinedOutput(); err != nil {
+			withKeystore := []string{
+				"GITHUB_REF_NAME=" + tag,
+				"WANCTL_ANDROID_KEYSTORE_B64=test",
+				"WANCTL_ANDROID_KEYSTORE_PASS=test",
+			}
+			if out, err := runBash(body("Validate release secrets"), withKeystore...); err != nil {
 				t.Fatalf("with keystore: %v %s", err, out)
 			}
-			out, err = exec.Command("bash", "-eu", "-c", body("Publish GitHub Release")).CombinedOutput()
+			out, err = runBash(body("Publish GitHub Release"), withKeystore...)
 			if err != nil {
 				t.Fatalf("publish: %v %s", err, out)
 			}

@@ -66,21 +66,22 @@ type Options struct {
 
 // Agent is a running controlled node.
 type Agent struct {
-	desktop      desktop.Service
-	deviceID     string
-	id           *transport.Identity
-	known        *transport.Store
-	portalAdmins *config.PortalAdmins
-	opts         Options
-	engine       *policy.Engine
-	console      *console.Service
-	log          *eventlog.Logger
-	inst         string
-	apprMu       sync.Mutex
-	appr         policy.Approver
-	notifyMu     sync.RWMutex
-	notifyPolicy agentNotifyPolicy
-	notifyClient *http.Client
+	desktop         desktop.Service
+	deviceID        string
+	id              *transport.Identity
+	known           *transport.Store
+	portalAdmins    *config.PortalAdmins
+	opts            Options
+	engine          *policy.Engine
+	console         *console.Service
+	log             *eventlog.Logger
+	inst            string
+	apprMu          sync.Mutex
+	appr            policy.Approver
+	notifyMu        sync.RWMutex
+	notifyPolicy    agentNotifyPolicy
+	notifyClient    *http.Client
+	httpPollBackoff time.Duration // optional retry backoff override for tests; <=0 uses 2s
 
 	openCUStart    desktop.OpenCUStart // Android APK launcher; nil uses the Windows helper
 	openCUVersion  *installedVersionCache
@@ -464,10 +465,14 @@ const rejectHandshakeLinger = 3 * time.Second
 // rejectHandshake writes msg and waits (up to rejectHandshakeLinger) for the
 // peer to close so the relay does not tear down the stream before delivery.
 func rejectHandshake(conn net.Conn, msg protocol.Message) {
+	rejectHandshakeWithLinger(conn, msg, rejectHandshakeLinger)
+}
+
+func rejectHandshakeWithLinger(conn net.Conn, msg protocol.Message, linger time.Duration) {
 	if err := protocol.WriteMessage(conn, msg); err != nil {
 		return
 	}
-	stop := time.AfterFunc(rejectHandshakeLinger, func() { conn.Close() })
+	stop := time.AfterFunc(linger, func() { conn.Close() })
 	defer stop.Stop()
 	_, _ = io.Copy(io.Discard, conn)
 }
@@ -998,6 +1003,10 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 	fmt.Printf("wanctl agent %q online via %s (http transport)\n  fingerprint: %s\n", a.opts.Name, base, a.id.Fingerprint)
 	hc := &http.Client{Transport: relayhttp.Shared(), Timeout: 35 * time.Second}
 	q := url.Values{"device": {a.DeviceID()}, "device_id": {a.DeviceID()}, "name": {a.opts.Name}, "fp": {a.id.Fingerprint}, "inst": {a.inst}, "delegation": {"1"}, "scoped_exec": {"1"}}
+	backoff := a.httpPollBackoff
+	if backoff <= 0 {
+		backoff = 2 * time.Second
+	}
 	failures := 0
 	report := func(format string, args ...any) {
 		if failures == 1 || failures%30 == 0 {
@@ -1022,7 +1031,7 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 			}
 			failures++
 			report("relay poll failed: %v", err)
-			sleepCtx(ctx, 2*time.Second)
+			sleepCtx(ctx, backoff)
 			continue
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
@@ -1037,7 +1046,7 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 			resp.Body.Close()
 			failures++
 			report("relay poll returned %s", resp.Status)
-			sleepCtx(ctx, 2*time.Second)
+			sleepCtx(ctx, backoff)
 			continue
 		}
 		if failures > 0 {

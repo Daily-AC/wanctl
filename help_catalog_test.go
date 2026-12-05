@@ -2,26 +2,68 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"wanctl/internal/catalog"
 )
 
-// buildWanctl builds the binary once per test that needs to run real commands.
+var (
+	sharedWanctlOnce sync.Once
+	sharedWanctlDir  string
+	sharedWanctlBin  string
+	sharedWanctlErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedWanctlDir != "" {
+		_ = os.RemoveAll(sharedWanctlDir)
+	}
+	os.Exit(code)
+}
+
+// buildWanctlShared compiles the root wanctl binary once per test process for
+// read-only CLI invocation tests.
+func buildWanctlShared(t *testing.T) string {
+	t.Helper()
+	sharedWanctlOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "wanctl-testbin-*")
+		if err != nil {
+			sharedWanctlErr = err
+			return
+		}
+		sharedWanctlDir = dir
+		name := "wanctl"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		bin := filepath.Join(dir, name)
+		if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+			sharedWanctlErr = fmt.Errorf("build: %v\n%s", err, out)
+			return
+		}
+		sharedWanctlBin = bin
+	})
+	if sharedWanctlErr != nil {
+		t.Fatal(sharedWanctlErr)
+	}
+	return sharedWanctlBin
+}
+
+// buildWanctl returns the shared compiled wanctl binary (skipping under -short).
 func buildWanctl(t *testing.T) string {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("builds a binary")
 	}
-	bin := filepath.Join(t.TempDir(), "wanctl")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
-	return bin
+	return buildWanctlShared(t)
 }
 
 // runWanctl runs the binary with a throwaway config dir and no relay, so help
@@ -48,6 +90,7 @@ func runWanctl(t *testing.T, bin string, args ...string) (string, int) {
 // same as printing nothing, so the budget is part of the contract: thirty lines
 // that fit an eighty-column terminal, whole commands explained elsewhere.
 func TestIndexFitsTheBudget(t *testing.T) {
+	t.Parallel()
 	bin := buildWanctl(t)
 	out, code := runWanctl(t, bin)
 	if code != 0 {
@@ -92,6 +135,7 @@ func TestEveryIndexedCommandHasAnEntry(t *testing.T) {
 // the name `wanctl_read`, and `wanctl help wanctl_read` has to answer rather
 // than send it away.
 func TestHelpRendersEntriesForBothSpellings(t *testing.T) {
+	t.Parallel()
 	bin := buildWanctl(t)
 	for _, tc := range []struct {
 		args []string
@@ -121,6 +165,7 @@ func TestHelpRendersEntriesForBothSpellings(t *testing.T) {
 
 // A typo in a script must fail, not look like it documented something.
 func TestHelpForUnknownCommandFails(t *testing.T) {
+	t.Parallel()
 	bin := buildWanctl(t)
 	out, code := runWanctl(t, bin, "help", "nosuch")
 	if code == 0 {
@@ -162,6 +207,7 @@ func TestContractDocIsInSync(t *testing.T) {
 // MCP client — a discovery page, or a person deciding what this will do to their
 // machine — without a second copy of them existing anywhere.
 func TestHelpPrintsTheInstructions(t *testing.T) {
+	t.Parallel()
 	bin := buildWanctl(t)
 	out, code := runWanctl(t, bin, "help", "--instructions")
 	if code != 0 {

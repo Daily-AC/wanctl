@@ -146,6 +146,7 @@ func TestOpenCUSessionLifecycleAndSerialization(t *testing.T) {
 	}
 }
 func TestOpenCUCrashNeverReplaysAndCancels(t *testing.T) {
+	t.Parallel()
 	binary := ocutest.Build(t)
 	log := filepath.Join(t.TempDir(), "calls")
 	s := &Service{}

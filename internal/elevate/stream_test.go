@@ -142,8 +142,10 @@ func TestADBStreamRetainsLinkFailureSentences(t *testing.T) {
 	}
 }
 func TestSuStreamsPipesEOFAndShellIdentityArguments(t *testing.T) {
+	t.Parallel()
 	for _, aosp := range []bool{false, true} {
 		t.Run(map[bool]string{false: "Magisk", true: "AOSP"}[aosp], func(t *testing.T) {
+			t.Parallel()
 			body := `if [ "$1" = shell ] && [ "$2" = -c ]; then exec /bin/sh -c "$3"; fi; exit 19`
 			form := suFormDashC
 			if aosp {
@@ -187,8 +189,8 @@ func TestStreamFailureUpdatesADBLinkCache(t *testing.T) {
 }
 
 func TestShellStreamRefusesWrongUIDRatherThanRunningEngine(t *testing.T) {
-	fakeRootID(t)
-	su := stubSu(t, `case "$1" in
+	t.Parallel()
+	su := stubSuWithRootID(t, `case "$1" in
  -c) echo 'uid=0(root)';;
  shell) shift; exec /bin/sh "$@";;
  *) exit 19;;

@@ -17,6 +17,7 @@ import (
 // the restrictive direction leaves a device on an old build forever, because
 // something is always nearly-busy on a machine people use.
 func TestBusyCoversEveryKindOfWork(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses /bin/sh for the job half")
 	}
@@ -37,11 +38,11 @@ func TestBusyCoversEveryKindOfWork(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			sess.Exec("sleep 1", io.Discard)
+			sess.Exec("sleep 0.2", io.Discard)
 		}()
 		deadline := time.Now().Add(time.Second)
 		for !a.Busy() && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(2 * time.Millisecond)
 		}
 		if !a.Busy() {
 			t.Fatal("a command running in a shell session does not count as busy")
@@ -150,10 +151,26 @@ func TestBusyFollowsWhatWaitsOnTheOwnerNotTheConsole(t *testing.T) {
 	}
 
 	a.console.SetTimeout(console.MinTimeout)
+	expireCh := make(chan time.Time, 1)
+	waitGot := make(chan time.Duration, 1)
+	a.console.SetAfter(func(d time.Duration) <-chan time.Time {
+		waitGot <- d
+		return expireCh
+	})
+	defer a.console.SetAfter(nil)
 	_, answered := ask()
+	select {
+	case got := <-waitGot:
+		if got != console.MinTimeout {
+			t.Fatalf("approval wait = %v, want %v", got, console.MinTimeout)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approval did not arm expiry timer")
+	}
 	if !a.Busy() {
 		t.Fatal("a request waiting for approval does not count as busy")
 	}
+	expireCh <- time.Now()
 	settled(answered, "left to expire")
 
 	if _, err := a.console.AskPairNonBlocking("SHA256:newcontroller", "laptop", ""); err != nil {

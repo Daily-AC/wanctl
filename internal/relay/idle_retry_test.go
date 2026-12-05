@@ -19,6 +19,7 @@ import (
 // usable. A fresh TCP connection per request prevents net/http's transparent
 // retry on a reused connection from hiding the carrier's own retry path.
 func TestIdleControllerPollSurvivesConnectionReset(t *testing.T) {
+	t.Parallel()
 	r, s, sid := tunnelSession(t)
 	handler := r.Handler()
 	var polls atomic.Int32

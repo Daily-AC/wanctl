@@ -42,7 +42,71 @@ func (c *Client) Screenshot(ctx context.Context, target, via string, req protoco
 	return c.desktopCall(ctx, target, "screenshot", via, req)
 }
 func (c *Client) desktopCall(ctx context.Context, target, action, via string, req protocol.DesktopRequest) (*DesktopResponse, error) {
-	return desktopCallWithDial(ctx, target, action, via, req, func(ctx context.Context) (net.Conn, error) { return c.connect(ctx, target) })
+	if c.pool == nil {
+		return desktopCallWithDial(ctx, target, action, via, req, func(ctx context.Context) (net.Conn, error) { return c.connect(ctx, target) })
+	}
+	if err := protocol.DesktopValidate(action, &req); err != nil {
+		return nil, err
+	}
+	for attempt := range 2 {
+		lease, err := c.acquire(ctx, target, false, attempt > 0)
+		if err != nil {
+			return nil, err
+		}
+		lease.armCancel(ctx)
+		res, err := desktopOver(lease.conn, protocol.Message{Kind: protocol.KindDesktop, Action: action, RequestID: protocol.DesktopNewID(), Desktop: &req})
+		if action != "screenshot" {
+			if err == nil {
+				lease.release(true)
+				return res, nil
+			}
+			closeErr := lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && (isHTTPUpRefused(err) || isHTTPUpRefused(closeErr)) {
+				c.onStaleRetry(err, closeErr)
+				continue
+			}
+			return res, err
+		}
+		if errors.Is(err, protocol.ErrDesktopWindowsOnly) {
+			if req.Region != nil {
+				lease.release(true)
+				return nil, errors.New("region screenshots require the new Windows desktop agent")
+			}
+			// New non-Windows agents leave the stream ready for the legacy verb.
+			lres, lerr := legacyScreenshotOver(ctx, lease.conn, target, via)
+			lease.release(lerr == nil)
+			return lres, lerr
+		}
+		var unsupported *UnsupportedError
+		if errors.As(err, &unsupported) {
+			unsupported.Target = target
+			lease.release(false)
+			if req.Region != nil {
+				return nil, unsupported
+			}
+			// Old agents close after unknown request. Reconnect only for this known
+			// read-only compatibility case, never after ambiguous transport failure.
+			old, err := c.acquire(ctx, target, false, true)
+			if err != nil {
+				return nil, err
+			}
+			old.armCancel(ctx)
+			lres, lerr := legacyScreenshotOver(ctx, old.conn, target, via)
+			old.release(lerr == nil)
+			return lres, lerr
+		}
+		if err == nil {
+			lease.release(true)
+			return res, nil
+		}
+		lease.release(false)
+		if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
+			c.onStaleRetry(err)
+			continue
+		}
+		return res, err
+	}
+	return nil, io.EOF
 }
 
 func desktopCallWithDial(ctx context.Context, target, action, via string, req protocol.DesktopRequest, dial func(context.Context) (net.Conn, error)) (*DesktopResponse, error) {
@@ -116,7 +180,7 @@ func desktopOver(rw io.ReadWriter, req protocol.Message) (*DesktopResponse, erro
 		if m.Reason == protocol.DesktopWindowsOnly {
 			return nil, protocol.ErrDesktopWindowsOnly
 		}
-		return nil, errors.New(m.Reason)
+		return nil, &remoteProtocolError{msg: m.Reason}
 	}
 	header, data, err := protocol.ReadDesktopResultBody(rw, m)
 	res := &DesktopResponse{Result: header, Image: data}

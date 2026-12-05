@@ -171,6 +171,7 @@ func waitAndroid(t *testing.T, predicate func() bool) {
 	}
 }
 func TestAndroidOpenCURelaySessionPlacementStopAndUpdate(t *testing.T) {
+	t.Parallel()
 	host, d, _ := androidHost(t, ocutest.Build(t))
 	var version string
 	host.OnVersion = func(v string) { version = v }

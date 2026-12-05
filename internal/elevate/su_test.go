@@ -3,12 +3,57 @@ package elevate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 )
+
+// cachedStubScript writes an immutable POSIX shell script into a user-private
+// content-addressed temp directory so macOS syspolicyd only scans each distinct
+// script once instead of stalling ~300ms per fresh TempDir file.
+func cachedStubScript(t *testing.T, name, content string) (dir, path string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(name + "\x00" + content))
+	dir = filepath.Join(os.TempDir(), fmt.Sprintf("wanctl-sutest-%d-%x", os.Getuid(), sum[:8]))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(dir, name)
+	if fi, err := os.Stat(path); err == nil && !fi.IsDir() && fi.Size() == int64(len(content)) {
+		return dir, path
+	}
+	tmp, err := os.CreateTemp(dir, name+"-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		t.Fatal(err)
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		if fi, serr := os.Stat(path); serr == nil && !fi.IsDir() {
+			return dir, path
+		}
+		t.Fatal(err)
+	}
+	return dir, path
+}
 
 // stubSu writes an executable that stands in for a root manager's su. body is
 // shell source; the stub is invoked exactly the way the real one is
@@ -19,11 +64,7 @@ func stubSu(t *testing.T, body string) *Su {
 	if runtime.GOOS == "windows" {
 		t.Skip("su channel is Android-only; the stub needs a POSIX shell")
 	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "su")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	_, path := cachedStubScript(t, "su", "#!/bin/sh\n"+body+"\n")
 	// /bin/sh stands in for /system/bin/sh, which only exists on a device.
 	return &Su{searchPath: []string{path}, stat: os.Stat, shell: "/bin/sh"}
 }
@@ -46,22 +87,25 @@ case "$1" in
   *) echo "su: unexpected argument $1" >&2; exit 1 ;;
 esac`
 
-// fakeRootID puts an `id` on PATH that answers as root, so a stub su
-// delegating to a real shell produces the output a rooted device would.
-func fakeRootID(t *testing.T) {
+// fakeRootIDDir returns a directory containing a fake `id` binary answering as root.
+func fakeRootIDDir(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "id"),
-		[]byte("#!/bin/sh\necho 'uid=0(root) gid=0(root) groups=0(root)'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir, _ := cachedStubScript(t, "id", "#!/bin/sh\necho 'uid=0(root) gid=0(root) groups=0(root)'\n")
+	return dir
+}
+
+// stubSuWithRootID is stubSu with a fake root `id` prepended to PATH inside the
+// stub script itself, avoiding process-wide t.Setenv so tests can run in parallel.
+func stubSuWithRootID(t *testing.T, body string) *Su {
+	t.Helper()
+	dir := fakeRootIDDir(t)
+	return stubSu(t, "PATH="+QuotePOSIX(dir)+":\"$PATH\"\nexport PATH\n"+body)
 }
 
 func TestSuProbeReportsRootFromID(t *testing.T) {
+	t.Parallel()
 	// `su -c id` answering as root is the whole acceptance test for this channel.
-	su := stubSu(t, magiskSu)
-	fakeRootID(t)
+	su := stubSuWithRootID(t, magiskSu)
 
 	st := su.Probe(context.Background())
 	if !st.Available {
@@ -79,8 +123,8 @@ func TestSuProbeReportsRootFromID(t *testing.T) {
 // rejects -c is not a broken su, it is AOSP's. Guessing one form would have
 // reported "not rooted" on every userdebug build and emulator image.
 func TestSuProbeFallsBackToTheAOSPInvocation(t *testing.T) {
-	su := stubSu(t, aospSu)
-	fakeRootID(t)
+	t.Parallel()
+	su := stubSuWithRootID(t, aospSu)
 
 	st := su.Probe(context.Background())
 	if !st.Available {
@@ -103,6 +147,7 @@ func TestSuProbeFallsBackToTheAOSPInvocation(t *testing.T) {
 // TestSuProbeReportsTheLastFailureWhenNoFormWorks keeps a device with a broken
 // su from being reported with an empty reason.
 func TestSuProbeReportsTheLastFailureWhenNoFormWorks(t *testing.T) {
+	t.Parallel()
 	su := stubSu(t, `echo "su: access denied" >&2; exit 1`)
 	st := su.Probe(context.Background())
 	if st.Available {
@@ -114,6 +159,7 @@ func TestSuProbeReportsTheLastFailureWhenNoFormWorks(t *testing.T) {
 }
 
 func TestSuProbeRejectsSuThatIsNotRoot(t *testing.T) {
+	t.Parallel()
 	// A su that exits 0 without yielding root must not be reported as a working
 	// channel: every command sent through it afterwards would silently run
 	// unprivileged, which is the exact failure this package exists to prevent.
@@ -128,6 +174,7 @@ func TestSuProbeRejectsSuThatIsNotRoot(t *testing.T) {
 }
 
 func TestSuProbeReportsRefusal(t *testing.T) {
+	t.Parallel()
 	su := stubSu(t, `echo 'permission denied' >&2; exit 1`)
 	st := su.Probe(context.Background())
 	if st.Available {
@@ -150,6 +197,7 @@ func TestSuProbeReportsMissingBinary(t *testing.T) {
 }
 
 func TestSuRunPassesCommandAsOneArgument(t *testing.T) {
+	t.Parallel()
 	// The quoting hazard v0.1.12 documented for `exec` must not reappear here:
 	// su receives the command as a single argv slot and hands it to a shell
 	// itself. A command with spaces, quotes and a semicolon has to survive.
@@ -169,6 +217,7 @@ func TestSuRunPassesCommandAsOneArgument(t *testing.T) {
 }
 
 func TestSuRunPropagatesExitCode(t *testing.T) {
+	t.Parallel()
 	su := stubSu(t, `exit 42`)
 	su.form = suFormDashC
 	code, err := su.Run(context.Background(), "whatever", "", &bytes.Buffer{})
@@ -181,6 +230,7 @@ func TestSuRunPropagatesExitCode(t *testing.T) {
 }
 
 func TestSuRunUsesCwdWithoutTouchingTheCommand(t *testing.T) {
+	t.Parallel()
 	// cwd travels as a process attribute, never as a `cd ... &&` prefix, so a
 	// directory with a space or a quote in it cannot corrupt the command.
 	dir := filepath.Join(t.TempDir(), "a dir")

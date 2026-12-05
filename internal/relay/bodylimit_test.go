@@ -72,6 +72,7 @@ func TestBodyCapPerRoute(t *testing.T) {
 // End to end through the real handler: the oversized body is rejected without
 // ever being buffered, and the connection is marked for close.
 func TestEnrollExchangeRejectsOversizedBody(t *testing.T) {
+	t.Parallel()
 	r := New(EnvTokenStore("tok:alice"))
 	srv := httptest.NewServer(r.Handler())
 	defer srv.Close()

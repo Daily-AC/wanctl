@@ -16,6 +16,7 @@ import (
 )
 
 func TestOpenCURealMCPPeer(t *testing.T) {
+	t.Parallel()
 	binary := ocutest.Build(t)
 	log := filepath.Join(t.TempDir(), "calls")
 	cmd := exec.Command(binary)

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"wanctl/internal/elevate"
@@ -200,26 +201,43 @@ func (a *AndroidOpenCU) shellCommand(ctx context.Context, via elevate.Kind, comm
 	wg.Add(2)
 	go func() { defer wg.Done(); _, _ = io.Copy(out, s.Stdout()) }()
 	go func() { defer wg.Done(); _, _ = io.Copy(diag, s.Stderr()) }()
+	var inputErr error
 	if input != nil {
-		_, err = io.Copy(s.Stdin(), input)
+		_, err = io.Copy(s.Stdin(), readErrRecorder{r: input, err: &inputErr})
 	}
-	if err == nil {
-		// A short command may already have exited before close-stdin is
-		// acknowledged. Its exit packet is authoritative in that race.
+	pipeClosed := err != nil && inputErr == nil && (errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrClosedPipe))
+	if err == nil || pipeClosed {
+		// A short command may already have exited before stdin write or close is
+		// acknowledged. Its exit code and stderr diagnostic are authoritative.
 		_ = s.Stdin().Close()
 	}
-	if err != nil {
+	if err != nil && !pipeClosed {
 		s.Close()
 	}
 	code, waitErr := s.Wait()
 	wg.Wait()
 	if err == nil {
 		err = waitErr
+	} else if pipeClosed && waitErr == nil && code != 0 && diag.String() != "" {
+		err = fmt.Errorf("Android engine command exited %d: %s", code, diag.String())
 	}
 	if err == nil && code != 0 {
 		err = fmt.Errorf("Android engine command exited %d: %s", code, diag.String())
 	}
 	return out.String(), code, err
+}
+
+type readErrRecorder struct {
+	r   io.Reader
+	err *error
+}
+
+func (rr readErrRecorder) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if err != nil && err != io.EOF {
+		*rr.err = err
+	}
+	return n, err
 }
 
 type limitedOutput struct{ b []byte }

@@ -27,20 +27,20 @@ func TestHandshakeOverPipe(t *testing.T) {
 	}
 
 	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	type res struct {
-		fp  string
-		err error
+		fp   string
+		err  error
+		conn net.Conn
 	}
 	srvCh := make(chan res, 1)
 	go func() {
 		conn, fp, err := ServerHandshake(ctx, a, serverID)
-		if conn != nil {
-			defer conn.Close()
-		}
-		srvCh <- res{fp, err}
+		srvCh <- res{fp, err, conn}
 	}()
 
 	dr, err := ClientHandshake(ctx, b, "test-server", clientID, known)
@@ -63,5 +63,12 @@ func TestHandshakeOverPipe(t *testing.T) {
 	if dr.PeerFP != serverID.Fingerprint {
 		t.Fatalf("client saw server fp %q want %q", dr.PeerFP, serverID.Fingerprint)
 	}
-	dr.Conn.Close()
+	// Close underlying net.Pipe ends first so tls.Conn.Close does not block 5s
+	// trying to exchange close_notify synchronously over an unbuffered pipe.
+	_ = a.Close()
+	_ = b.Close()
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+	_ = dr.Conn.Close()
 }

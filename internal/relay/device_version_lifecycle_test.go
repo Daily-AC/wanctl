@@ -18,6 +18,7 @@ import (
 
 // Disconnected devices do not leave version cache records behind.
 func TestDisconnectedRegistrationsLeaveNoRelayMemory(t *testing.T) {
+	t.Parallel()
 	store := &versionTestStore{write: func(context.Context, string, string, string, string, bool) error { return nil }}
 	r := New(EnvTokenStore("alice:alice"))
 	r.versionWriteInterval = time.Millisecond
@@ -122,6 +123,7 @@ func TestRegistrationRejectsInvalidDeviceNames(t *testing.T) {
 }
 
 func TestVersionWritesThrottleAndKeepNewestReport(t *testing.T) {
+	t.Parallel()
 	type write struct {
 		version string
 		at      time.Time
@@ -132,7 +134,8 @@ func TestVersionWritesThrottleAndKeepNewestReport(t *testing.T) {
 		return nil
 	}}
 	r := New(EnvTokenStore("alice:alice"))
-	r.versionWriteInterval = time.Second
+	const interval = 100 * time.Millisecond
+	r.versionWriteInterval = interval
 	r.SetAdmin(store)
 	reg := versionRegistration()
 	reg["wanctl_version"] = "v1.0.0"
@@ -152,7 +155,7 @@ func TestVersionWritesThrottleAndKeepNewestReport(t *testing.T) {
 	}
 	select {
 	case next := <-writes:
-		if next.at.Sub(first.at) < 950*time.Millisecond || next.version != "v1.0.10" {
+		if next.at.Sub(first.at) < interval-10*time.Millisecond || next.version != "v1.0.10" {
 			t.Fatalf("next write = %s after %s; want newest after minimum interval", next.version, next.at.Sub(first.at))
 		}
 	case <-time.After(3 * time.Second):

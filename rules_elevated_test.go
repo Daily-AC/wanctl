@@ -93,6 +93,7 @@ func TestRulesAddAcceptsAScriptToken(t *testing.T) {
 }
 
 func TestRulesAddStillRejectsAnUnknownKind(t *testing.T) {
+	t.Parallel()
 	bin := buildWanctl(t)
 	c := exec.Command(bin, "rules", "add", "--kind", "root", "--pattern", "x")
 	c.Env = append(os.Environ(), "WANCTL_CONFIG_DIR="+t.TempDir(), "WANCTL_RELAY=", "WANCTL_TOKEN=")

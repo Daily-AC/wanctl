@@ -56,6 +56,7 @@ func (b *physicalInputBackend) Check(string) error {
 	return nil
 }
 func TestPhysicalInputDuringLongTypeWinsOverDisplayError(t *testing.T) {
+	t.Parallel()
 	for _, device := range []string{"mouse", "keyboard"} {
 		t.Run(device, func(t *testing.T) {
 			b := &physicalInputBackend{fakeBackend: fake(), physical: make(chan struct{})}

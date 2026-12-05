@@ -135,8 +135,10 @@ func TestDelegatedDialRejectsOldAgent(t *testing.T) {
 }
 
 func TestDelegatedLeaseExpiresAndRevokes(t *testing.T) {
+	t.Parallel()
 	for _, revoke := range []bool{false, true} {
 		t.Run(map[bool]string{false: "expire", true: "revoke"}[revoke], func(t *testing.T) {
+			t.Parallel()
 			a := testTransportGrant()
 			if !revoke {
 				a.ExpiresAt = time.Now().Add(100 * time.Millisecond)
@@ -225,6 +227,7 @@ func (s slowDelegationTokens) ResolveAccess(string) (delegation.Access, bool) {
 }
 
 func TestDelegatedExpiryDoesNotWaitForSlowRevalidation(t *testing.T) {
+	t.Parallel()
 	a := testTransportGrant()
 	a.ExpiresAt = time.Now().Add(1200 * time.Millisecond)
 	store := slowDelegationTokens{release: make(chan struct{}), access: a}

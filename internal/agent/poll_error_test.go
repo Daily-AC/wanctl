@@ -40,6 +40,7 @@ func TestPollTransportErrorIsNotATokenRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.httpPollBackoff = 10 * time.Millisecond
 	defer a.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

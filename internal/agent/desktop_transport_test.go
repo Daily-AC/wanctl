@@ -32,94 +32,122 @@ import (
 // queues/bridges, mutual TLS, framing, policy, reference consumption and the
 // production desktop disconnect watcher all run normally over loopback TCP.
 func TestDesktopDisconnectOverRelayCarriers(t *testing.T) {
+	type tc struct {
+		name              string
+		agentCarrier      string
+		controllerCarrier string
+		how               string
+		agent             *Agent
+	}
+	var cases []tc
 	for _, agentCarrier := range []string{"http", "ws"} {
 		for _, controllerCarrier := range []string{"http", "ws"} {
 			for _, how := range []string{"close", "interrupt-exit", "drop"} {
-				t.Run("agent="+agentCarrier+"/controller="+controllerCarrier+"/"+how, func(t *testing.T) {
-					rig := newDesktopCarrierRig(t, agentCarrier)
-					network := newDesktopTestNetwork()
-					// On Ctrl-C the CLI returns as soon as its pending read is unblocked.
-					// Its CloseOnCancel goroutine need not have posted /h/close yet. Park
-					// that POST until process exit drops its sockets, making this ordering
-					// deterministic instead of relying on LAN request scheduling.
-					network.delayClose = how == "interrupt-exit"
-					t.Cleanup(network.drop)
-					conn := rig.connect(t, controllerCarrier, network)
-					snap, err := rig.agent.desktop.Store.Put(rig.identity.Fingerprint, protocol.DesktopSnapshot{}, time.Now())
-					if err != nil {
-						t.Fatal(err)
-					}
-					request := protocol.Message{Kind: protocol.KindDesktop, Action: "act", RequestID: desktop.NewID(), Desktop: &protocol.DesktopRequest{ScreenshotID: snap.ID, Actions: []protocol.DesktopAction{{Type: "wait", Millis: 8000}, {Type: "click", X: 64, Y: 80}}}}
-					if err = protocol.WriteMessage(conn, request); err != nil {
-						t.Fatal(err)
-					}
-					readDone := make(chan error, 1)
-					go func() { _, err := protocol.ReadMessage(conn); readDone <- err }()
-					select {
-					case <-rig.entered:
-					case err := <-rig.errors:
-						t.Fatal(err)
-					case <-time.After(5 * time.Second):
-						t.Fatal("desktop runner never started")
-					}
-					if controllerCarrier == "http" {
-						waitDesktopCondition(t, func() bool { return rig.clientPolls.Load() > 0 }, "controller has no pending /h/down")
-					}
-					cancelWithin := 2 * time.Second
-					if controllerCarrier == "http" && how != "close" {
-						cancelWithin = 3 * time.Second
-					}
-					started := time.Now()
-					switch how {
-					case "close":
-						go conn.Close()
-					case "interrupt-exit":
-						ctx, cancel := context.WithCancel(context.Background())
-						stop := wsconn.CloseOnCancel(ctx, conn)
-						defer stop()
-						cancel()
-						select {
-						case <-readDone:
-						case <-time.After(2 * time.Second):
-							t.Fatal("CLI read did not unblock on interrupt")
-						}
-						network.drop() // what process exit does to the carrier's TCP sockets
-					case "drop":
-						network.drop() // no tls.Conn/httpconn Close, no /h/close POST
-					}
-					select {
-					case cancelled := <-rig.cancelled:
-						if elapsed := cancelled.Sub(started); elapsed > cancelWithin {
-							t.Fatalf("runner cancellation took %v", elapsed)
-						} else {
-							t.Logf("runner cancelled after %v", elapsed)
-						}
-					case <-time.After(cancelWithin):
-						t.Fatalf("runner context not cancelled within %s after controller %s (calls=%d)", cancelWithin, how, rig.calls.Load())
-					}
-					// Check without relying on the controller receiving a result after it
-					// left. Then redeliver the same request through a NEW real session.
-					if _, err := rig.agent.desktop.Store.Get(rig.identity.Fingerprint, snap.ID, true, time.Now()); err == nil || !strings.Contains(err.Error(), "already consumed") {
-						t.Fatalf("reference was not consumed: %v", err)
-					}
-					waitDesktopCondition(t, func() bool { return !rig.agent.desktop.Busy() }, "cancelled desktop stayed busy")
-					againNetwork := newDesktopTestNetwork()
-					t.Cleanup(againNetwork.drop)
-					again := rig.connect(t, controllerCarrier, againNetwork)
-					defer again.Close()
-					if err := protocol.WriteMessage(again, request); err != nil {
-						t.Fatal(err)
-					}
-					result, err := protocol.ReadMessage(again)
-					if err != nil || result.DesktopResult == nil || result.DesktopResult.Status != "unknown" {
-						t.Fatalf("redelivery = %+v, %v", result, err)
-					}
-					if rig.calls.Load() != 1 {
-						t.Fatalf("act replayed: runner called %d times", rig.calls.Load())
-					}
+				var a *Agent
+				var err error
+				withTempConfigDir(t, func() {
+					a, err = New(Options{Mode: policy.ModeBypass, RelayURL: "ws://x", Token: "t", Name: "phone"})
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(a.Close)
+				cases = append(cases, tc{
+					name:              "agent=" + agentCarrier + "/controller=" + controllerCarrier + "/" + how,
+					agentCarrier:      agentCarrier,
+					controllerCarrier: controllerCarrier,
+					how:               how,
+					agent:             a,
 				})
 			}
 		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			agentCarrier, controllerCarrier, how := tc.agentCarrier, tc.controllerCarrier, tc.how
+			rig := newDesktopCarrierRigWithAgent(t, tc.agent, agentCarrier)
+			network := newDesktopTestNetwork()
+			// On Ctrl-C the CLI returns as soon as its pending read is unblocked.
+			// Its CloseOnCancel goroutine need not have posted /h/close yet. Park
+			// that POST until process exit drops its sockets, making this ordering
+			// deterministic instead of relying on LAN request scheduling.
+			network.delayClose = how == "interrupt-exit"
+			t.Cleanup(network.drop)
+			conn := rig.connect(t, controllerCarrier, network)
+			snap, err := rig.agent.desktop.Store.Put(rig.identity.Fingerprint, protocol.DesktopSnapshot{}, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := protocol.Message{Kind: protocol.KindDesktop, Action: "act", RequestID: desktop.NewID(), Desktop: &protocol.DesktopRequest{ScreenshotID: snap.ID, Actions: []protocol.DesktopAction{{Type: "wait", Millis: 8000}, {Type: "click", X: 64, Y: 80}}}}
+			if err = protocol.WriteMessage(conn, request); err != nil {
+				t.Fatal(err)
+			}
+			readDone := make(chan error, 1)
+			go func() { _, err := protocol.ReadMessage(conn); readDone <- err }()
+			select {
+			case <-rig.entered:
+			case err := <-rig.errors:
+				t.Fatal(err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("desktop runner never started")
+			}
+			if controllerCarrier == "http" {
+				waitDesktopCondition(t, func() bool { return rig.clientPolls.Load() > 0 }, "controller has no pending /h/down")
+			}
+			cancelWithin := 2 * time.Second
+			if controllerCarrier == "http" && how != "close" {
+				cancelWithin = 3 * time.Second
+			}
+			started := time.Now()
+			switch how {
+			case "close":
+				go conn.Close()
+			case "interrupt-exit":
+				ctx, cancel := context.WithCancel(context.Background())
+				stop := wsconn.CloseOnCancel(ctx, conn)
+				defer stop()
+				cancel()
+				select {
+				case <-readDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("CLI read did not unblock on interrupt")
+				}
+				network.drop() // what process exit does to the carrier's TCP sockets
+			case "drop":
+				network.drop() // no tls.Conn/httpconn Close, no /h/close POST
+			}
+			select {
+			case cancelled := <-rig.cancelled:
+				if elapsed := cancelled.Sub(started); elapsed > cancelWithin {
+					t.Fatalf("runner cancellation took %v", elapsed)
+				} else {
+					t.Logf("runner cancelled after %v", elapsed)
+				}
+			case <-time.After(cancelWithin):
+				t.Fatalf("runner context not cancelled within %s after controller %s (calls=%d)", cancelWithin, how, rig.calls.Load())
+			}
+			// Check without relying on the controller receiving a result after it
+			// left. Then redeliver the same request through a NEW real session.
+			if _, err := rig.agent.desktop.Store.Get(rig.identity.Fingerprint, snap.ID, true, time.Now()); err == nil || !strings.Contains(err.Error(), "already consumed") {
+				t.Fatalf("reference was not consumed: %v", err)
+			}
+			waitDesktopCondition(t, func() bool { return !rig.agent.desktop.Busy() }, "cancelled desktop stayed busy")
+			againNetwork := newDesktopTestNetwork()
+			t.Cleanup(againNetwork.drop)
+			again := rig.connect(t, controllerCarrier, againNetwork)
+			defer again.Close()
+			if err := protocol.WriteMessage(again, request); err != nil {
+				t.Fatal(err)
+			}
+			result, err := protocol.ReadMessage(again)
+			if err != nil || result.DesktopResult == nil || result.DesktopResult.Status != "unknown" {
+				t.Fatalf("redelivery = %+v, %v", result, err)
+			}
+			if rig.calls.Load() != 1 {
+				t.Fatalf("act replayed: runner called %d times", rig.calls.Load())
+			}
+		})
 	}
 }
 
@@ -188,9 +216,9 @@ type desktopCarrierRig struct {
 	wg           sync.WaitGroup
 }
 
-func newDesktopCarrierRig(t *testing.T, carrier string) *desktopCarrierRig {
+func newDesktopCarrierRigWithAgent(t *testing.T, a *Agent, carrier string) *desktopCarrierRig {
 	t.Helper()
-	a := newOptsAgent(t, Options{Mode: policy.ModeBypass})
+	t.Cleanup(a.Close)
 	a.notifyClient = &http.Client{Transport: notifyRoundTripFunc(func(*http.Request) (*http.Response, error) { return notifyHTTPResponse(http.StatusAccepted), nil })}
 	identity, err := transport.IdentityFromSeed(bytes.Repeat([]byte{37}, 32), "desktop-disconnect-controller")
 	if err != nil {

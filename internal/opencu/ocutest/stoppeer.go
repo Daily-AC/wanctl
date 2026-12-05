@@ -1,10 +1,14 @@
 package ocutest
 
 import (
-	"os"
-	"os/exec"
-	"path/filepath"
+	"sync"
 	"testing"
+)
+
+var (
+	stopPeerOnce sync.Once
+	stopPeerPath string
+	stopPeerErr  error
 )
 
 // BuildStopPeer builds a peer that announces the person's stop the way the
@@ -24,16 +28,7 @@ import (
 //	late-output-on-exit  the same, without the stop
 func BuildStopPeer(t testing.TB) string {
 	t.Helper()
-	dir := t.TempDir()
-	source := filepath.Join(dir, "stoppeer.go")
-	binary := filepath.Join(dir, "stoppeer.exe")
-	if err := os.WriteFile(source, []byte(stopPeerSource), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("go", "build", "-o", binary, source).CombinedOutput(); err != nil {
-		t.Fatalf("build stop peer: %v\n%s", err, out)
-	}
-	return binary
+	return buildCached(t, &stopPeerOnce, &stopPeerPath, &stopPeerErr, "stoppeer.exe", stopPeerSource)
 }
 
 const stopPeerSource = `package main

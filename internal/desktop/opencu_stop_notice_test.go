@@ -53,6 +53,7 @@ func (p *stopPeers) first() *testOpenCUPeer {
 // act needs fresh explicit approval, is refused without it, and then runs on a
 // new engine.
 func TestOpenCUStopAnnouncedOutsideACallNeedsFreshApproval(t *testing.T) {
+	t.Parallel()
 	binary := ocutest.BuildStopPeer(t)
 	for _, tc := range []struct {
 		name, when string
@@ -185,6 +186,7 @@ func TestOpenCUStopDuringApprovalRefusesTheAct(t *testing.T) {
 // A stop announced during a call that then times out (outcome unknown) is
 // latched: the next act needs fresh approval rather than a new engine.
 func TestOpenCUStopBeforeACallTimesOutIsLatched(t *testing.T) {
+	t.Parallel()
 	_, peers, call := stopScenario(t, "hang")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

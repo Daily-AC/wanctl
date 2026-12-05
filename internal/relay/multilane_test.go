@@ -59,6 +59,7 @@ func (f *windowFaultTransport) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 func TestMultiLane32MiBBidirectional(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []struct {
 		name                       string
 		oldReader, oldRelay, fault bool

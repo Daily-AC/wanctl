@@ -291,6 +291,7 @@ func TestFocusStolenMidTypeStopsRemainingCharacters(t *testing.T) {
 }
 
 func TestExplicitFocusChangesGuardAndLaunchReportsStages(t *testing.T) {
+	t.Parallel()
 	f := fake()
 	snap := example()
 	other := protocol.DesktopWindow{ID: "other", PID: 8, Title: "Intended editor", ElevationKnown: true}

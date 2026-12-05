@@ -207,23 +207,56 @@ func TestScopedSessionRefusesAnythingButTheCanonicalRequest(t *testing.T) {
 }
 
 func TestScopedTokenRevocationAndExpiryStopTheNextRequest(t *testing.T) {
+	type tc struct {
+		name    string
+		carrier string
+		expire  bool
+		prep    preparedDelegation
+	}
+	var cases []tc
 	for _, carrier := range []string{"ws", "http"} {
-		t.Run("revoke/"+carrier, func(t *testing.T) {
-			f := startScopedFixture(t, carrier, carrier, "printf scoped-ok", time.Minute)
-			if out, err := f.run(f.command); err != nil || out != "scoped-ok" {
-				t.Fatalf("before revoke: %q %v", out, err)
+		cases = append(cases,
+			tc{name: "revoke/" + carrier, carrier: carrier, prep: prepareDelegationAgent(t, carrier, policy.ModeBypass, true)},
+			tc{name: "expire/" + carrier, carrier: carrier, expire: true, prep: prepareDelegationAgent(t, carrier, policy.ModeBypass, true)},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const command = "printf scoped-ok"
+			base := tc.prep.start(t, tc.carrier, time.Minute)
+			ttl := time.Minute
+			if tc.expire {
+				ttl = 700 * time.Millisecond
 			}
-			f.tokens.revoke()
-			if out, err := f.run(f.command); err == nil || out != "" {
-				t.Fatalf("revoked token still ran: %q %v", out, err)
+			exp := time.Now().Add(ttl)
+			base.tokens.issue("wcs_scoped", delegation.Access{
+				Namespace: "alice", CredentialID: "scoped-credential", Delegated: true, GrantID: "sc_1",
+				ExpiresAt: exp, Devices: base.tokens.access.Devices, ExecOnly: command,
+			})
+			pins := transport.NewMemStore()
+			if err := pins.Pin(base.target, base.a.id.Fingerprint, false); err != nil {
+				t.Fatal(err)
 			}
-		})
-		t.Run("expire/"+carrier, func(t *testing.T) {
-			f := startScopedFixture(t, carrier, carrier, "printf scoped-ok", 1500*time.Millisecond)
+			c := client.NewWith(base.c.Identity(), pins, base.relayURL, "wcs_scoped", tc.carrier)
+			c.SetLabel("scoped test")
+			f := scopedFixture{delegationFixture: base, scoped: c, command: command}
+			if !tc.expire {
+				if out, err := f.run(f.command); err != nil || out != "scoped-ok" {
+					t.Fatalf("before revoke: %q %v", out, err)
+				}
+				f.tokens.revoke()
+				if out, err := f.run(f.command); err == nil || out != "" {
+					t.Fatalf("revoked token still ran: %q %v", out, err)
+				}
+				return
+			}
 			if out, err := f.run(f.command); err != nil || out != "scoped-ok" {
 				t.Fatalf("before expiry: %q %v", out, err)
 			}
-			time.Sleep(1700 * time.Millisecond)
+			if wait := time.Until(exp) + 100*time.Millisecond; wait > 0 {
+				time.Sleep(wait)
+			}
 			if out, err := f.run(f.command); err == nil || out != "" {
 				t.Fatalf("expired token still ran: %q %v", out, err)
 			}

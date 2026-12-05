@@ -49,7 +49,9 @@ func ServeStdio() error {
 // ServeStdioWorkspaceSession enables binding only when the host explicitly
 // dedicates this process to one conversation; it is never an HTTP default.
 func ServeStdioWorkspaceSession(enabled bool) error {
-	sessions = &sessionStore{stdio: &localFsSession{}}
+	stdio := newLocalFsSession()
+	defer stdio.closePool()
+	sessions = &sessionStore{stdio: stdio}
 	if enabled {
 		binding := newWorkspaceConversation()
 		if raw := os.Getenv("WANCTL_WORKSPACE"); raw != "" {
@@ -89,11 +91,12 @@ func Handler(o Options) (http.Handler, error) {
 		return nil, errors.New("hosted MCP authenticates with OAuth only; it needs the relay's OAuth server (DATABASE_URL, WANCTL_PUBLIC_ORIGIN, WANCTL_PORTAL)")
 	}
 	store := &sessionStore{
-		seed:  append([]byte(nil), o.Seed...),
-		m:     map[string]*remoteSession{},
-		open:  map[string]*transportSession{},
-		trust: map[string]*transport.Store{},
-		oauth: o.OAuth,
+		seed:   append([]byte(nil), o.Seed...),
+		m:      map[string]*remoteSession{},
+		open:   map[string]*transportSession{},
+		trust:  map[string]*transport.Store{},
+		oauth:  o.OAuth,
+		pooled: true,
 	}
 	sessions = store
 	go store.gcLoop()
@@ -111,7 +114,7 @@ func Handler(o Options) (http.Handler, error) {
 	}))
 	streamable := server.NewStreamableHTTPServer(s, opts...)
 	store.terminate = terminateVia(streamable)
-	return oauthGate(append([]byte(nil), o.Seed...), o.OAuth, refuseBrowserOrigins(store.gate(streamable))), nil
+	return oauthGate(append([]byte(nil), o.Seed...), o.OAuth, store.dropOAuthSession, refuseBrowserOrigins(store.gate(streamable))), nil
 }
 
 // Unavailable returns a 503 JSON-RPC handler explaining why /mcp cannot run.
@@ -142,7 +145,7 @@ func oauthClaimFrom(ctx context.Context) (mcpauth.Claim, bool) {
 
 // oauthGate verifies the OAuth 2.1 bearer before mcp-go sees the request.
 // Missing credentials get a bare challenge (RFC 6750 §3.1).
-func oauthGate(seed []byte, cfg *OAuthConfig, next http.Handler) http.Handler {
+func oauthGate(seed []byte, cfg *OAuthConfig, onRevoked func(jti string), next http.Handler) http.Handler {
 	challenge := `Bearer resource_metadata="` + cfg.ResourceMetadataURL + `"`
 	deny := func(w http.ResponseWriter, code, description string) {
 		header := challenge
@@ -174,6 +177,9 @@ func oauthGate(seed []byte, cfg *OAuthConfig, next http.Handler) http.Handler {
 			return
 		}
 		if cfg.Live != nil && !cfg.Live(claim.Namespace, claim.Token) {
+			if onRevoked != nil {
+				onRevoked(claim.JTI)
+			}
 			deny(w, "invalid_token", "this authorization was revoked; authorize again")
 			return
 		}
@@ -222,6 +228,7 @@ type sessionStore struct {
 	clock     func() time.Time
 	oauth     *OAuthConfig
 	trust     map[string]*transport.Store // namespace-shared in-memory pin store
+	pooled    bool
 }
 
 var sessions *sessionStore
@@ -266,15 +273,54 @@ func (s *sessionStore) trustForLocked(namespace string) *transport.Store {
 	return store
 }
 
+func (s *sessionStore) dropOAuthSession(jti string) {
+	if s == nil || jti == "" {
+		return
+	}
+	key := "oauth:" + jti
+	s.mu.Lock()
+	r := s.m[key]
+	if r != nil {
+		delete(s.m, key)
+	}
+	s.mu.Unlock()
+	if r != nil {
+		r.mu.Lock()
+		pool := r.pool
+		r.pool = nil
+		r.token, r.namespace, r.identity = "", "", nil
+		r.mu.Unlock()
+		if pool != nil {
+			pool.Close()
+		}
+	}
+}
+
 func (s *sessionStore) forgetPin(namespace, device string) {
 	if s == nil || namespace == "" || device == "" {
 		return
 	}
+	target := namespace + "/" + device
 	s.mu.Lock()
 	store := s.trust[namespace]
+	stdio := s.stdio
+	var pools []*client.SessionPool
+	for _, r := range s.m {
+		r.mu.Lock()
+		if r.namespace == namespace && r.pool != nil {
+			pools = append(pools, r.pool)
+		}
+		r.mu.Unlock()
+	}
 	s.mu.Unlock()
 	if store != nil {
-		_ = store.RemoveName(namespace + "/" + device)
+		_ = store.RemoveName(target)
+	}
+	for _, pool := range pools {
+		pool.Invalidate(target)
+	}
+	if stdio != nil {
+		stdio.invalidatePool(target)
 	}
 }
 
@@ -300,11 +346,55 @@ func configuredRelayURL() (string, error) {
 	return strings.TrimRight(relay, "/"), nil
 }
 
-type localFsSession struct{}
+type localFsSession struct {
+	mu   sync.Mutex
+	pool *client.SessionPool
+}
+
+func newLocalFsSession() *localFsSession {
+	return &localFsSession{pool: client.NewSessionPool()}
+}
+
+func (l *localFsSession) closePool() {
+	l.mu.Lock()
+	pool := l.pool
+	l.pool = nil
+	l.mu.Unlock()
+	if pool != nil {
+		pool.Close()
+	}
+}
+
+func (l *localFsSession) resetPool() {
+	l.mu.Lock()
+	old := l.pool
+	if old != nil {
+		l.pool = client.NewSessionPool()
+	}
+	l.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+}
+
+func (l *localFsSession) invalidatePool(target string) {
+	l.mu.Lock()
+	pool := l.pool
+	l.mu.Unlock()
+	if pool != nil {
+		pool.Invalidate(target)
+	}
+}
 
 func (l *localFsSession) client() (*client.Client, *mcpapi.CallToolResult) {
 	c, err := client.New()
 	if err == nil {
+		l.mu.Lock()
+		pool := l.pool
+		l.mu.Unlock()
+		if pool != nil {
+			c.UseSessionPool(pool)
+		}
 		return c, nil
 	}
 	if errors.Is(err, client.ErrNoToken) {
@@ -369,7 +459,11 @@ func resolveExisting(p string) string {
 	}
 }
 
-func (l *localFsSession) clearLogin() error         { return config.ClearToken() }
+func (l *localFsSession) clearLogin() error {
+	err := config.ClearToken()
+	l.resetPool()
+	return err
+}
 func (l *localFsSession) relayURL() (string, error) { return configuredRelayURL() }
 
 func (l *localFsSession) info() string {
@@ -405,6 +499,7 @@ type remoteSession struct {
 	known      *transport.Store
 	lastUsed   time.Time
 	oauthClaim mcpauth.Claim
+	pool       *client.SessionPool
 }
 
 // ensureIdentity derives a deterministic Ed25519 identity for (seed, namespace).
@@ -447,6 +542,15 @@ func (r *remoteSession) client() (*client.Client, *mcpapi.CallToolResult) {
 	tr := config.EnvOr("WANCTL_TRANSPORT", config.DefaultTransport)
 	c := client.NewWith(r.identity, r.known, relay, r.token, tr)
 	c.SetLabel(config.EnvOr("WANCTL_LABEL", "AI 助手 · MCP 会话 (ns: "+r.namespace+")"))
+	if r.owner != nil && r.owner.pooled {
+		if r.pool == nil {
+			r.pool = client.NewSessionPoolWith(client.PoolOptions{
+				MaxIdlePerKey: 1,
+				MaxTotalIdle:  8,
+			})
+		}
+		c.UseSessionPool(r.pool)
+	}
 	return c, nil
 }
 
@@ -461,8 +565,13 @@ func (r *remoteSession) clearLogin() error {
 	delete(r.owner.m, r.id)
 	r.owner.mu.Unlock()
 	r.mu.Lock()
+	pool := r.pool
+	r.pool = nil
 	r.token, r.namespace, r.identity = "", "", nil
 	r.mu.Unlock()
+	if pool != nil {
+		pool.Close()
+	}
 	return nil
 }
 
@@ -800,6 +909,9 @@ func mcpLogin(ctx context.Context, req mcpapi.CallToolRequest) (*mcpapi.CallTool
 	}
 	if err := config.SaveToken(en.Token); err != nil {
 		return mcpapi.NewToolResultError(fmt.Sprintf("保存登录态失败: %s", err)), nil
+	}
+	if l, ok := s.(*localFsSession); ok {
+		l.resetPool()
 	}
 	return mcpapi.NewToolResultText(fmt.Sprintf(
 		"✓ 已绑定到 namespace \"%s\". 现在可以调 wanctl_peers / wanctl_pair / wanctl_exec / wanctl_push / wanctl_pull / wanctl_logs 了。\n第一次拨某台设备没配对过的话有两种走法: (a) 直接 wanctl_exec — 会返回 'PAIRING REQUIRED' + 链接; (b) 想更友好,先 wanctl_pair(target=..) 拿到 URL 给用户. 不论走哪边,把链接原封不动给用户点开就行.",
