@@ -20,6 +20,7 @@ import (
 	"wanctl/internal/config"
 	"wanctl/internal/limits"
 	mcppkg "wanctl/internal/mcp"
+	"wanctl/internal/mcpauth"
 	"wanctl/internal/portal"
 	"wanctl/internal/relay"
 	"wanctl/internal/serverlog"
@@ -94,6 +95,9 @@ func cmdRelay(args []string) error {
 		seed, err := hex.DecodeString(seedHex)
 		if err != nil {
 			return fmt.Errorf("WANCTL_MCP_SEED must be hex-encoded: %w", err)
+		}
+		if len(seed) < mcpauth.MinSeedBytes {
+			return fmt.Errorf("WANCTL_MCP_SEED must be at least %d bytes (%d hex characters), got %d bytes", mcpauth.MinSeedBytes, mcpauth.MinSeedBytes*2, len(seed))
 		}
 		missing := ""
 		switch {

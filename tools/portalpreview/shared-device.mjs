@@ -102,9 +102,8 @@ const READ = `
     // 拿到管理权时它们该真的在。
     approveButtons: document.querySelectorAll('#dAsks .ask .acts .btn').length,
     roNotice: document.querySelectorAll('#dAsks .ask .acts .dim').length,
-    // 属主的东西：通知卡、飞书卡、解绑。拿到管理权也够不着。
+    // 属主的东西：通知卡、解绑。拿到管理权也够不着。
     notifyCard: vis(document.querySelector('#dsNotify')),
-    larkCard: vis(document.querySelector('#dsLark')),
     removeButton: vis(document.querySelector('#dsRemove')),
     // 三个页签。活动跟着共享走，另外两个跟着 manage 走。
     tabAsks: vis(document.querySelector('.tab[data-tab="asks"]')),
@@ -151,7 +150,6 @@ function checkManaged(where, r) {
 /* 两种共享设备都适用：属主的东西一律不出现。 */
 function checkOwnerOnlyHidden(where, r) {
   if (r.notifyCard) note(where, '通知卡可见 —— 那是设备主人的联系方式，不是这台机器的状态');
-  if (r.larkCard) note(where, '飞书卡可见 —— 同上，属于设备主人');
   if (r.removeButton) note(where, '「解除设备」可见，解绑只归设备主人');
 }
 
@@ -221,7 +219,7 @@ if (fails.length) {
 } else {
   console.log(`共享设备门禁：${runs} 次检查全部合格`);
   console.log('  只读共享：齿轮不可见 · 模式胶囊不可交互 · 横幅在 · 指纹已填 · 无审批按钮 · 只剩活动一页且有内容 · 设置地址退回设备页');
-  console.log('  可管共享：控制面在（审批按钮、模式胶囊）· 横幅点出设备主人 · 通知/飞书/解绑一律不可见');
+  console.log('  可管共享：控制面在（审批按钮、模式胶囊）· 横幅点出设备主人 · 通知/解绑一律不可见');
 }
 cdp.ws.close();
 chrome.kill();

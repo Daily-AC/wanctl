@@ -84,8 +84,8 @@ type OAuthConfig struct {
 
 // Handler returns the hosted Streamable HTTP MCP endpoint for /mcp.
 func Handler(o Options) (http.Handler, error) {
-	if len(o.Seed) < 32 {
-		return nil, fmt.Errorf("mcp seed must be at least 32 bytes, got %d", len(o.Seed))
+	if len(o.Seed) < mcpauth.MinSeedBytes {
+		return nil, fmt.Errorf("mcp seed must be at least %d bytes, got %d", mcpauth.MinSeedBytes, len(o.Seed))
 	}
 	if o.OAuth == nil || o.OAuth.ResourceMetadataURL == "" {
 		return nil, errors.New("hosted MCP authenticates with OAuth only; it needs the relay's OAuth server (DATABASE_URL, WANCTL_PUBLIC_ORIGIN, WANCTL_PORTAL)")

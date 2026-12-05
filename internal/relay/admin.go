@@ -50,7 +50,6 @@ func (r *Relay) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/tokens/revoke", r.adminTokenRevoke)
 	mux.HandleFunc("/admin/devices", r.adminDevices)
 	mux.HandleFunc("/admin/devices/alias", r.adminDeviceAlias)
-	mux.HandleFunc("/admin/devices/lark", r.adminDevicesLark)
 	mux.HandleFunc("/admin/approval-phone", r.adminApprovalPhone)
 	mux.HandleFunc("/admin/devices/notify", r.adminDeviceNotify)
 	mux.HandleFunc("/admin/notify", r.adminNotify)
@@ -316,47 +315,6 @@ func (r *Relay) adminDeviceAlias(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (r *Relay) adminDevicesLark(w http.ResponseWriter, req *http.Request) {
-	if !r.requireAdminStore(w, req) {
-		return
-	}
-	switch req.Method {
-	case http.MethodGet:
-		ns := req.URL.Query().Get("namespace")
-		if ns == "" {
-			http.Error(w, "namespace required", http.StatusBadRequest)
-			return
-		}
-		out, err := r.admin.ListLarkApproval(ns)
-		writeJSONOrError(w, map[string]any{"devices": out}, err)
-	case http.MethodPost:
-		var body struct {
-			Namespace       string `json:"namespace"`
-			Device          string `json:"device"`
-			ApprovalEnabled bool   `json:"approval_enabled"`
-			PairingFromCard bool   `json:"pairing_from_card"`
-			NotifyEmail     string `json:"notify_email"`
-		}
-		if !decodeJSON(w, req, &body) {
-			return
-		}
-		if body.Namespace == "" || body.Device == "" || body.NotifyEmail == "" {
-			http.Error(w, "namespace, device, and notify_email required", http.StatusBadRequest)
-			return
-		}
-		out, err := r.admin.UpsertLarkApproval(DeviceLarkApproval{
-			Namespace:       body.Namespace,
-			Device:          body.Device,
-			ApprovalEnabled: body.ApprovalEnabled,
-			PairingFromCard: body.PairingFromCard,
-			NotifyEmail:     body.NotifyEmail,
-		})
-		writeJSONOrError(w, out, err)
-	default:
-		methodNotAllowed(w, http.MethodGet, http.MethodPost)
-	}
-}
-
 // adminDeviceRemove unbinds a device record from a namespace.
 func (r *Relay) adminDeviceRemove(w http.ResponseWriter, req *http.Request) {
 	if !r.requireAdmin(w, req) {
@@ -512,8 +470,6 @@ type AdminStore interface {
 	ListTokens(namespace string) ([]map[string]any, error)
 	RevokeToken(namespace string, id int) error
 	ListDevices(namespace string) ([]map[string]any, error)
-	ListLarkApproval(namespace string) ([]DeviceLarkApproval, error)
-	UpsertLarkApproval(DeviceLarkApproval) (DeviceLarkApproval, error)
 	ListUsers() ([]string, error)
 	ListAdminNamespaces() ([]string, error)
 	LookupUser(namespace string) (bool, error)

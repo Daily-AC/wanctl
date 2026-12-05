@@ -102,8 +102,6 @@ type contractAdminStore struct {
 	deviceNotify map[string]relay.DeviceNotify
 	notifyHealth map[string]relay.NotifyHealth
 
-	lark map[string]relay.DeviceLarkApproval
-
 	audits map[string][]map[string]any
 }
 
@@ -116,7 +114,6 @@ func newContractAdminStore() *contractAdminStore {
 		webhooks:     map[string]relay.NotifyWebhook{},
 		deviceNotify: map[string]relay.DeviceNotify{},
 		notifyHealth: map[string]relay.NotifyHealth{},
-		lark:         map[string]relay.DeviceLarkApproval{},
 		audits:       map[string][]map[string]any{},
 	}
 }
@@ -356,26 +353,6 @@ func (s *contractAdminStore) ListDevices(namespace string) ([]map[string]any, er
 		})
 	}
 	return out, nil
-}
-
-func (s *contractAdminStore) ListLarkApproval(namespace string) ([]relay.DeviceLarkApproval, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := []relay.DeviceLarkApproval{}
-	for _, cfg := range s.lark {
-		if cfg.Namespace == namespace {
-			out = append(out, cfg)
-		}
-	}
-	return out, nil
-}
-
-func (s *contractAdminStore) UpsertLarkApproval(cfg relay.DeviceLarkApproval) (relay.DeviceLarkApproval, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cfg.UpdatedAt = time.Now().UTC().Truncate(time.Second)
-	s.lark[cfg.Namespace+"/"+cfg.Device] = cfg
-	return cfg, nil
 }
 
 func (s *contractAdminStore) ListUsers() ([]string, error) {

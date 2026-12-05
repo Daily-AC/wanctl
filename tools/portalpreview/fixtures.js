@@ -190,7 +190,7 @@
     '/api/me': {
       identity: 'ardith', login: 'ardith', name: 'Ardith Vale',
       namespace: 'acme', provider: 'github', role: role,
-      lark: true, mail: true, relay_origin: 'https://relay.example.com',
+      mail: true, relay_origin: 'https://relay.example.com',
       // 形状照抄 githubAvatarURL：同一个源、u/<数字账号 id>、?s=96。
       avatar_url: avatar === 'off' ? undefined
         : avatar === 'broken' ? 'https://avatars.githubusercontent.com/u/0/nope?s=96'
@@ -293,7 +293,6 @@
     if (p === '/api/devices/console') return consoles[new URLSearchParams(url.split('?')[1]).get('device')] || { mode: 'normal', pending: [], pending_pairings: [], rules: [], trusted: [] };
     if (p === '/api/devices/install') return installState;
     if (p === '/api/devices/logs') return { logs: logs.slice().reverse() };
-    if (p === '/api/devices/lark') return { approval_enabled: true, pairing_from_card: false, notify_email: 'you@example.com', delivery_health: { result: 'success', attempted_at: ago(300) } };
     if (p === '/api/devices/notify') return { enabled: false };
     if (p === '/api/users/lookup') return {};
     // POST-only endpoints still need an entry here: match() returning undefined

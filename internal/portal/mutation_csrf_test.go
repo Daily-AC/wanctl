@@ -361,7 +361,7 @@ func blockAcceptsPostOrBody(body *ast.BlockStmt, methods map[string]*ast.FuncDec
 				found = true
 				return false
 			}
-			// Follow direct local *Server helper methods (e.g. handleDeviceLarkWrite, confirmEmail).
+			// Follow direct local *Server helper methods (e.g. handleApprovalPhoneWrite, confirmEmail).
 			if depth < 2 {
 				if recv, ok := sel.X.(*ast.Ident); ok && recv.Name == "s" {
 					if target := methods[sel.Sel.Name]; target != nil && target.Body != nil && !visited[sel.Sel.Name] {

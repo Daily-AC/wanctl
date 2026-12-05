@@ -131,8 +131,6 @@
       noAttempts: 'No delivery attempted yet.',
       lastOK: function (w) { return 'Last delivery succeeded (' + w + ')'; },
       lastFail: function (w, e) { return 'Last delivery failed (' + w + '): ' + e; },
-      larkOn: function (m) { return 'Feishu approvals — on, cards go to ' + m; },
-      larkOff: 'Feishu approvals — off',
       adbOn: 'Connected', adbOnSay: 'Elevated commands run through Wireless debugging.',
       adbNoPort: 'Wireless debugging is off',
       adbNoPortSay: 'Turn it on under Settings → Developer options → Wireless debugging on the phone. Android turns it off on a reboot, when Wi-Fi drops or on another access point; once it is back on, this reconnects without pairing again.',
@@ -296,8 +294,6 @@
       noAttempts: '还没有投递尝试。',
       lastOK: function (w) { return '最近一次投递成功（' + w + '）'; },
       lastFail: function (w, e) { return '最近一次投递失败（' + w + '）：' + e; },
-      larkOn: function (m) { return '飞书审批 —— 已开启，卡片推给 ' + m; },
-      larkOff: '飞书审批 —— 已关闭',
       adbOn: '已连通', adbOnSay: '提权命令经无线调试执行。',
       adbNoPort: '无线调试没开',
       adbNoPortSay: '在手机「设置 → 开发者选项 → 无线调试」打开它。重启、断开 Wi-Fi 或换了接入点，系统都会关掉它；重新打开后会自动恢复，不用重新配对。',
@@ -730,7 +726,7 @@
     return true;
   }
 
-  // 属主动作的门。别名、解绑、飞书、通知、ADB 配对是设备主人的东西，
+  // 属主动作的门。别名、解绑、通知、ADB 配对是设备主人的东西，
   // 不是这台机器的控制面 —— 拿到 manage 也够不着它们（后端 requireOwnedConsole
   // 同样拦着）。所以这一道只看「是不是你的设备」，不看 manage。
   function roGuard(dev) {
@@ -975,7 +971,7 @@
     if (m.shared) {
       $('#dShared').textContent = (admin ? t().manageBanner : t().roBanner)(m.owner || '—');
     }
-    // 齿轮后面那一屏整页都是设备主人的东西（别名、飞书、通知、ADB、解绑），
+    // 齿轮后面那一屏整页都是设备主人的东西（别名、通知、ADB、解绑），
     // manage 一条也够不着，所以共享设备上它照旧不出现 —— 少一屏点不动的开关。
     $('#dGear').hidden = !!m.shared;
     $('#dMode').disabled = !admin;
@@ -1000,8 +996,8 @@
     $('#dBlank').hidden = false;
     $('#dBlank').textContent = t().loading;
     renderConsole();
-    // 设置只在自己的设备上加载：那一屏归设备主人，而且拉它会去要飞书和通知
-    // 两个属主端点，后端对共享设备一律 403。
+    // 设置只在自己的设备上加载：那一屏归设备主人，而且拉它会去要通知
+    // 这类属主端点，后端对共享设备一律 403。
     if (!(devMeta[name] || {}).shared) loadDeviceSettings(name);
     poll(name);
   }
@@ -1321,7 +1317,7 @@
   $('#logReload').onclick = loadLog;
 
   /* ── 设备设置（齿轮在哪一层就是哪一层的设置） ─────────────────────── */
-  var lark = {}, devNotify = {};
+  var devNotify = {};
 
   function health(el, h, empty) {
     if (!h) { el.className = 'note'; el.textContent = empty || t().noAttempts; return; }
@@ -1342,12 +1338,6 @@
     $('#dsAdbResult').textContent = '';
     $('#dsAliasIn').value = aliasOf(name);
     $('#dsAliasIn').placeholder = t().aliasNone;
-    // 这套部署没配飞书凭证的话（GitHub OAuth 自部署实例都是），整张卡藏掉
-    if (me && me.lark === false) $('#dsLark').hidden = true;
-    else jget('/api/devices/lark?device=' + encodeURIComponent(name)).then(function (c) {
-      if (cur !== name) return;
-      lark = c; $('#dsLark').hidden = false; paintLark();
-    }).catch(function () { $('#dsLark').hidden = true; });
 
     jget('/api/devices/notify?device=' + encodeURIComponent(name)).then(function (c) {
       if (cur !== name) return;
@@ -1441,25 +1431,6 @@
       result.textContent = (lang === 'zh' ? '配对失败，请重新打开配对码弹窗后重试。' : 'Pairing failed. Open a new pairing-code dialog and retry.') + ' ' + error.message;
     }).finally(function () { adbPairBusy = false; button.disabled = false; });
   };
-
-  function paintLark() {
-    var on = !!lark.approval_enabled;
-    $('#dsLarkSw').className = 'sw' + (on ? ' on' : '');
-    $('#dsLarkTxt').textContent = on ? t().larkOn(lark.notify_email || '—') : t().larkOff;
-    $('#dsLarkPair').className = 'sw' + (lark.pairing_from_card ? ' on' : '');
-    health($('#dsLarkHealth'), lark.delivery_health);
-  }
-  function saveLark(field, value) {
-    if (roGuard(cur)) return;
-    var body = { device: cur, approval_enabled: lark.approval_enabled, pairing_from_card: lark.pairing_from_card };
-    body[field] = value;
-    jpost('/api/devices/lark', body).then(function (r) { return r.json(); }).then(function (saved) {
-      saved.delivery_health = lark.delivery_health;
-      lark = saved; paintLark();
-    }).catch(oops);
-  }
-  $('#dsLarkSw').onclick = function () { saveLark('approval_enabled', !lark.approval_enabled); };
-  $('#dsLarkPair').onclick = function () { saveLark('pairing_from_card', !lark.pairing_from_card); };
 
   function paintDevNotify() {
     var on = !!devNotify.enabled;
@@ -2196,10 +2167,10 @@
       var name = decodeURIComponent(settings ? rest.slice(0, -'/settings'.length) : rest);
       if (cur !== name) openDevice(name);
       // 共享给你的那台设备没有「设备设置」这一屏：那一页从上到下都是设备主人
-      // 的开关（改别名、飞书、通知、解除设备），中继对它们一律 403。
+      // 的开关（改别名、通知、解除设备），中继对它们一律 403。
       // 以前这里照样切过去，而 openDevice 对共享设备是提前返回的 —— 它根本
       // 没走到 loadDeviceSettings，于是那一屏上留着的是**上一台**设备的名字、
-      // 别名、飞书与通知卡片，还有一枚「解除设备」。用户点齿轮看见别人那台
+      // 别名与通知卡片，还有一枚「解除设备」。用户点齿轮看见别人那台
       // 机器的设置，就是这么来的。按门户已有的做法（allowedSet 把非管理员从
       // 邀请退回令牌）退回设备页，地址一并改掉，收藏和刷新才落在同一屏。
       if (settings && (devMeta[name] || {}).shared) {

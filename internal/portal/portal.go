@@ -24,7 +24,6 @@ import (
 
 	"wanctl/internal/client"
 	"wanctl/internal/config"
-	"wanctl/internal/console"
 	"wanctl/internal/serverlog"
 	"wanctl/internal/transport"
 )
@@ -101,10 +100,9 @@ type Server struct {
 	mu    sync.Mutex
 	conns map[string]*deviceConn // key "ns/device"
 
-	larkMu      sync.Mutex
-	larkStarted bool
-	larkRuntime *larkRuntime
-	phone       *phoneSupervisor // approval phone workflow (ADR 0015)
+	watchMu sync.Mutex
+	started bool
+	phone   *phoneSupervisor // approval phone workflow (ADR 0015)
 }
 
 // New configures the portal. With an empty relayURL/secret the server still
@@ -147,6 +145,39 @@ func New(cfg Config) *Server {
 // SetLogBuffer installs the process-local service log buffer.
 func (s *Server) SetLogBuffer(logs *serverlog.Buffer) { s.logs = logs }
 
+// Start runs the resident approval phone workflow whenever the console dialer
+// is configured.
+func (s *Server) Start(parent context.Context) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	if s.started {
+		return
+	}
+	s.started = true
+	if s.dialer != nil && s.phone == nil {
+		s.phone = newPhoneSupervisor(s)
+		s.phone.start(parent)
+	}
+}
+
+// Close stops resident approval goroutines and closes pooled console sessions.
+func (s *Server) Close() {
+	s.watchMu.Lock()
+	phone := s.phone
+	s.phone = nil
+	s.watchMu.Unlock()
+	if phone != nil {
+		phone.stop()
+	}
+
+	s.mu.Lock()
+	for key, conn := range s.conns {
+		conn.close()
+		delete(s.conns, key)
+	}
+	s.mu.Unlock()
+}
+
 // Handler returns the portal mux.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -188,7 +219,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/devices/install", s.handleDeviceInstall)
 	mux.HandleFunc("/api/pending", s.handleWaiting)
 	mux.HandleFunc("/api/devices/alias", s.handleDeviceAlias)
-	mux.HandleFunc("/api/devices/lark", s.handleDeviceLark)
 	mux.HandleFunc("/api/approval-phone", s.handleApprovalPhone)
 	mux.HandleFunc("/api/devices/notify", s.handleDeviceNotify)
 	mux.HandleFunc("/api/notify", s.handleNotify)
@@ -284,7 +314,6 @@ var mutationPaths = map[string]bool{
 	"/api/devices/identity/accept": true,
 	"/api/devices/rules":           true,
 	"/api/devices/mode":            true,
-	"/api/devices/lark":            true,
 	"/api/devices/notify":          true,
 	"/api/approval-phone":          true,
 	"/api/notify":                  true,
@@ -311,7 +340,6 @@ var readWritePaths = map[string]bool{
 	"/api/devices/install": true,
 	"/api/tokens":          true,
 	"/api/acl":             true,
-	"/api/devices/lark":    true,
 	"/api/devices/notify":  true,
 	"/api/approval-phone":  true,
 	"/api/notify":          true,
@@ -832,7 +860,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{
 		"identity": p.Login, "login": p.Login, "name": p.Name,
 		"namespace": ns, "provider": p.Provider, "role": role,
-		"lark": s.larkEnabled(), "mail": s.emailGate(), "relay_origin": s.relayPublic,
+		"mail": s.emailGate(), "relay_origin": s.relayPublic,
 	}
 	if u := githubAvatarURL(p); u != "" {
 		body["avatar_url"] = u
@@ -865,12 +893,6 @@ func (s *Server) handleInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, map[string]any{"relay": s.relayPublic, "transport": s.transport})
-}
-
-func (s *Server) larkEnabled() bool {
-	s.larkMu.Lock()
-	defer s.larkMu.Unlock()
-	return s.larkRuntime != nil
 }
 
 // --- admin / account API handlers ---
@@ -946,78 +968,6 @@ func (s *Server) handleDeviceNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxyAdmin(w, http.MethodGet, "/admin/devices/notify", url.Values{"namespace": {ns}, "device": {device}}, nil)
-}
-
-type deviceLarkApproval struct {
-	Namespace             string              `json:"-"`
-	Device                string              `json:"device"`
-	ApprovalEnabled       bool                `json:"approval_enabled"`
-	PairingFromCard       bool                `json:"pairing_from_card"`
-	NotifyEmail           string              `json:"notify_email"`
-	UpdatedAt             string              `json:"updated_at,omitempty"`
-	RegisteredFingerprint string              `json:"-"`
-	DeliveryHealth        *larkDeliveryHealth `json:"delivery_health,omitempty"`
-}
-
-func (s *Server) larkDeliveryHealth(ns, device string) *larkDeliveryHealth {
-	s.larkMu.Lock()
-	runtime := s.larkRuntime
-	s.larkMu.Unlock()
-	if runtime == nil || runtime.supervisor == nil {
-		return nil
-	}
-	return runtime.supervisor.deliveryHealth(ns, device)
-}
-
-func (s *Server) handleDeviceLark(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		s.handleDeviceLarkWrite(w, r)
-		return
-	}
-	device := r.URL.Query().Get("device")
-	ns, ok := s.requireDeviceOwner(w, r, device)
-	if !ok {
-		return
-	}
-	var out struct {
-		Devices []deviceLarkApproval `json:"devices"`
-	}
-	if !s.adminGetJSON(w, "/admin/devices/lark", url.Values{"namespace": {ns}}, &out) {
-		return
-	}
-	for _, cfg := range out.Devices {
-		if cfg.Device == device {
-			cfg.DeliveryHealth = s.larkDeliveryHealth(ns, device)
-			writeJSON(w, cfg)
-			return
-		}
-	}
-	writeJSON(w, deviceLarkApproval{Device: device, DeliveryHealth: s.larkDeliveryHealth(ns, device)})
-}
-
-func (s *Server) handleDeviceLarkWrite(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Device          string `json:"device"`
-		ApprovalEnabled bool   `json:"approval_enabled"`
-		PairingFromCard bool   `json:"pairing_from_card"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-	ns, ok := s.requireDeviceOwner(w, r, body.Device)
-	if !ok {
-		return
-	}
-	if status := s.proxyAdmin(w, http.MethodPost, "/admin/devices/lark", nil, map[string]any{
-		"namespace":         ns,
-		"device":            body.Device,
-		"approval_enabled":  body.ApprovalEnabled,
-		"pairing_from_card": body.PairingFromCard,
-		"notify_email":      s.identity(r),
-	}); status >= 200 && status < 300 {
-		s.triggerLarkReconcile()
-	}
 }
 
 // handleNamespaces returns accepted friends for the sharing form's grantee list.
@@ -1157,7 +1107,7 @@ func (s *Server) deviceConnFor(ctx context.Context, ns, device string) (*deviceC
 	if s.dialer == nil {
 		return nil, fmt.Errorf("portal console not wired (set WANCTL_RELAY, WANCTL_PORTAL_TOKEN)")
 	}
-	key := larkDeviceKey(ns, device)
+	key := deviceKey(ns, device)
 	s.mu.Lock()
 	if d := s.conns[key]; d != nil {
 		if d.alive() {
@@ -1188,7 +1138,7 @@ func (s *Server) dialDeviceConn(ctx context.Context, ns, device string) (*device
 	if s.dialer == nil {
 		return nil, fmt.Errorf("portal console not wired (set WANCTL_RELAY, WANCTL_PORTAL_TOKEN)")
 	}
-	key := larkDeviceKey(ns, device)
+	key := deviceKey(ns, device)
 	fingerprint, err := s.registeredFingerprint(ctx, ns, device)
 	if err != nil {
 		return nil, err
@@ -1211,12 +1161,12 @@ func (s *Server) registeredFingerprint(ctx context.Context, ns, device string) (
 	for _, d := range devices {
 		if orDefault(d.Owner, ns) == ns && d.Name == device {
 			if !transport.ValidFingerprint(d.Fingerprint) {
-				return "", &deviceRegistrationError{target: larkDeviceKey(ns, device), reason: "relay has no valid registered fingerprint"}
+				return "", &deviceRegistrationError{target: deviceKey(ns, device), reason: "relay has no valid registered fingerprint"}
 			}
 			return d.Fingerprint, nil
 		}
 	}
-	return "", &deviceRegistrationError{target: larkDeviceKey(ns, device), reason: "relay has no registered identity"}
+	return "", &deviceRegistrationError{target: deviceKey(ns, device), reason: "relay has no registered identity"}
 }
 
 type deviceRegistrationError struct {
@@ -1268,7 +1218,7 @@ func (s *Server) handleDeviceIdentityAccept(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "设备指纹在你确认前又变了，请刷新页面重新确认", http.StatusConflict)
 		return
 	}
-	if _, err := s.dialer.PinServer(r.Context(), larkDeviceKey(ns, body.Device), current, true); err != nil {
+	if _, err := s.dialer.PinServer(r.Context(), deviceKey(ns, body.Device), current, true); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1278,12 +1228,12 @@ func (s *Server) handleDeviceIdentityAccept(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) forgetPin(ns, device string) {
 	if s.known != nil {
-		_ = s.known.RemoveName(larkDeviceKey(ns, device))
+		_ = s.known.RemoveName(deviceKey(ns, device))
 	}
 }
 
 func (s *Server) dropConn(ns, device string) {
-	key := larkDeviceKey(ns, device)
+	key := deviceKey(ns, device)
 	s.mu.Lock()
 	if d := s.conns[key]; d != nil {
 		d.close()
@@ -1306,10 +1256,7 @@ func (s *Server) handleDeviceConsole(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, struct {
-		console.State
-		LarkDeliveryHealth *larkDeliveryHealth `json:"lark_delivery_health,omitempty"`
-	}{State: st, LarkDeliveryHealth: s.larkDeliveryHealth(ns, device)})
+	writeJSON(w, st)
 }
 
 func (s *Server) handleDeviceDecide(w http.ResponseWriter, r *http.Request) {

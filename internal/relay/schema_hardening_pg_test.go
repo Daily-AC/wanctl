@@ -493,12 +493,11 @@ func TestPGSchemaHardening_RemoveDeviceTransactionalAndCleansOrphans(t *testing.
 		}); err != nil {
 			t.Fatalf("RecordNotifyHealth(%s/%s): %v", ns, dev, err)
 		}
-		if _, err := p.UpsertLarkApproval(DeviceLarkApproval{
-			Namespace: ns, Device: dev, ApprovalEnabled: true, PairingFromCard: true,
-			NotifyEmail: ns + "@example.com",
-		}); err != nil {
-			t.Fatalf("UpsertLarkApproval(%s/%s): %v", ns, dev, err)
-		}
+		exec(
+			`INSERT INTO device_lark_approval (namespace, device, approval_enabled, pairing_from_card, notify_email)
+			 VALUES ($1, $2, true, true, $3)`,
+			ns, dev, ns+"@example.com",
+		)
 		p.Audit(ns, dev, "dial")
 	}
 	if err := p.RecordNotifyHealth(NotifyHealth{

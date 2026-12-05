@@ -79,8 +79,8 @@ func (s *Server) handleApprovalPhoneWrite(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) phoneSupervisor() *phoneSupervisor {
-	s.larkMu.Lock()
-	defer s.larkMu.Unlock()
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
 	return s.phone
 }
 

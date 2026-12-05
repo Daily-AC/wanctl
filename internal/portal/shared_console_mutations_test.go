@@ -42,7 +42,6 @@ func TestSharedDeviceMutationRoutesFollowTheManagementSwitch(t *testing.T) {
 		// Pairing ADB is device setup rather than device operation, so it is
 		// the owner's even when the grantee administers everything else.
 		{"/api/devices/adb-pair", http.MethodPost, body, true, false},
-		{"/api/devices/lark", http.MethodPost, body, true, false},
 		{"/api/devices/notify", http.MethodPost, body, true, false},
 		// Reads of what the device did. `wanctl logs` gives these to every
 		// grantee, so the portal does too, switch or no switch.
@@ -82,7 +81,6 @@ func TestSharedDeviceMutationRoutesFollowTheManagementSwitch(t *testing.T) {
 						"/api/devices/mode":            s.handleDeviceMode,
 						"/api/devices/identity/accept": s.handleDeviceIdentityAccept,
 						"/api/devices/adb-pair":        s.handleDeviceADBPair,
-						"/api/devices/lark":            s.handleDeviceLarkWrite,
 						"/api/devices/notify":          s.handleDeviceNotify,
 						"/api/devices/logs":            s.handleDeviceLogs,
 					}[rt.path]

@@ -51,10 +51,9 @@ docker compose ps
 docker compose logs relay portal
 ```
 
-Two log lines on a fresh deployment read like failures but are expected:
+One log line on a fresh deployment reads like a failure but is expected:
 `release distribution disabled: read manifest: ...` (no signed release
-directory is mounted) and `lark approval disabled: ...` (the optional Lark
-integration is not configured). Neither affects anything in this guide.
+directory is mounted). It does not affect anything in this guide.
 
 Postgres and the portal identity live in named volumes. `docker compose down`
 keeps them; `docker compose down -v` permanently removes them.
