@@ -1,7 +1,7 @@
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns
-               WHERE table_name = 'users' AND column_name = 'feishu_open_id') THEN
+               WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'feishu_open_id') THEN
         ALTER TABLE users RENAME COLUMN feishu_open_id TO provider_subject;
     END IF;
 END $$;

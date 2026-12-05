@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"wanctl/internal/notify"
 )
 
@@ -245,10 +247,17 @@ func scanAccessRequest(row rowScanner) (AccessRequest, error) {
 	return out, err
 }
 
-// CreateAccessRequest files one application under a row lock so concurrent
-// submits cannot both slip past accessRequestGate.
+// CreateAccessRequest files one application under a per-identity advisory lock
+// and row lock so concurrent submits cannot both slip past accessRequestGate.
 func (p *PGStore) CreateAccessRequest(provider, subject, login, note string) (AccessRequest, error) {
+	login = strings.ToLower(strings.TrimSpace(login))
 	return withTxValue(p, func(tx *sql.Tx) (AccessRequest, error) {
+		if _, err := tx.Exec(
+			`SELECT pg_advisory_xact_lock(hashtextextended('wanctl_access_req:' || $1::text || ':' || $2::text, 0))`,
+			provider, subject,
+		); err != nil {
+			return AccessRequest{}, err
+		}
 		latest, found, err := latestAccessRequest(tx, provider, subject, true)
 		if err != nil {
 			return AccessRequest{}, err
@@ -256,10 +265,18 @@ func (p *PGStore) CreateAccessRequest(provider, subject, login, note string) (Ac
 		if err := accessRequestGate(latest, found, time.Now().UTC()); err != nil {
 			return AccessRequest{}, err
 		}
-		return scanAccessRequest(tx.QueryRow(
+		out, err := scanAccessRequest(tx.QueryRow(
 			`INSERT INTO access_requests (provider, subject, login, note)
 			 VALUES ($1, $2, $3, $4)
 			 RETURNING `+accessRequestColumns, provider, subject, login, note))
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "access_requests_open_key" {
+				return AccessRequest{}, ErrAccessRequestOpen
+			}
+			return AccessRequest{}, err
+		}
+		return out, nil
 	})
 }
 
@@ -312,8 +329,8 @@ func (p *PGStore) DecideAccessRequest(id int, status, decidedBy string) (AccessR
 		}
 		if status == accessApproved {
 			_, err = tx.Exec(
-				`INSERT INTO invites (github_login, invited_by) VALUES ($1, NULLIF($2, ''))
-				 ON CONFLICT (github_login) WHERE used_at IS NULL DO NOTHING`,
+				`INSERT INTO invites (github_login, invited_by) VALUES (lower(btrim($1)), NULLIF($2, ''))
+				 ON CONFLICT (lower(github_login)) WHERE used_at IS NULL DO NOTHING`,
 				out.Login, decidedBy,
 			)
 		}
