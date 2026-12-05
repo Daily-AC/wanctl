@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/server"
+	"wanctl/internal/client"
 )
 
 const (
@@ -66,16 +67,28 @@ func (s *sessionStore) sweep() {
 			closed = append(closed, id)
 		}
 	}
+	var expiredPools []*client.SessionPool
 	for id, r := range s.m {
 		r.mu.Lock()
 		gone := now.Sub(r.lastUsed) > sessionIdle || !now.Before(r.oauthClaim.Expiry())
+		var pool *client.SessionPool
+		if gone {
+			pool = r.pool
+			r.pool = nil
+		}
 		r.mu.Unlock()
 		if gone {
 			delete(s.m, id)
+			if pool != nil {
+				expiredPools = append(expiredPools, pool)
+			}
 		}
 	}
 	terminate := s.terminate
 	s.mu.Unlock()
+	for _, pool := range expiredPools {
+		pool.Close()
+	}
 	if terminate != nil {
 		for _, id := range closed {
 			terminate(id)

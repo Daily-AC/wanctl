@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"wanctl/internal/protocol"
-	"wanctl/internal/wsconn"
 )
 
 // ReadRequest asks a device for a line range of one text file.
@@ -195,16 +194,32 @@ func (c *Client) fileOp(ctx context.Context, target string, req protocol.Message
 			}
 		}
 	} else {
-		conn, e := c.connect(ctx, target)
-		if e != nil {
-			return nil, e
-		}
-		defer conn.Close()
-		defer wsconn.CloseOnCancel(ctx, conn)()
+		idempotent := req.Kind == protocol.KindFileRead
 		if req.WorkspaceID != "" {
 			req.Kind, req.Action = protocol.KindWorkspace, req.Kind
 		}
-		res, err = fileOpOver(conn, req)
+		for attempt := range 2 {
+			lease, e := c.acquire(ctx, target, false, attempt > 0)
+			if e != nil {
+				return nil, e
+			}
+			lease.armCancel(ctx)
+			res, err = fileOpOver(lease.conn, req)
+			if err == nil {
+				lease.release(true)
+				break
+			}
+			closeErr := lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil {
+				var lost *ResultLostError
+				isLost := errors.As(err, &lost)
+				if (idempotent && isRetryableStaleErr(err)) || (!isLost && isWriteUndelivered(err)) || isHTTPUpRefused(err) || isHTTPUpRefused(closeErr) {
+					c.onStaleRetry(err, closeErr)
+					continue
+				}
+			}
+			break
+		}
 	}
 	var lost *ResultLostError
 	if errors.As(err, &lost) {

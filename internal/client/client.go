@@ -77,6 +77,7 @@ type Client struct {
 	name          string       // sent as the controller's name; the hostname when empty
 	httpc         *http.Client // relay HTTP client
 	workspaceLink *WorkspaceLink
+	pool          *SessionPool
 }
 
 // SetLabel overrides the controller's self-description (who/why), shown to the
@@ -251,6 +252,11 @@ func splitOwnerDevice(s string) (owner, device string, ok bool) {
 }
 
 func (c *Client) peerInfo(ctx context.Context) (peerInfo, error) {
+	if c.pool != nil {
+		if cached, ok := c.pool.getPeerInfo(c.peerKey()); ok {
+			return cached, nil
+		}
+	}
 	path := "/peers"
 	if c.transport == "http" {
 		path = "/h/peers"
@@ -261,6 +267,9 @@ func (c *Client) peerInfo(ctx context.Context) (peerInfo, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		if c.pool != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			c.pool.invalidateScope(c.peerKey())
+		}
 		return peerInfo{}, fmt.Errorf("peers: relay returned %d", resp.StatusCode)
 	}
 	var out peerInfo
@@ -269,6 +278,10 @@ func (c *Client) peerInfo(ctx context.Context) (peerInfo, error) {
 	}
 	if out.Namespace == "" {
 		return peerInfo{}, fmt.Errorf("peers: relay omitted token namespace")
+	}
+	// Never cache empty peer lists so callers polling for a device to come online observe it immediately.
+	if c.pool != nil && (len(out.Devices) > 0 || len(out.Shared) > 0) {
+		c.pool.putPeerInfo(c.peerKey(), out)
 	}
 	return out, nil
 }
@@ -300,60 +313,97 @@ func (c *Client) resolveLegacy(ctx context.Context, target string) (string, erro
 	return "", fmt.Errorf("multiple devices online; pass --target: %s", strings.Join(info.Devices, ", "))
 }
 
+func (c *Client) migrateLegacyPin(canonical, legacyTarget string) error {
+	if legacyTarget == "" || c.known == nil {
+		return nil
+	}
+	owner, _, ok := splitOwnerDevice(canonical)
+	if !ok {
+		return fmt.Errorf("relay returned invalid device target")
+	}
+	legacyOwner, _, ok := splitOwnerDevice(legacyTarget)
+	if !ok || legacyOwner != owner {
+		return fmt.Errorf("relay returned invalid legacy device target")
+	}
+	if _, exists := c.known.GetByName(canonical); !exists {
+		if old, exists := c.known.GetByName(legacyTarget); exists {
+			// Copy the stored pin, never a relay-offered fingerprint.
+			if err := c.known.Pin(canonical, old.Fingerprint, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // resolve canonicalizes targets before pinning; only a 404 falls back to peers-based resolution.
 func (c *Client) resolve(ctx context.Context, target string) (string, error) {
+	raw := strings.TrimSpace(target)
+	if c.pool != nil {
+		if entry, ok := c.pool.getResolved(c.resolveKey(raw)); ok {
+			if err := c.migrateLegacyPin(entry.target, entry.legacyTarget); err != nil {
+				return "", err
+			}
+			return entry.target, nil
+		}
+	}
+	canonical, legacyTarget, err := c.resolveUncached(ctx, raw)
+	if err != nil {
+		return "", err
+	}
+	if c.pool != nil {
+		c.pool.putResolved(c.resolveKey(raw), canonical, legacyTarget)
+		if canonical != raw {
+			c.pool.putResolved(c.resolveKey(canonical), canonical, "")
+		}
+	}
+	return canonical, nil
+}
+
+func (c *Client) resolveUncached(ctx context.Context, target string) (canonical, legacyTarget string, err error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
-		var err error
 		if target, err = c.resolveLegacy(ctx, target); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if strings.Contains(target, "/") {
 		if _, _, ok := splitOwnerDevice(target); !ok {
-			return "", fmt.Errorf("invalid target %q: expected owner/device", target)
+			return "", "", fmt.Errorf("invalid target %q: expected owner/device", target)
 		}
 	}
 	resp, err := c.relayGet(ctx, "/resolve?"+url.Values{"target": {target}}.Encode())
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return c.resolveLegacy(ctx, target)
+		resolved, err := c.resolveLegacy(ctx, target)
+		return resolved, "", err
 	}
 	if resp.StatusCode != 200 {
-		if detail := relayExplanation(resp); detail != "" {
-			return "", fmt.Errorf("%s", detail)
+		if c.pool != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			c.pool.invalidateScope(c.peerKey())
 		}
-		return "", fmt.Errorf("cannot resolve device (%d); for duplicate names use a device ID", resp.StatusCode)
+		if detail := relayExplanation(resp); detail != "" {
+			return "", "", fmt.Errorf("%s", detail)
+		}
+		return "", "", fmt.Errorf("cannot resolve device (%d); for duplicate names use a device ID", resp.StatusCode)
 	}
 	var out struct {
 		Target       string `json:"target"`
 		LegacyTarget string `json:"legacy_target"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
+		return "", "", err
 	}
-	owner, _, ok := splitOwnerDevice(out.Target)
-	if !ok {
-		return "", fmt.Errorf("relay returned invalid device target")
+	if _, _, ok := splitOwnerDevice(out.Target); !ok {
+		return "", "", fmt.Errorf("relay returned invalid device target")
 	}
-	if out.LegacyTarget != "" && c.known != nil {
-		legacyOwner, _, ok := splitOwnerDevice(out.LegacyTarget)
-		if !ok || legacyOwner != owner {
-			return "", fmt.Errorf("relay returned invalid legacy device target")
-		}
-		if _, exists := c.known.GetByName(out.Target); !exists {
-			if old, exists := c.known.GetByName(out.LegacyTarget); exists {
-				// Copy the stored pin, never a relay-offered fingerprint.
-				if err := c.known.Pin(out.Target, old.Fingerprint, false); err != nil {
-					return "", err
-				}
-			}
-		}
+	if err := c.migrateLegacyPin(out.Target, out.LegacyTarget); err != nil {
+		return "", "", err
 	}
-	return out.Target, nil
+	return out.Target, out.LegacyTarget, nil
 }
 
 // canonicalDevice maps an alias back to the device's real name (exact name wins).
@@ -384,7 +434,7 @@ func (c *Client) PinServer(ctx context.Context, target, fingerprint string, repl
 	if strings.TrimSpace(target) == "" {
 		return "", fmt.Errorf("target is required")
 	}
-	canonical, err := c.resolve(ctx, target)
+	canonical, _, err := c.resolveUncached(ctx, target)
 	if err != nil {
 		return "", err
 	}
@@ -408,11 +458,27 @@ func (c *Client) connectKind(ctx context.Context, target, helloKind string) (*tl
 }
 
 func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, string, error) {
+	raw := strings.TrimSpace(target)
+	if c.pool != nil {
+		if entry, ok := c.pool.getResolved(c.resolveKey(raw)); ok {
+			if err := c.migrateLegacyPin(entry.target, entry.legacyTarget); err != nil {
+				return nil, "", err
+			}
+			nc, err := c.dial(ctx, entry.target)
+			if err == nil {
+				return nc, entry.target, nil
+			}
+			c.invalidateOnDialError(ctx, raw, entry.target, err)
+			if ctx.Err() != nil || isAuthDialError(err) || raw == entry.target {
+				return nil, "", err
+			}
+		}
+	}
 	var (
 		nc  net.Conn
 		err error
 	)
-	if strings.TrimSpace(target) == "" {
+	if raw == "" {
 		if target, err = c.resolve(ctx, target); err != nil {
 			return nil, "", err
 		}
@@ -428,7 +494,6 @@ func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, strin
 			t, err := c.resolve(ctx, target)
 			rc <- resolved{t, err}
 		}()
-		raw := strings.TrimSpace(target)
 		nc, err = c.dial(ctx, raw)
 		r := <-rc
 		if r.err != nil {
@@ -443,6 +508,7 @@ func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, strin
 		}
 	}
 	if err != nil {
+		c.invalidateOnDialError(ctx, raw, target, err)
 		return nil, "", err
 	}
 	return nc, target, nil
@@ -598,22 +664,40 @@ func readReply(r io.Reader, wantKind, errPrefix string) (protocol.Message, error
 	case protocol.KindReject:
 		return protocol.Message{}, rejectError(m)
 	case protocol.KindError:
-		return protocol.Message{}, fmt.Errorf("%s: %s", errPrefix, m.Reason)
+		return protocol.Message{}, &remoteProtocolError{msg: fmt.Sprintf("%s: %s", errPrefix, m.Reason)}
 	default:
-		return protocol.Message{}, fmt.Errorf("unexpected reply: %s", m.Kind)
+		return protocol.Message{}, &remoteProtocolError{msg: fmt.Sprintf("unexpected reply: %s", m.Kind)}
 	}
 }
 
 func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Message) (protocol.Message, error) {
-	conn, err := c.connect(ctx, target)
-	if err != nil {
-		return protocol.Message{}, err
+	for attempt := range 2 {
+		lease, err := c.acquire(ctx, target, false, attempt > 0)
+		if err != nil {
+			return protocol.Message{}, err
+		}
+		lease.armCancel(ctx)
+		if err := protocol.WriteMessage(lease.conn, req); err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return protocol.Message{}, err
+		}
+		reply, err := protocol.ReadMessage(lease.conn)
+		if err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return protocol.Message{}, err
+		}
+		lease.release(reply.Kind != protocol.KindReject && reply.Kind != protocol.KindError)
+		return reply, nil
 	}
-	defer conn.Close()
-	if err := protocol.WriteMessage(conn, req); err != nil {
-		return protocol.Message{}, err
-	}
-	return protocol.ReadMessage(conn)
+	return protocol.Message{}, io.EOF
 }
 
 func readStdoutStream(r io.Reader, out io.Writer) (protocol.Message, error) {
@@ -634,7 +718,7 @@ func readStdoutStream(r io.Reader, out io.Writer) (protocol.Message, error) {
 			case protocol.KindExit:
 				return m, nil
 			case protocol.KindError:
-				return protocol.Message{}, fmt.Errorf("remote error: %s", m.Reason)
+				return protocol.Message{}, &remoteProtocolError{msg: fmt.Sprintf("remote error: %s", m.Reason)}
 			case protocol.KindReject:
 				return protocol.Message{}, rejectError(m)
 			}
@@ -649,7 +733,9 @@ func (c *Client) OpenConsole(ctx context.Context, target string) (*tls.Conn, err
 
 // Pair checks whether target trusts this controller, returning a pairing URL when unpaired.
 func (c *Client) Pair(ctx context.Context, target string) (trusted bool, pairingURL string, err error) {
-	conn, err := c.connect(ctx, target)
+	// Always dial fresh so Pair genuinely re-verifies current device trust;
+	// on success the authenticated session enters the pool for subsequent RPCs.
+	lease, err := c.acquire(ctx, target, false, true)
 	if err != nil {
 		var rej *RejectError
 		if errors.As(err, &rej) && rej.PairingURL != "" {
@@ -657,7 +743,7 @@ func (c *Client) Pair(ctx context.Context, target string) (trusted bool, pairing
 		}
 		return false, "", err
 	}
-	conn.Close()
+	lease.release(true)
 	return true, "", nil
 }
 
@@ -668,18 +754,37 @@ func (c *Client) Logs(ctx context.Context, target, logType, grep, since string, 
 
 // LogsTo streams matching event-log JSON lines to out.
 func (c *Client) LogsTo(ctx context.Context, target, logType, grep, since string, limit int, out io.Writer) error {
-	conn, err := c.connectPipelined(ctx, target)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := protocol.WriteMessage(conn, protocol.Message{
+	msg := protocol.Message{
 		Kind: protocol.KindLogs, LogType: logType, Grep: grep, Since: since, Limit: limit,
-	}); err != nil {
+	}
+	for attempt := range 2 {
+		lease, err := c.acquire(ctx, target, true, attempt > 0)
+		if err != nil {
+			return err
+		}
+		lease.armCancel(ctx)
+		if err := protocol.WriteMessage(lease.conn, msg); err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return err
+		}
+		wrote := false
+		_, err = readStdoutStream(lease.conn, trackingWriter{w: out, wrote: &wrote})
+		if err == nil {
+			lease.release(true)
+			return nil
+		}
+		lease.release(false)
+		if lease.reused && attempt == 0 && !wrote && ctx.Err() == nil && isRetryableStaleErr(err) {
+			c.onStaleRetry(err)
+			continue
+		}
 		return err
 	}
-	_, err = readStdoutStream(conn, out)
-	return err
+	return io.EOF
 }
 
 const cancelGrace = 2 * time.Second
@@ -733,24 +838,46 @@ func (c *Client) ExecTo(ctx context.Context, req ExecRequest, stdout, stderr io.
 // ExecOut runs a command on target and returns exit status plus spill metadata.
 func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io.Writer) (ExecOutcome, error) {
 	failed := ExecOutcome{Code: -1}
-	conn, err := c.connectPipelined(ctx, req.Target)
-	if err != nil {
-		return failed, err
-	}
-	defer conn.Close()
 	msg := protocol.Message{
 		Kind: protocol.KindExec, Command: req.Command, OneShot: req.OneShot, Cwd: req.Cwd,
 		Elevate: req.Elevate, Via: req.Via, SpillAfter: req.SpillAfter,
 	}
-	if err := protocol.WriteMessage(conn, msg); err != nil {
-		return failed, err
+	for attempt := range 2 {
+		lease, err := c.acquire(ctx, req.Target, true, attempt > 0)
+		if err != nil {
+			return failed, err
+		}
+		if err := protocol.WriteMessage(lease.conn, msg); err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && isWriteUndelivered(err) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return failed, err
+		}
+		cancelDone := make(chan struct{})
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = protocol.WriteMessage(lease.conn, protocol.Message{Kind: protocol.KindCancel})
+			time.AfterFunc(cancelGrace, func() { closeTLSConn(lease.tlsConn) })
+			close(cancelDone)
+		})
+		out, err := execOver(ctx, lease.conn, req, stdout, stderr)
+		cancelled := !stopCancel()
+		if cancelled {
+			<-cancelDone
+		}
+		if err == nil && !cancelled && ctx.Err() == nil {
+			lease.release(true)
+			return out, nil
+		}
+		closeErr := lease.release(false)
+		if lease.reused && attempt == 0 && !cancelled && ctx.Err() == nil && (isHTTPUpRefused(err) || isHTTPUpRefused(closeErr)) {
+			c.onStaleRetry(err, closeErr)
+			continue
+		}
+		return out, err
 	}
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindCancel})
-		time.AfterFunc(cancelGrace, func() { conn.Close() })
-	})
-	defer stopCancel()
-	return execOver(ctx, conn, req, stdout, stderr)
+	return failed, io.EOF
 }
 
 func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, stderr io.Writer) (ExecOutcome, error) {

@@ -8,7 +8,6 @@ import (
 	"os"
 
 	"wanctl/internal/protocol"
-	"wanctl/internal/wsconn"
 )
 
 const (
@@ -46,13 +45,34 @@ func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io
 	if size < 0 || size > protocol.MaxFileSize {
 		return fmt.Errorf("upload size %d outside supported range 0..%d", size, protocol.MaxFileSize)
 	}
-	conn, err := c.connectPipelined(ctx, target)
-	if err != nil {
+	seeker, canRewind := r.(io.Seeker)
+	for attempt := range 2 {
+		if attempt > 0 {
+			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+		}
+		lease, err := c.acquire(ctx, target, true, attempt > 0)
+		if err != nil {
+			return err
+		}
+		lease.armCancel(ctx)
+		err = pushOver(lease.conn, remotePath, r, size, mode)
+		if err == nil {
+			lease.release(true)
+			return nil
+		}
+		closeErr := lease.release(false)
+		if lease.reused && attempt == 0 && canRewind && ctx.Err() == nil && (isWriteUndelivered(err) || isHTTPUpRefused(closeErr)) {
+			c.onStaleRetry(err, closeErr)
+			continue
+		}
 		return err
 	}
-	defer conn.Close()
-	defer wsconn.CloseOnCancel(ctx, conn)()
+	return io.EOF
+}
 
+func pushOver(conn io.ReadWriter, remotePath string, r io.Reader, size int64, mode uint32) error {
 	if err := protocol.WriteMessage(conn, protocol.Message{
 		Kind: protocol.KindFilePut, Path: remotePath, Size: size, Mode: mode,
 	}); err != nil {
@@ -92,32 +112,52 @@ func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io
 		return err
 	}
 	if done.Kind == protocol.KindError {
-		return fmt.Errorf("remote write failed: %s", done.Reason)
+		return &remoteProtocolError{msg: fmt.Sprintf("remote write failed: %s", done.Reason)}
 	}
 	if done.Kind != protocol.KindOK {
-		return fmt.Errorf("unexpected upload result: %s", done.Kind)
+		return &remoteProtocolError{msg: fmt.Sprintf("unexpected upload result: %s", done.Kind)}
 	}
 	if done.Size != size {
-		return fmt.Errorf("remote write size mismatch: got %d, want %d", done.Size, size)
+		return &remoteProtocolError{msg: fmt.Sprintf("remote write size mismatch: got %d, want %d", done.Size, size)}
 	}
 	return nil
 }
 
 // Pull downloads remotePath from the target device into local.
 func (c *Client) Pull(ctx context.Context, target, remotePath, local string) error {
-	conn, err := c.connectPipelined(ctx, target)
-	if err != nil {
-		return err
+	var (
+		lease *connLease
+		meta  protocol.Message
+	)
+	for attempt := range 2 {
+		var err error
+		lease, err = c.acquire(ctx, target, true, attempt > 0)
+		if err != nil {
+			return err
+		}
+		lease.armCancel(ctx)
+		if err := protocol.WriteMessage(lease.conn, protocol.Message{Kind: protocol.KindFileGet, Path: remotePath}); err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return err
+		}
+		meta, err = readReply(lease.conn, protocol.KindFileMeta, "remote refused download")
+		if err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return err
+		}
+		break
 	}
-	defer conn.Close()
+	clean := false
+	defer func() { lease.release(clean) }()
 
-	if err := protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindFileGet, Path: remotePath}); err != nil {
-		return err
-	}
-	meta, err := readReply(conn, protocol.KindFileMeta, "remote refused download")
-	if err != nil {
-		return err
-	}
 	mode := os.FileMode(meta.Mode)
 	if mode == 0 {
 		mode = 0o644
@@ -130,7 +170,7 @@ func (c *Client) Pull(ctx context.Context, target, remotePath, local string) err
 
 	var got int64
 	for {
-		ft, payload, err := protocol.ReadFrame(conn)
+		ft, payload, err := protocol.ReadFrame(lease.conn)
 		if err != nil {
 			return err
 		}
@@ -143,6 +183,7 @@ func (c *Client) Pull(ctx context.Context, target, remotePath, local string) err
 		case protocol.FrameJSON:
 			m, _ := protocol.DecodeMessage(payload)
 			if m.Kind == protocol.KindEOF {
+				clean = true
 				fmt.Fprintf(os.Stderr, "pulled %s -> %s (%d bytes)\n", remotePath, local, got)
 				return nil
 			}

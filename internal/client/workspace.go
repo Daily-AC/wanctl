@@ -6,10 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"wanctl/internal/protocol"
-	"wanctl/internal/wsconn"
 )
 
 // WorkspaceRef locates a workspace; it never grants access by itself.
@@ -81,22 +81,38 @@ func (c *Client) Workspace(ctx context.Context, ref WorkspaceRef, action string,
 func (c *Client) workspaceRoundTrip(ctx context.Context, ref WorkspaceRef, req protocol.Message) (protocol.Message, error) {
 	// Cancellation and exit must get through even if the shared connection is
 	// waiting on a human approval. They use an independently authenticated leg.
-	if c.workspaceLink != nil && req.Action != "cancel" && req.Action != "close" {
+	independent := req.Action == "cancel" || req.Action == "close"
+	if c.workspaceLink != nil && !independent {
 		return c.workspaceLink.exchange(ctx, c, ref, req)
 	}
-	conn, err := c.connect(ctx, ref.Target)
-	if err != nil {
-		return protocol.Message{}, err
+	idempotent := req.Action == "status" || req.Action == "poll" || req.Action == protocol.KindFileRead
+	for attempt := range 2 {
+		lease, err := c.acquire(ctx, ref.Target, false, attempt > 0 || independent)
+		if err != nil {
+			return protocol.Message{}, err
+		}
+		// The transport, not the TLS conn: see ExecPollTo.
+		lease.armCancel(ctx)
+		if err := protocol.WriteMessage(lease.conn, req); err != nil {
+			lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && (idempotent || isWriteUndelivered(err)) {
+				c.onStaleRetry(err)
+				continue
+			}
+			return protocol.Message{}, &workspaceExchangeError{err}
+		}
+		res, err := protocol.ReadMessage(lease.conn)
+		if err != nil {
+			closeErr := lease.release(false)
+			if lease.reused && attempt == 0 && ctx.Err() == nil && (idempotent || isHTTPUpRefused(err) || isHTTPUpRefused(closeErr)) {
+				c.onStaleRetry(err, closeErr)
+				continue
+			}
+			return protocol.Message{}, &workspaceExchangeError{err}
+		}
+		clean := !independent && (res.Kind == protocol.KindWorkspace || res.Kind == protocol.KindFileResult)
+		lease.release(clean)
+		return res, nil
 	}
-	defer conn.Close()
-	// The transport, not the TLS conn: see ExecPollTo.
-	defer wsconn.CloseOnCancel(ctx, conn.NetConn())()
-	if err := protocol.WriteMessage(conn, req); err != nil {
-		return protocol.Message{}, &workspaceExchangeError{err}
-	}
-	res, err := protocol.ReadMessage(conn)
-	if err != nil {
-		return protocol.Message{}, &workspaceExchangeError{err}
-	}
-	return res, nil
+	return protocol.Message{}, &workspaceExchangeError{io.EOF}
 }
