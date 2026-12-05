@@ -51,11 +51,12 @@ type Claim struct {
 // Expiry is the claim's expiry as a time.
 func (c Claim) Expiry() time.Time { return time.Unix(c.ExpiresAt, 0) }
 
-const minSeedBytes = 32
+// MinSeedBytes is the minimum decoded byte length accepted for WANCTL_MCP_SEED.
+const MinSeedBytes = 32
 
 func aead(seed []byte, info string) (cipher.AEAD, error) {
-	if len(seed) < minSeedBytes {
-		return nil, fmt.Errorf("mcpauth seed must be at least %d bytes, got %d", minSeedBytes, len(seed))
+	if len(seed) < MinSeedBytes {
+		return nil, fmt.Errorf("mcpauth seed must be at least %d bytes, got %d", MinSeedBytes, len(seed))
 	}
 	h := hkdf.New(sha256.New, seed, nil, []byte(info))
 	key := make([]byte, 32)

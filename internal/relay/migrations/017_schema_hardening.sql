@@ -26,6 +26,13 @@ DROP INDEX IF EXISTS invites_pending_github_login_key;
 CREATE UNIQUE INDEX IF NOT EXISTS invites_pending_github_login_key
     ON invites (lower(github_login)) WHERE used_at IS NULL;
 
+-- Keep an exact-match partial unique index alongside the case-insensitive one
+-- so rolling back to v0.30.0 (which uses ON CONFLICT (github_login) WHERE used_at IS NULL)
+-- never fails with PostgreSQL 42P10. Since lower(github_login) uniqueness is strictly
+-- stronger, this index rejects no valid writes.
+CREATE UNIQUE INDEX IF NOT EXISTS invites_pending_github_login_compat_key
+    ON invites (github_login) WHERE used_at IS NULL;
+
 -- Unlink orphaned docs rows (without deleting articles) and enforce
 -- docs.group_id -> doc_groups(id) ON DELETE RESTRICT.
 UPDATE docs d

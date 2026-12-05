@@ -49,9 +49,8 @@ docker compose ps
 docker compose logs relay portal
 ```
 
-全新部署上有两行日志看着像出错，其实是预期之内的：
-`release distribution disabled: read manifest: ...`（没挂签名过的发布目录）和
-`lark approval disabled: ...`（可选的 Lark 集成没配）。这两样都不影响本指南里的任何事。
+全新部署上有一行日志看着像出错，其实是预期之内的：
+`release distribution disabled: read manifest: ...`（没挂签名过的发布目录）。它不影响本指南里的任何事。
 
 Postgres 和门户身份放在具名卷里。`docker compose down` 会保留它们；
 `docker compose down -v` 会永久删掉。

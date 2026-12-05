@@ -83,7 +83,6 @@ var archPackageLayers = map[string]int{
 
 	// L3: Runtime daemons and channel adapters (depend ONLY on L0..L2; diagonal)
 	"internal/agent":    3,
-	"internal/lark":     3,
 	"internal/mcp":      3,
 	"internal/relay":    3,
 	"internal/webfetch": 3,

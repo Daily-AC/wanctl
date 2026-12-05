@@ -10,7 +10,7 @@ COPY *.go ./
 COPY internal ./internal
 ARG WANCTL_VERSION=dev
 ARG WANCTL_RELEASE_PUBLIC_KEYS=
-RUN CGO_ENABLED=0 go build -tags lark -trimpath \
+RUN CGO_ENABLED=0 go build -trimpath \
       -ldflags "-X main.buildVersion=${WANCTL_VERSION} -X wanctl/internal/release.TrustedPublicKeys=${WANCTL_RELEASE_PUBLIC_KEYS}" \
       -o /out/wanctl .
 

@@ -43,8 +43,6 @@ Variables marked "conditional" are required only for the feature described.
 | `WANCTL_TRANSPORT` | portal, agent, controller, MCP | No | `http` | Carrier: proxy-agnostic `http` long-poll or `ws`. |
 | `WANCTL_HTTP3` | portal, agent, controller, MCP | No | enabled | Set to `0` to keep the `http` carrier on HTTP/2. HTTP/3 is used only after a background probe reaches the relay over QUIC and never when a proxy is configured, so a network that drops UDP falls back on its own; this is for one that passes UDP but carries it worse than TCP, such as some TUN-mode proxies. |
 | `WANCTL_CONFIG_DIR` | all stateful roles | No | OS user config directory | Directory for identity, trust, token, label, logs, and process state. The container image sets `/data`. |
-| `WANCTL_LARK_APP_ID` | portal | No | none | Legacy optional Lark approval integration; effective only when the matching secret is also set. |
-| `WANCTL_LARK_APP_SECRET` | portal | No | none | Secret paired with `WANCTL_LARK_APP_ID`. |
 
 ## Agent and controller
 
@@ -98,9 +96,6 @@ values explicitly.
 | `WANCTL_LIVE_DEVTOK` | client live test | Conditional | none | Token for the test device namespace. |
 | `WANCTL_LIVE_PORTALTOK` | client live test | Conditional | none | Privileged portal namespace token. |
 | `WANCTL_LIVE_TARGET` | client live test | No | `alice/macbox` | Fully qualified target used by the live test. |
-| `WANCTL_LARK_TEST_EMAIL` | Lark live test | Conditional | none | Recipient of the real approval-card probe. |
-| `WANCTL_LARK_KEEP_CARD` | Lark live test | No | `0` | Set to `1` to leave the probe card actionable instead of resolving it immediately. |
-| `WANCTL_LARK_LIVE_SECONDS` | Lark live test | Conditional | none | Positive number of seconds to keep the real callback consumer connected. |
 
 Standard process variables such as `EDITOR`, `PREFIX`, and `TMPDIR` are outside
 the wanctl-specific API.

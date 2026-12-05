@@ -34,7 +34,6 @@ func TestSharedDeviceConsoleNeedsTheManagementSwitch(t *testing.T) {
 	})
 	routes := map[string]http.HandlerFunc{
 		"/api/devices/console": s.handleDeviceConsole,
-		"/api/devices/lark":    s.handleDeviceLark,
 		"/api/devices/notify":  s.handleDeviceNotify,
 	}
 	for path, h := range routes {
@@ -116,7 +115,6 @@ func TestManagedShareGetsTheConsoleButNotTheOwnersNotifications(t *testing.T) {
 	}
 	// These never are.
 	for path, h := range map[string]http.HandlerFunc{
-		"/api/devices/lark":   s.handleDeviceLark,
 		"/api/devices/notify": s.handleDeviceNotify,
 	} {
 		rec := httptest.NewRecorder()
@@ -139,17 +137,17 @@ func TestOwnerIsNotRefusedTheirOwnDeviceSettings(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{"devices": []map[string]any{{
 				"name": "devbox", "owner": "alice", "shared": false,
 			}}})
-		case "/admin/devices/lark":
-			json.NewEncoder(w).Encode(map[string]any{"devices": []map[string]any{}})
+		case "/admin/devices/notify":
+			json.NewEncoder(w).Encode(map[string]any{"enabled": false})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/api/devices/lark?device=devbox", nil)
+	req := httptest.NewRequest("GET", "/api/devices/notify?device=devbox", nil)
 	req.Header.Set("X-User", "alice@example.com")
-	owner.handleDeviceLark(rec, req)
+	owner.handleDeviceNotify(rec, req)
 	if rec.Code == http.StatusForbidden {
-		t.Fatalf("the owner was refused their own device's Feishu settings: %q", rec.Body.String())
+		t.Fatalf("the owner was refused their own device's notification settings: %q", rec.Body.String())
 	}
 }

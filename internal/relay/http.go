@@ -430,20 +430,6 @@ func (q *sideQueue) commitSeq(seq uint64, c dataChunk, reserved int64) error {
 	return nil
 }
 
-// pushSeq is admitSeq and commitSeq for a caller that already holds the bytes,
-// and it queues a copy of them. It reports false once the queue is closed or
-// when seq is past the window.
-func (q *sideQueue) pushSeq(seq uint64, b []byte) bool {
-	n := int64(len(b))
-	switch err := q.admitSeq(context.Background(), seq, n); {
-	case errors.Is(err, errRepeatWrite):
-		return true
-	case err != nil:
-		return false
-	}
-	return q.commitSeq(seq, dataChunk{Data: bytes.Clone(b)}, n) == nil
-}
-
 // push enqueues a copy of b, waiting for room, or reports false once the queue
 // is closed. The in-process bridge writes this way.
 func (q *sideQueue) push(b []byte) bool {
@@ -573,29 +559,17 @@ func (q *sideQueue) acquire(ctx context.Context) bool {
 
 func (q *sideQueue) release() { <-q.turn }
 
-// take is drain for a reader that acknowledges what it received. ack is the
-// highest sequence the reader has fully received. While an older chunk is still
-// outstanding it is returned again, byte for byte, under its original sequence;
-// only an ack that covers it lets the relay move on. The returned seq is 0 when
-// there is no data, and ok is false when the request was abandoned before this
-// poll got its turn.
+// takeBatchUpTo serves a reader that acknowledges what it received, returning a
+// zero-copy scatter-gather batch bounded by limit (at most maxDrainLimit). ack
+// is the highest sequence the reader has fully received; while an older chunk is
+// still outstanding it is returned again, byte for byte, under its original
+// sequence. The returned seq is 0 when there is no data, and ok is false when
+// the request was abandoned before this poll got its turn.
 //
-// A chunk is recorded as unacked before take returns, so a request whose
-// context is cancelled after the drain — the response never reaching the reader
-// — leaves the bytes to be re-served to the next poll rather than dropping them.
-func (q *sideQueue) take(ctx context.Context, ack uint64, timeout time.Duration) (data []byte, seq uint64, closed, ok bool) {
-	return q.takeUpTo(ctx, ack, timeout, maxDrainBytes)
-}
-
-// takeUpTo is take with a reader-chosen bound on the chunk, at most
-// maxDrainLimit.
-func (q *sideQueue) takeUpTo(ctx context.Context, ack uint64, timeout time.Duration, limit int) (data []byte, seq uint64, closed, ok bool) {
-	batch, seq, closed, ok := q.takeBatchUpTo(ctx, ack, timeout, limit)
-	return batch.Flatten(), seq, closed, ok
-}
-
-// takeBatchUpTo is the zero-copy scatter-gather form of takeUpTo. The returned
-// chunkBatch owns retained slab references and must be released by the caller.
+// A chunk is recorded as unacked before returning, so a request whose context is
+// cancelled after the drain leaves the bytes to be re-served to the next poll
+// rather than dropping them. The returned chunkBatch owns retained slab
+// references and must be released by the caller.
 func (q *sideQueue) takeBatchUpTo(ctx context.Context, ack uint64, timeout time.Duration, limit int) (batch chunkBatch, seq uint64, closed, ok bool) {
 	if !q.acquire(ctx) {
 		return chunkBatch{}, 0, false, false
@@ -667,17 +641,11 @@ func (q *sideQueue) assign(seq uint64, batch chunkBatch) {
 	}
 }
 
-// takeWindow serves a numbered poll. A future poll waits for its predecessor
-// without holding turn, so requests arriving out of order cannot deadlock the
-// assignment stream. Replays bypass turn entirely.
-func (q *sideQueue) takeWindow(ctx context.Context, ack, want uint64, timeout time.Duration, limit int) (data []byte, seq uint64, closed, ok bool) {
-	batch, seq, closed, ok := q.takeWindowBatch(ctx, ack, want, timeout, limit)
-	return batch.Flatten(), seq, closed, ok
-}
-
-// takeWindowBatch is the zero-copy scatter-gather form of takeWindow. The
-// returned chunkBatch owns retained slab references and must be released by the
-// caller.
+// takeWindowBatch serves a numbered poll as a zero-copy scatter-gather batch. A
+// future poll waits for its predecessor without holding turn, so requests
+// arriving out of order cannot deadlock the assignment stream. Replays bypass
+// turn entirely. The returned chunkBatch owns retained slab references and must
+// be released by the caller.
 func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeout time.Duration, limit int) (batch chunkBatch, seq uint64, closed, ok bool) {
 	requestCtx := ctx
 	var (
@@ -765,16 +733,10 @@ func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeo
 	}
 }
 
-// pollDrain serves a reader that cannot acknowledge: a pre-acknowledgement
+// pollDrainBatch serves a reader that cannot acknowledge: a pre-acknowledgement
 // client, or the in-process bridge, where the hand-off is a function return
-// rather than a response that can half arrive. It takes the same turn as take
-// so two readers never drain the same direction at once.
-func (q *sideQueue) pollDrain(ctx context.Context, timeout time.Duration) (data []byte, closed, ok bool) {
-	batch, closed, ok := q.pollDrainBatch(ctx, timeout)
-	return batch.Flatten(), closed, ok
-}
-
-// pollDrainBatch is the zero-copy scatter-gather form of pollDrain. The
+// rather than a response that can half arrive. It takes the same turn as
+// takeBatchUpTo so two readers never drain the same direction at once. The
 // returned chunkBatch owns slab references and must be released by the caller.
 func (q *sideQueue) pollDrainBatch(ctx context.Context, timeout time.Duration) (batch chunkBatch, closed, ok bool) {
 	if !q.acquire(ctx) {
@@ -799,14 +761,6 @@ const (
 	// maxDrainLimit caps adaptive DownMaxParam requests on fast CDN paths.
 	maxDrainLimit = 16 << 20
 )
-
-// drain returns bytes available within timeout, coalescing queued chunks up to
-// maxDrainBytes. closed is true only when the queue is closed and no more bytes
-// remain. Callers hold the queue's turn.
-func (q *sideQueue) drain(ctx context.Context, timeout time.Duration) (data []byte, closed bool) {
-	batch, closed := q.drainUpTo(ctx, timeout, maxDrainBytes)
-	return batch.Flatten(), closed
-}
 
 // drainAvailableLocked collects already-queued chunks (head first, then ring)
 // up to limit bytes without copying, splitting any chunk that exceeds the

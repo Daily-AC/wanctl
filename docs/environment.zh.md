@@ -42,8 +42,6 @@
 | `WANCTL_TRANSPORT` | portal、agent、控制端、MCP | 否 | `http` | 载体：与代理无关的 `http` 长轮询，或者 `ws`。 |
 | `WANCTL_HTTP3` | portal、agent、控制端、MCP | 否 | 开启 | 设为 `0` 时 `http` 载体只走 HTTP/2。HTTP/3 要等后台探测经 QUIC 连通 relay 后才启用，配置了代理时不用，所以丢 UDP 的网络会自动回落；这个开关留给放行 UDP 但转得比 TCP 还差的网络，比如部分 TUN 模式代理。 |
 | `WANCTL_CONFIG_DIR` | 所有有状态的角色 | 否 | 操作系统的用户配置目录 | 存放身份、信任、令牌、标签、日志和进程状态的目录。容器镜像里设成 `/data`。 |
-| `WANCTL_LARK_APP_ID` | portal | 否 | 无 | 遗留的可选 Lark 审批集成；只有配套的 secret 也设了才生效。 |
-| `WANCTL_LARK_APP_SECRET` | portal | 否 | 无 | 与 `WANCTL_LARK_APP_ID` 配对的 secret。 |
 
 ## agent 与控制端
 
@@ -96,8 +94,5 @@
 | `WANCTL_LIVE_DEVTOK` | client 实网测试 | 视情况 | 无 | 测试设备命名空间的令牌。 |
 | `WANCTL_LIVE_PORTALTOK` | client 实网测试 | 视情况 | 无 | 特权门户命名空间令牌。 |
 | `WANCTL_LIVE_TARGET` | client 实网测试 | 否 | `alice/macbox` | 实网测试用的全限定目标。 |
-| `WANCTL_LARK_TEST_EMAIL` | Lark 实网测试 | 视情况 | 无 | 真实审批卡片探针的收件人。 |
-| `WANCTL_LARK_KEEP_CARD` | Lark 实网测试 | 否 | `0` | 设成 `1` 则把探针卡片留成可操作状态，而不是立刻结掉它。 |
-| `WANCTL_LARK_LIVE_SECONDS` | Lark 实网测试 | 视情况 | 无 | 保持真实回调消费者连接的秒数，正数。 |
 
 `EDITOR`、`PREFIX`、`TMPDIR` 这类标准进程变量不属于 wanctl 自己的这套 API。

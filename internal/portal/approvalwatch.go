@@ -80,7 +80,7 @@ func (w residentWatch) run(ctx context.Context) error {
 	defer func() {
 		if lastSession != nil {
 			if _, err := lastSession.setApprovalTimeout(0); err != nil {
-				logf("%s restore timeout for %s: %v", w.logPrefix, larkDeviceKey(w.ns, w.device), err)
+				logf("%s restore timeout for %s: %v", w.logPrefix, deviceKey(w.ns, w.device), err)
 			}
 		}
 	}()
@@ -111,7 +111,7 @@ func (w residentWatch) run(ctx context.Context) error {
 		if applied, err := session.setApprovalTimeout(int(w.wait / time.Second)); err != nil {
 			wait = console.DefaultTimeout
 			logf("%s timeout for %s not set, using the device default %s: %v",
-				w.logPrefix, larkDeviceKey(w.ns, w.device), wait, err)
+				w.logPrefix, deviceKey(w.ns, w.device), wait, err)
 		} else if applied > 0 {
 			wait = time.Duration(applied) * time.Second
 		}
@@ -219,7 +219,7 @@ func responseError(op string, resp *http.Response) error {
 	return fmt.Errorf("%s: relay returned %d: %s", op, resp.StatusCode, string(body))
 }
 
-func larkDeviceKey(ns, device string) string { return ns + "/" + device }
+func deviceKey(ns, device string) string { return ns + "/" + device }
 
 func waitContext(ctx context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)

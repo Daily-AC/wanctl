@@ -163,15 +163,9 @@ func (n *noopAdmin) IssueToken(string, string, int) (string, error) { return "",
 func (n *noopAdmin) ListTokens(string) ([]map[string]any, error)    { return nil, nil }
 func (n *noopAdmin) RevokeToken(string, int) error                  { return nil }
 func (n *noopAdmin) ListDevices(string) ([]map[string]any, error)   { return nil, nil }
-func (n *noopAdmin) ListLarkApproval(string) ([]DeviceLarkApproval, error) {
-	return nil, nil
-}
-func (n *noopAdmin) UpsertLarkApproval(cfg DeviceLarkApproval) (DeviceLarkApproval, error) {
-	return cfg, nil
-}
-func (n *noopAdmin) ListUsers() ([]string, error)           { return nil, nil }
-func (n *noopAdmin) ListAdminNamespaces() ([]string, error) { return nil, nil }
-func (n *noopAdmin) LookupUser(string) (bool, error)        { return false, nil }
+func (n *noopAdmin) ListUsers() ([]string, error)                   { return nil, nil }
+func (n *noopAdmin) ListAdminNamespaces() ([]string, error)         { return nil, nil }
+func (n *noopAdmin) LookupUser(string) (bool, error)                { return false, nil }
 func (n *noopAdmin) CreateAccessRequest(string, string, string, string) (AccessRequest, error) {
 	return AccessRequest{}, nil
 }

@@ -46,7 +46,7 @@ func (s *Server) handleDeviceInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only the device owner can install packages", http.StatusForbidden)
 		return
 	}
-	key := larkDeviceKey(access.Owner, device)
+	key := deviceKey(access.Owner, device)
 	s.installs.mu.Lock()
 	if s.installs.devices == nil {
 		s.installs.devices = map[string]*deviceInstall{}
