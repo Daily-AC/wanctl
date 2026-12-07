@@ -187,6 +187,7 @@
         <button id="webfetchConnect" data-en="Connect web AI" data-zh="连接网页 AI">Connect web AI</button>
         <button data-s="email" id="sEmail" hidden data-en="Email" data-zh="邮箱">Email</button>
         <button data-s="notify" data-en="Notifications" data-zh="通知">Notifications</button>
+        <button data-s="telemetry" data-en="Telemetry &amp; diagnostics" data-zh="遥测与诊断">Telemetry &amp; diagnostics</button>
         <button data-s="invites" id="sInvites" hidden data-en="Invites" data-zh="邀请">Invites</button>
       </div>
       <div class="sgroup">
@@ -311,6 +312,44 @@
             <button class="btn danger" id="nDelete" data-en="Clear" data-zh="清除配置">Clear</button>
           </div>
           <p class="note" id="nHealth"></p>
+        </div>
+      </section>
+
+      <!-- 遥测与诊断 -->
+      <section class="sview" data-s="telemetry">
+        <div class="vhead"><h1 data-en="Telemetry &amp; diagnostics" data-zh="遥测与诊断">Telemetry &amp; diagnostics</h1></div>
+        <p class="lead" data-en="Local performance diagnostics and optional cloud upload to your own relay."
+                        data-zh="本机性能诊断，以及可选上传到你自己中继的云端遥测。">Local performance diagnostics and optional cloud upload to your own relay.</p>
+        <div class="card" style="margin-top:20px">
+          <div class="row">
+            <span class="txt">
+              <b id="telTxt">Cloud telemetry — off</b><br>
+              <span class="dim" id="telStateHint">Default OFF. Diagnostics stay local in metrics.jsonl on your device.</span>
+            </span>
+            <button type="button" class="sw" id="telSw" role="switch" aria-checked="false" data-lbl-en="Cloud telemetry" data-lbl-zh="云端遥测" aria-label="Cloud telemetry"></button>
+          </div>
+          <p class="note" id="telUpdated" hidden></p>
+          <p class="note" data-en="Local <code>metrics.jsonl</code> diagnostics always stay on your device. Cloud upload to <b>your own relay</b> defaults to <b>OFF</b>, never collects commands, output, file paths, secrets, or IP addresses, and never sends data to any third party. Turning this on uploads local historical metrics and keeps both local and cloud copies."
+             data-zh="本机 <code>metrics.jsonl</code> 诊断记录始终留在设备上。上传到<b>你自己的中继</b>默认<b>关闭（OFF）</b>，绝不采集命令、输出、文件路径、密钥或 IP 地址，也绝不发送给任何第三方。开启后会上传本机历史指标，并在本地与云端同时保留副本。"></p>
+        </div>
+        <div class="card">
+          <div class="vhead" style="margin-bottom:12px">
+            <h2 data-en="Observability · Last 24h" data-zh="可观测性 · 近 24 小时">Observability · Last 24h</h2>
+            <button type="button" class="btn soft" id="telRefresh" data-en="Refresh" data-zh="刷新">Refresh</button>
+          </div>
+          <p class="tcap" id="telSumNote"></p>
+          <dl class="kv" id="telSummary" style="row-gap:10px">
+            <dt data-en="Sessions" data-zh="会话数">Sessions</dt>
+            <dd id="telSessions">—</dd>
+            <dt data-en="Transfer volume" data-zh="传输流量">Transfer volume</dt>
+            <dd id="telTransfer">—</dd>
+            <dt data-en="P50 / P95 latency" data-zh="P50 / P95 延迟">P50 / P95 latency</dt>
+            <dd id="telLatency">—</dd>
+            <dt data-en="Hedged downloads" data-zh="对冲下载胜率">Hedged downloads</dt>
+            <dd id="telHedge">—</dd>
+            <dt data-en="LAN direct" data-zh="局域网直连">LAN direct</dt>
+            <dd id="telLAN">—</dd>
+          </dl>
         </div>
       </section>
 

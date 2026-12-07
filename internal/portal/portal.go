@@ -249,6 +249,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/devices/mode", s.handleDeviceMode)
 	mux.HandleFunc("/api/devices/logs", s.handleDeviceLogs)
 	mux.HandleFunc("/admin/logs", s.handleAdminLogs)
+	mux.HandleFunc("/admin/metrics", s.handleAdminMetrics)
+	mux.HandleFunc("/api/telemetry/pref", s.handleTelemetryPref)
+	mux.HandleFunc("/api/telemetry/summary", s.handleTelemetrySummary)
 	mux.HandleFunc("/api/docs/tree", s.handleDocsTree)
 	mux.HandleFunc("/api/docs/article/", s.handleDocsArticleGet)
 	mux.HandleFunc("/api/docs/articles", s.docsAdminHandler("/admin/docs/articles", true))
@@ -334,6 +337,7 @@ var mutationPaths = map[string]bool{
 	"/api/friends/remove":          true,
 	"/api/invites":                 true,
 	"/api/invites/revoke":          true,
+	"/api/telemetry/pref":          true,
 }
 
 var readWritePaths = map[string]bool{
@@ -344,6 +348,7 @@ var readWritePaths = map[string]bool{
 	"/api/approval-phone":  true,
 	"/api/notify":          true,
 	"/api/invites":         true,
+	"/api/telemetry/pref":  true,
 	"/auth/email/confirm":  true, // GET renders confirmation page; only POST confirms
 }
 
