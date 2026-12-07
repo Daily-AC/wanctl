@@ -46,8 +46,13 @@ func (p *PGStore) TokenAccountDisabled(token string) bool {
 // refuseAgent returns 403 account-disabled (so the agent keeps polling and
 // reconnects when re-enabled) instead of 401 (which makes agents stop).
 func (r *Relay) refuseAgent(w http.ResponseWriter, req *http.Request) {
-	if store, ok := r.ts.(interface{ TokenAccountDisabled(string) bool }); ok {
-		if token, ok := admission.Token(req); ok && store.TokenAccountDisabled(token) {
+	if token, ok := admission.Token(req); ok {
+		if store, ok := r.ts.(interface{ TokenAccountDisabled(string) bool }); ok {
+			if store.TokenAccountDisabled(token) {
+				http.Error(w, accountDisabledBody, http.StatusForbidden)
+				return
+			}
+		} else if r.upstreamStore != nil && r.upstreamStore.TokenAccountDisabled(token) {
 			http.Error(w, accountDisabledBody, http.StatusForbidden)
 			return
 		}
@@ -137,6 +142,7 @@ func (r *Relay) adminAccountDisable(w http.ResponseWriter, req *http.Request) {
 	out := map[string]any{"namespace": ns, "disabled": at != nil, "disabled_at": at}
 	if set != nil && *set {
 		sessions, devices := r.disconnectNamespace(ns)
+		r.notifySatellitesInvalidate(ns, "", "account_disabled")
 		out["sessions_closed"], out["devices_disconnected"] = sessions, devices
 		if r.audit != nil {
 			r.audit.Audit(ns, "", "account disabled")
@@ -192,6 +198,7 @@ func (r *Relay) disconnectNamespace(ns string) (sessions, devices int) {
 	}
 	r.hmu.Unlock()
 	r.registrationMu.Unlock()
+	r.clearNamespaceSatellitePresence(ns)
 	for _, a := range kick {
 		r.pruneDeviceVersions(a.ns, a.device)
 	}
@@ -201,12 +208,19 @@ func (r *Relay) disconnectNamespace(ns string) (sessions, devices int) {
 	return len(held), devices + len(kick)
 }
 
+type accountStatusReader interface {
+	AccountDisabled(namespace string) (*time.Time, bool, error)
+}
+
 // accountsEnabled fails closed on storage errors. Called after publication so
 // disable either sees the published object or this check sees disabled_at.
 func (r *Relay) accountsEnabled(namespaces ...string) bool {
-	store, ok := r.admin.(AccountDisabler)
+	store, ok := r.admin.(accountStatusReader)
 	if !ok {
-		store, ok = r.ts.(AccountDisabler)
+		store, ok = r.ts.(accountStatusReader)
+	}
+	if !ok && r.upstreamStore != nil {
+		store, ok = r.upstreamStore, true
 	}
 	if !ok {
 		return true

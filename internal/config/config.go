@@ -7,8 +7,10 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
+	"wanctl/internal/protocol"
 	"wanctl/internal/relayhttp"
 )
 
@@ -38,7 +40,13 @@ const (
 	// Portal trust is deployment data injected by the installer, never a
 	// compile-time fleet root. Kept as an empty compatibility constant.
 	DefaultPortalFP = ""
+	// DefaultRelayNode selects the lowest-RTT healthy relay node automatically.
+	DefaultRelayNode = "auto"
 )
+
+func init() {
+	settingFiles["relay_node"] = "relay-node"
+}
 
 // Setting resolves one endpoint setting and reports where the value came from
 // ("env WANCTL_…", "config file", "build default", or "" when unset). The keys
@@ -59,6 +67,8 @@ func Setting(key string) (value, source string) {
 		envKey, def = "WANCTL_AUTO_UPDATE", DefaultAutoUpdate
 	case "telemetry":
 		envKey, def = "WANCTL_TELEMETRY", DefaultTelemetry
+	case "relay_node":
+		envKey, def = "WANCTL_RELAY_NODE", DefaultRelayNode
 	case "proxy":
 		return ProxySetting()
 	default:
@@ -119,6 +129,31 @@ func AutoUpdateEnabled() bool {
 func TelemetryEnabled() bool {
 	enabled, _, _ := TelemetryEffective()
 	return enabled
+}
+
+// ValidateRelayNode validates a relay_node setting ("auto" or a valid node ID).
+func ValidateRelayNode(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return fmt.Errorf("relay_node: value must not be empty (use \"auto\" for automatic RTT selection)")
+	}
+	if strings.EqualFold(v, DefaultRelayNode) {
+		return nil
+	}
+	if !protocol.ValidNodeID(strings.ToLower(v)) {
+		return fmt.Errorf("relay_node: invalid node ID %q (want \"auto\" or [a-z0-9][a-z0-9_-]*)", raw)
+	}
+	return nil
+}
+
+// RelayNode returns the active relay_node preference ("auto" or pinned node ID).
+func RelayNode() string {
+	v, _ := Setting("relay_node")
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "" || v == DefaultRelayNode || !protocol.ValidNodeID(v) {
+		return DefaultRelayNode
+	}
+	return v
 }
 
 // TelemetryEffective resolves the active telemetry upload state, its source

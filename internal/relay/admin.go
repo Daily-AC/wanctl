@@ -33,6 +33,7 @@ func (r *Relay) secretOK(req *http.Request) bool {
 
 func (r *Relay) registerAdmin(mux *http.ServeMux) {
 	r.registerDelegationAdmin(mux)
+	r.registerNodeAdmin(mux)
 	mux.HandleFunc("/admin/resolve-user", r.adminResolveUser)
 	mux.HandleFunc("/admin/invites", r.adminInvites)
 	mux.HandleFunc("/admin/invites/revoke", r.adminInviteRevoke)
@@ -254,7 +255,11 @@ func (r *Relay) adminTokenRevoke(w http.ResponseWriter, req *http.Request) {
 		ID        int
 	}
 	json.NewDecoder(req.Body).Decode(&body)
-	writeStatusOrError(w, http.StatusOK, r.admin.RevokeToken(body.Namespace, body.ID))
+	err := r.admin.RevokeToken(body.Namespace, body.ID)
+	if err == nil {
+		r.notifySatellitesInvalidate(body.Namespace, "", "token_revoked")
+	}
+	writeStatusOrError(w, http.StatusOK, err)
 }
 
 func (r *Relay) adminDevices(w http.ResponseWriter, req *http.Request) {
@@ -340,6 +345,7 @@ func (r *Relay) adminDeviceRemove(w http.ResponseWriter, req *http.Request) {
 	r.hmu.Lock()
 	delete(r.hagents, key)
 	r.hmu.Unlock()
+	r.clearSatellitePresence(body.Namespace, body.Device)
 	r.pruneDeviceVersions(body.Namespace, body.Device)
 	// Clear in-process TOFU pins so a reinstall under the same name is not locked out (ADR 0002).
 	if r.forgetPin != nil {

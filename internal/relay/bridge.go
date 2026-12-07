@@ -353,6 +353,9 @@ func (r *Relay) liveDevices(ns string) []string {
 		}
 	}
 	r.hmu.Unlock()
+	for _, dev := range r.satelliteLiveDevices(ns) {
+		devices[dev] = struct{}{}
+	}
 
 	out := make([]string, 0, len(devices))
 	for device := range devices {

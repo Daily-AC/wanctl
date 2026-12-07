@@ -12,6 +12,7 @@ import (
 
 	"wanctl/internal/eventlog"
 	"wanctl/internal/notify"
+	"wanctl/internal/protocol"
 )
 
 // Empty cannot be a registered device name and is the health key for relay-only
@@ -453,6 +454,22 @@ func (r *Relay) recordDeviceRegistration(namespace, device, fingerprint string) 
 	}
 	r.admin.UpsertDevice(namespace, device, fingerprint)
 	return false
+}
+
+func (r *Relay) recordLegacyDeviceRegistration(namespace, device, fingerprint, name string) (bool, error) {
+	if err := r.allowLegacyRegistration(namespace, device); err != nil {
+		return false, err
+	}
+	if r.admin == nil && r.upstreamStore != nil {
+		return r.upstreamStore.RegisterDevice(protocol.NodeRegisterDeviceRequest{
+			Namespace:   namespace,
+			Device:      device,
+			Name:        name,
+			Fingerprint: fingerprint,
+			Legacy:      true,
+		})
+	}
+	return r.recordDeviceRegistration(namespace, device, fingerprint), nil
 }
 
 func onlineEvent(device string) notify.Event {

@@ -120,8 +120,10 @@ type Store struct {
 	secret string
 	hc     *http.Client
 
-	mu    sync.Mutex
-	cache map[string]entry
+	mu            sync.Mutex
+	cache         map[string]entry
+	disabledCache map[string]disabledEntry
+	aclCache      map[aclCacheKey]aclEntry
 }
 
 type entry struct {
@@ -130,18 +132,38 @@ type entry struct {
 	expiry time.Time
 }
 
+type disabledEntry struct {
+	at     *time.Time
+	found  bool
+	expiry time.Time
+}
+
+type aclCacheKey struct {
+	callerNS string
+	targetNS string
+	device   string
+}
+
+type aclEntry struct {
+	allowed bool
+	manage  bool
+	expiry  time.Time
+}
+
 const (
-	hitTTL  = 5 * time.Minute
+	hitTTL  = 15 * time.Second
 	missTTL = 30 * time.Second
 )
 
 // New builds a Store resolving against upstreamURL with secret.
 func New(upstreamURL, secret string) *Store {
 	return &Store{
-		url:    upstreamURL,
-		secret: secret,
-		hc:     &http.Client{Timeout: 5 * time.Second},
-		cache:  map[string]entry{},
+		url:           strings.TrimRight(upstreamURL, "/"),
+		secret:        secret,
+		hc:            &http.Client{Timeout: 5 * time.Second},
+		cache:         map[string]entry{},
+		disabledCache: map[string]disabledEntry{},
+		aclCache:      map[aclCacheKey]aclEntry{},
 	}
 }
 
@@ -169,6 +191,12 @@ func (u *Store) cachePut(token, ns string, ok bool, ttl time.Duration) {
 	u.mu.Unlock()
 }
 
+func (u *Store) cacheDelete(token string) {
+	u.mu.Lock()
+	delete(u.cache, token)
+	u.mu.Unlock()
+}
+
 // Resolve implements TokenStore.
 func (u *Store) Resolve(token string) (string, bool) {
 	if RestrictedToken(token) {
@@ -184,6 +212,10 @@ func (u *Store) Resolve(token string) (string, bool) {
 	defer resp.Body.Close()
 
 	ns, ok := "", false
+	if resp.StatusCode == http.StatusForbidden {
+		u.cacheDelete(token)
+		return "", false
+	}
 	if resp.StatusCode == http.StatusOK {
 		var out struct{ Namespace string }
 		if json.NewDecoder(resp.Body).Decode(&out) == nil && out.Namespace != "" {
@@ -221,6 +253,9 @@ func (u *Store) ResolveAccess(token string) (delegation.Access, bool) {
 		return delegation.Access{Namespace: ns, CredentialID: HashToken(token)}, ok
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusForbidden {
+			u.cacheDelete(token)
+		}
 		return delegation.Access{}, false
 	}
 	var a delegation.Access

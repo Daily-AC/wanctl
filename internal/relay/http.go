@@ -13,6 +13,7 @@ import (
 	"wanctl/internal/delegation"
 	"wanctl/internal/httpconn"
 	"wanctl/internal/limits"
+	"wanctl/internal/protocol"
 	"wanctl/internal/sessionauth"
 )
 
@@ -976,14 +977,13 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		}
 		created, err = r.registerDeviceID(ns, deviceID, name, fp)
 	} else {
-		err = r.allowLegacyRegistration(ns, device)
 		// An agent from before device IDs may send no name, and is then
 		// labelled by its device name; one it does send is held to the rule.
-		if err == nil && name != "" && !validDeviceName(name) {
+		if name != "" && !validDeviceName(name) {
 			err = errors.New("invalid device name")
 		}
 		if err == nil {
-			created = r.recordDeviceRegistration(ns, device, fp)
+			created, err = r.recordLegacyDeviceRegistration(ns, device, fp, name)
 		}
 	}
 	if err != nil {
@@ -1016,6 +1016,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	r.hagents[key] = a
 	changed := a.changed
 	r.hmu.Unlock()
+	r.clearSatellitePresence(ns, device)
 	if !r.accountsEnabled(ns) {
 		r.hmu.Lock()
 		delete(r.hagents, key)
@@ -1026,8 +1027,24 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, accountDisabledBody, http.StatusForbidden)
 		return
 	}
+	instChanged := inst != "" && len(a.retired) > 0
 	r.registrationMu.Unlock()
 	kickVersions()
+	if !wasHTTPLive || instChanged || created {
+		r.reportSatellitePresence(protocol.NodePresenceEvent{
+			Inst:          inst,
+			Namespace:     ns,
+			DeviceID:      device,
+			DisplayName:   name,
+			FP:            fp,
+			Online:        true,
+			Transport:     "http",
+			Delegation:    delegationParam == "1",
+			ScopedExec:    scopedExecParam == "1",
+			WanctlVersion: wanctlVer,
+			OpenCUVersion: opencuVer,
+		})
+	}
 	defer func() {
 		r.hmu.Lock()
 		a.polls--
@@ -1172,6 +1189,15 @@ func (r *Relay) handleHDeregister(w http.ResponseWriter, req *http.Request) {
 	if removed {
 		r.pruneDeviceVersions(ns, device)
 	}
+	if removed && !r.deviceLiveLocal(ns, device) {
+		r.reportSatellitePresence(protocol.NodePresenceEvent{
+			Inst:      inst,
+			Namespace: ns,
+			DeviceID:  device,
+			Online:    false,
+			Transport: "http",
+		})
+	}
 	if removed && !r.deviceLive(ns, device) {
 		r.emitDeviceEvent(ns, device, offlineEvent(device))
 	}
@@ -1182,17 +1208,10 @@ func (r *Relay) handleHDeregister(w http.ResponseWriter, req *http.Request) {
 }
 
 // deviceLive reports whether a device currently holds a live control channel —
-// an HTTP long-poll within the TTL, or a connected WebSocket. This is the
-// dial-able truth, unlike the DB's lagging last_seen.
+// an HTTP long-poll within the TTL, a connected WebSocket, or live satellite presence.
+// This is the dial-able truth, unlike the DB's lagging last_seen.
 func (r *Relay) deviceLive(ns, device string) bool {
-	key := ns + "/" + device
-	r.hmu.Lock()
-	if a := r.hagents[key]; a != nil && r.now().Sub(a.lastSeen) <= httpAgentTTL {
-		r.hmu.Unlock()
-		return true
-	}
-	r.hmu.Unlock()
-	return r.wsDeviceLive(key)
+	return r.deviceLiveLocal(ns, device) || r.satelliteDeviceLive(ns, device)
 }
 
 func (r *Relay) wsDeviceLive(key string) bool {
@@ -1208,7 +1227,7 @@ func (r *Relay) handleHPeers(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	writeJSON(w, r.accessPeers(access))
+	writeJSON(w, r.accessPeersWithUpstream(access))
 }
 
 func (r *Relay) handleHUp(w http.ResponseWriter, req *http.Request) {
@@ -1737,6 +1756,15 @@ func (r *Relay) reapHTTP(now time.Time) {
 	for _, a := range offline {
 		r.pruneDeviceVersions(a.ns, a.device)
 		if !r.wsDeviceLive(a.ns + "/" + a.device) {
+			r.reportSatellitePresence(protocol.NodePresenceEvent{
+				Inst:      a.inst,
+				Namespace: a.ns,
+				DeviceID:  a.device,
+				Online:    false,
+				Transport: "http",
+			})
+		}
+		if !r.deviceLive(a.ns, a.device) {
 			r.emitDeviceEvent(a.ns, a.device, offlineEvent(a.device))
 		}
 	}

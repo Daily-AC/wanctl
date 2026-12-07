@@ -22,6 +22,7 @@ import (
 	mcppkg "wanctl/internal/mcp"
 	"wanctl/internal/mcpauth"
 	"wanctl/internal/portal"
+	"wanctl/internal/protocol"
 	"wanctl/internal/relay"
 	"wanctl/internal/serverlog"
 	"wanctl/internal/transport"
@@ -47,6 +48,14 @@ func cmdRelay(args []string) error {
 	}
 	var r *relay.Relay
 	var pgStore *relay.PGStore
+	upstream := strings.TrimRight(strings.TrimSpace(os.Getenv("WANCTL_UPSTREAM_RELAY")), "/")
+	nodeID := strings.ToLower(strings.TrimSpace(os.Getenv("WANCTL_NODE_ID")))
+	if nodeID != "" && !protocol.ValidNodeID(nodeID) {
+		return fmt.Errorf("invalid WANCTL_NODE_ID %q (want [a-z0-9][a-z0-9_-]*)", nodeID)
+	}
+	nodeRegion := strings.TrimSpace(os.Getenv("WANCTL_NODE_REGION"))
+	publicURL := config.EnvOr("WANCTL_PUBLIC_URL", os.Getenv("WANCTL_PUBLIC_ORIGIN"))
+
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		pg, err := relay.OpenPG(dsn)
 		if err != nil {
@@ -61,7 +70,6 @@ func cmdRelay(args []string) error {
 		log.Print("wanctl relay: token store = postgres (hashed tokens + ACL + audit)")
 	} else {
 		spec := os.Getenv("WANCTL_TOKENS")
-		upstream := os.Getenv("WANCTL_UPSTREAM_RELAY")
 		var stores relay.ChainTokenStore
 		if spec != "" {
 			stores = append(stores, relay.EnvTokenStore(spec))
@@ -70,22 +78,34 @@ func cmdRelay(args []string) error {
 			if adminSecret == "" {
 				return fmt.Errorf("WANCTL_UPSTREAM_RELAY needs WANCTL_ADMIN_SECRET (shared with the upstream relay)")
 			}
-			stores = append(stores, relay.NewUpstreamTokenStore(strings.TrimRight(upstream, "/"), adminSecret))
+			stores = append(stores, relay.NewUpstreamTokenStore(upstream, adminSecret))
 		}
 		if len(stores) == 0 {
 			return fmt.Errorf("set DATABASE_URL (postgres), WANCTL_TOKENS=\"token:namespace,...\", or WANCTL_UPSTREAM_RELAY")
 		}
 		r = relay.New(stores)
 		if upstream != "" {
+			r.SetUpstreamRelay(upstream, adminSecret)
 			log.Printf("wanctl relay: token store = env + upstream (%s)", upstream)
 		} else {
 			log.Print("wanctl relay: token store = env (WANCTL_TOKENS)")
 		}
 	}
+	defer r.Close()
+	r.SetNodeInfo(nodeID, nodeRegion, publicURL)
 	// Enable /admin/* regardless of token-store backend so satellite relays can resolve tokens too.
 	if adminSecret != "" {
 		r.SetAdminSecret(adminSecret)
 		log.Print("wanctl relay: admin API enabled (secret-gated)")
+	}
+	if upstream != "" && pgStore == nil {
+		if nodeID != "" && publicURL != "" {
+			r.StartSatellite()
+			defer r.StopSatellite()
+			log.Printf("wanctl relay: satellite node %q (%s) registering with %s", nodeID, publicURL, upstream)
+		} else {
+			log.Print("wanctl relay: satellite running without directory registration (set both WANCTL_NODE_ID and WANCTL_PUBLIC_URL to advertise in /nodes)")
+		}
 	}
 	r.SetLogBuffer(logs)
 	if pns := os.Getenv("WANCTL_PORTAL_NS"); pns != "" {
