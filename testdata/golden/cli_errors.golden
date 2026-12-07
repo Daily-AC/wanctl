@@ -1,7 +1,0 @@
-portal_missing=version v9.9.9 was not found in the official releases | https://releases.example.com: fetch https://releases.example.com/manifest.json: 404 Not Found
-portal_unreachable=the device could not reach releases.example.com | https://releases.example.com: fetch https://releases.example.com/manifest.json: 502 Bad Gateway
-portal_unexpected=wanctl installation failed; check the device logs | https://releases.example.com: corrupt manifest signature
-relay_origin()=invalid relay URL ""
-relay_origin(ftp://relay.example.com)=unsupported relay URL scheme "ftp"
-relay_origin(ws://)=invalid relay URL "ws://"
-relay_origin(ws://::)=invalid relay URL "ws://::"

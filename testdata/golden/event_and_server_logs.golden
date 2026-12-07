@@ -1,6 +1,0 @@
-=== eventlog.jsonl ===
-{"ts":"2026-11-28T12:00:00Z","type":"exec","peer_fp":"SHA256:fixed-controller-fingerprint","peer_name":"ci-runner","detail":"curl -H 'Authorization: [REDACTED]' https://api.example.com?token=[REDACTED]","cwd":"/srv/app","decision":"approved","exit":0}
-=== serverlog ===
-2026/11/28 12:00:00 relay: accepted token=[REDACTED]
-2026/11/28 12:00:01 relay: header Authorization: Bearer [REDACTED]
-2026/11/28 12:00:02 relay: session closed cleanly
