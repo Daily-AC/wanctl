@@ -11,10 +11,10 @@ import (
 	"time"
 )
 
-// cmdAdmin manages admission invites via the relay's WANCTL_ADMIN_SECRET API.
+// cmdAdmin manages admission invites and administrative mail via the relay's WANCTL_ADMIN_SECRET API.
 func cmdAdmin(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: wanctl admin invite --github LOGIN | invites | invite-revoke ID")
+		return fmt.Errorf("usage: wanctl admin invite --github LOGIN | invites | invite-revoke ID | notify-email --campaign ID [--dry-run|--send]")
 	}
 	switch args[0] {
 	case "invite":
@@ -74,15 +74,24 @@ func cmdAdmin(args []string) error {
 		}
 		fmt.Printf("invite #%d revoked\n", id)
 		return nil
+	case "notify-email":
+		return cmdAdminNotifyEmail(args[1:])
 	default:
-		return fmt.Errorf("unknown admin subcommand %q (want invite | invites | invite-revoke)", args[0])
+		return fmt.Errorf("unknown admin subcommand %q (want invite | invites | invite-revoke | notify-email)", args[0])
 	}
 }
 
 func adminCall(method, path string, body, out any) error {
-	secret := os.Getenv("WANCTL_ADMIN_SECRET")
+	return adminCallWithSecretEnv("WANCTL_ADMIN_SECRET", method, path, body, out)
+}
+
+func adminCallWithSecretEnv(secretEnv, method, path string, body, out any) error {
+	if strings.TrimSpace(secretEnv) == "" {
+		return fmt.Errorf("relay secret env var name is required")
+	}
+	secret := os.Getenv(secretEnv)
 	if secret == "" {
-		return fmt.Errorf("WANCTL_ADMIN_SECRET is not set (the relay's admin secret)")
+		return fmt.Errorf("%s is not set (the relay's admin secret)", secretEnv)
 	}
 	err := relayJSON(context.Background(), method, path, func(r *http.Request) {
 		r.Header.Set("X-Admin-Secret", secret)
