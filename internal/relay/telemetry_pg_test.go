@@ -168,6 +168,12 @@ func TestPGConfirmedContactEmails(t *testing.T) {
 	if _, _, err := p.ResolveIdentity("github", "4001", "alice", "Alice", ""); err != nil {
 		t.Fatalf("ResolveIdentity alice: %v", err)
 	}
+	// Invite secondary users after alice is admitted as the initial admin.
+	for _, login := range []string{"bob", "carol", "dave"} {
+		if _, err := p.CreateInvite(login); err != nil {
+			t.Fatalf("CreateInvite %s: %v", login, err)
+		}
+	}
 	if _, _, err := p.ResolveIdentity("github", "4002", "bob", "Bob", ""); err != nil {
 		t.Fatalf("ResolveIdentity bob: %v", err)
 	}
