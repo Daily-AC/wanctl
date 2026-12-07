@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"wanctl/internal/apppaths"
 	"wanctl/internal/client"
 	"wanctl/internal/config"
 	"wanctl/internal/transport"
@@ -90,7 +91,11 @@ func cmdStart(ctx context.Context) error {
 	}
 	defer logf.Close()
 
-	cmd := selfCommand(self, "agent")
+	prof, _, err := apppaths.ActiveProfile()
+	if err != nil {
+		return err
+	}
+	cmd := agentStartCommand(self, prof)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.SysProcAttr = detachSysProcAttr()
@@ -102,8 +107,44 @@ func cmdStart(ctx context.Context) error {
 		return fmt.Errorf("write pid: %w", err)
 	}
 	_ = cmd.Process.Release()
-	fmt.Printf("✓ 服务已转后台 (pid %d)，日志: %s\n  停止用: wanctl stop\n", pid, logPath)
+	stopCmd := "wanctl stop"
+	if prof != "" && prof != apppaths.DefaultProfile {
+		stopCmd = fmt.Sprintf("wanctl --profile %s stop", prof)
+	}
+	fmt.Printf("✓ 服务已转后台 (pid %d)，日志: %s\n  停止用: %s\n", pid, logPath, stopCmd)
 	return nil
+}
+
+func agentStartCommand(self, prof string) *exec.Cmd {
+	agentArgs := []string{"agent"}
+	if prof != "" && prof != apppaths.DefaultProfile {
+		agentArgs = append(agentArgs, "--profile", prof)
+	}
+	cmd := selfCommand(self, agentArgs...)
+	if prof != "" && prof != apppaths.DefaultProfile {
+		cmd.Env = withEnvVar(os.Environ(), apppaths.EnvProfile, prof)
+	}
+	return cmd
+}
+
+func withEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			if !replaced {
+				out = append(out, prefix+val)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, prefix+val)
+	}
+	return out
 }
 
 var enrollForStart = enroll
@@ -120,6 +161,9 @@ func localStatusLine() string {
 		if pid > 0 {
 			agent = fmt.Sprintf("agent 运行中 (pid %d)", pid)
 		}
+	}
+	if prof, _, err := apppaths.ActiveProfile(); err == nil && prof != "" && prof != apppaths.DefaultProfile {
+		return fmt.Sprintf("本机 [%s]: %s · %s", prof, credential, agent)
 	}
 	return fmt.Sprintf("本机: %s · %s", credential, agent)
 }
@@ -185,9 +229,18 @@ func staleNote(pid int) string {
 }
 
 func cmdStatus(ctx context.Context, args []string) error {
-	target, err := parseStatusArgs(args)
+	target, allProfiles, err := parseStatusFlags(args)
 	if err != nil {
 		return err
+	}
+	if allProfiles {
+		if target != "" {
+			return fmt.Errorf("--all-profiles cannot be combined with --target")
+		}
+		if apppaths.ActiveProfileOverride() != "" {
+			return fmt.Errorf("--all-profiles cannot be combined with --profile")
+		}
+		return printAllProfilesStatus()
 	}
 	if target == "" {
 		return printLocalStatus()
@@ -211,22 +264,44 @@ func cmdStatus(ctx context.Context, args []string) error {
 }
 
 func parseStatusArgs(args []string) (string, error) {
-	fs := quietFlagSet("status")
-	target := fs.String("target", "", "device (NS/DEV or DEV)")
-	if err := fs.Parse(args); err != nil {
+	target, allProfiles, err := parseStatusFlags(args)
+	if err != nil {
 		return "", err
 	}
+	if allProfiles {
+		return "", fmt.Errorf("--all-profiles is not accepted here")
+	}
+	return target, nil
+}
+
+func parseStatusFlags(args []string) (target string, allProfiles bool, err error) {
+	fs := quietFlagSet("status")
+	t := fs.String("target", "", "device (NS/DEV or DEV)")
+	all := fs.Bool("all-profiles", false, "show local status for all profiles")
+	if err := fs.Parse(args); err != nil {
+		return "", false, err
+	}
 	if fs.NArg() != 0 {
-		return "", fmt.Errorf("usage: wanctl status [-target NS/DEV]")
+		return "", false, fmt.Errorf("usage: wanctl status [--target NS/DEV | --all-profiles]")
 	}
-	if len(args) != 0 && strings.TrimSpace(*target) == "" {
-		return "", fmt.Errorf("status target must not be empty")
+	sawTarget := false
+	for _, a := range args {
+		if a == "--target" || a == "-target" || strings.HasPrefix(a, "--target=") || strings.HasPrefix(a, "-target=") {
+			sawTarget = true
+			break
+		}
 	}
-	return *target, nil
+	if sawTarget && strings.TrimSpace(*t) == "" {
+		return "", false, fmt.Errorf("status target must not be empty")
+	}
+	return *t, *all, nil
 }
 
 func printLocalStatus() error {
 	fmt.Println("本机 agent:")
+	if prof, src, err := apppaths.ActiveProfile(); err == nil && prof != "" && prof != apppaths.DefaultProfile {
+		fmt.Printf("  档案: %s (%s)\n", prof, src)
+	}
 	if pid, running := agentRunning(); running {
 		fmt.Printf("● 运行中 (pid %d)\n", pid)
 		if !canTerminatePID(pid) {
@@ -251,6 +326,46 @@ func printLocalStatus() error {
 		fmt.Println("  凭证: 来自 WANCTL_TOKEN 环境变量")
 	default:
 		fmt.Println("  凭证: 未登录")
+	}
+	return nil
+}
+
+func printAllProfilesStatus() error {
+	names, err := config.ListProfiles()
+	if err != nil {
+		return err
+	}
+	for i, name := range names {
+		info, err := config.InspectProfile(name)
+		if i > 0 {
+			fmt.Println()
+		}
+		if err != nil {
+			fmt.Printf("[profile: %s]\n  error: %v\n", name, err)
+			continue
+		}
+		header := fmt.Sprintf("[profile: %s]", info.Name)
+		if info.Active {
+			header += " (active)"
+		}
+		fmt.Println(header)
+		fmt.Printf("  目录: %s\n", info.Dir)
+		if info.AgentRunning {
+			if info.AgentPID > 0 {
+				fmt.Printf("  agent: ● 运行中 (pid %d)\n", info.AgentPID)
+			} else {
+				fmt.Println("  agent: ● 运行中")
+			}
+		} else {
+			fmt.Println("  agent: ○ 未运行")
+		}
+		fmt.Printf("  relay: %s\n", orDefault(info.Relay, "未配置"))
+		fmt.Printf("  portal: %s\n", orDefault(info.Portal, "未配置"))
+		if info.LoggedIn {
+			fmt.Println("  凭证: 已登录")
+		} else {
+			fmt.Println("  凭证: 未登录")
+		}
 	}
 	return nil
 }

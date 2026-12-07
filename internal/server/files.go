@@ -565,7 +565,7 @@ type protected struct {
 
 func loadProtected() protected {
 	var p protected
-	if dir, err := apppaths.ConfigDir(); err == nil && dir != "" {
+	if dir, err := apppaths.BaseDir(); err == nil && dir != "" {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			p.configDir, p.configPath = info, longestRealPrefix(dir)
 			_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {

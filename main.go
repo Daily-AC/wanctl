@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"wanctl/internal/agent"
 	// Initializes the Go DNS resolver on Android where /etc/resolv.conf is absent.
 	_ "wanctl/internal/androiddns"
+	"wanctl/internal/apppaths"
 	"wanctl/internal/catalog"
 	"wanctl/internal/client"
 	"wanctl/internal/config"
@@ -33,11 +35,13 @@ import (
 )
 
 // Deployment defaults live in internal/config (injectable via -ldflags; env overrides at runtime).
-var (
-	defaultRelay  = settingValue("relay")
-	defaultPortal = settingValue("portal")
-	usage         = catalog.Index(defaultRelay, defaultPortal)
-)
+// usage holds the static default index for tests; runtime CLI help uses currentUsage()
+// after --profile / WANCTL_PROFILE resolution.
+var usage = catalog.Index(config.DefaultRelay, config.DefaultPortal)
+
+func currentUsage() string {
+	return catalog.Index(settingValue("relay"), settingValue("portal"))
+}
 
 // cmdHelp renders the index, a single command/MCP-tool entry, or the full catalog.
 func cmdHelp(args []string) error {
@@ -51,14 +55,15 @@ func cmdHelp(args []string) error {
 			return nil
 		}
 	}
+	u := currentUsage()
 	if len(args) == 0 {
-		fmt.Print(usage)
+		fmt.Print(u)
 		return nil
 	}
 	name := strings.Join(args, " ")
 	c, ok := catalog.Lookup(name)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "wanctl: no such command %q\n\n%s", name, usage)
+		fmt.Fprintf(os.Stderr, "wanctl: no such command %q\n\n%s", name, u)
 		os.Exit(2)
 	}
 	fmt.Print(catalog.Entry(c))
@@ -71,40 +76,170 @@ func initProxyRouting() {
 	wsconn.SetDefaultProxyFunc(fn)
 }
 
+func extractProfileFlag(args []string) (profile string, explicit bool, rest []string, err error) {
+	rest = make([]string, 0, len(args))
+	var cmd string
+	inExecPrefix := false
+
+	parseProfileToken := func(i int) (consumed int, val string, ok bool, err error) {
+		arg := args[i]
+		switch {
+		case arg == "--profile" || arg == "-profile":
+			if i+1 >= len(args) || args[i+1] == "--" {
+				return 0, "", false, fmt.Errorf("missing value for %s", arg)
+			}
+			return 2, args[i+1], true, nil
+		case strings.HasPrefix(arg, "--profile="):
+			v := strings.TrimPrefix(arg, "--profile=")
+			if v == "" {
+				return 0, "", false, fmt.Errorf("missing value for --profile")
+			}
+			return 1, v, true, nil
+		case strings.HasPrefix(arg, "-profile="):
+			v := strings.TrimPrefix(arg, "-profile=")
+			if v == "" {
+				return 0, "", false, fmt.Errorf("missing value for -profile")
+			}
+			return 1, v, true, nil
+		default:
+			return 0, "", false, nil
+		}
+	}
+
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		consumed, val, ok, perr := parseProfileToken(i)
+		if perr != nil {
+			return "", false, nil, perr
+		}
+		if ok {
+			profile = val
+			explicit = true
+			i += consumed
+			continue
+		}
+		if cmd == "" {
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				cmd = arg
+				inExecPrefix = cmd == "exec"
+			}
+			rest = append(rest, arg)
+			i++
+			continue
+		}
+		if inExecPrefix {
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				rest = append(rest, args[i:]...)
+				break
+			}
+			if isExecBoolFlag(arg) || strings.Contains(arg, "=") {
+				rest = append(rest, arg)
+				i++
+				continue
+			}
+			if isExecValueFlag(arg) {
+				rest = append(rest, arg)
+				i++
+				if i < len(args) {
+					rest = append(rest, args[i])
+					i++
+				}
+				continue
+			}
+			rest = append(rest, args[i:]...)
+			break
+		}
+		rest = append(rest, arg)
+		i++
+	}
+	if explicit {
+		if err := apppaths.ValidateProfileName(profile); err != nil {
+			return "", false, nil, err
+		}
+	}
+	return profile, explicit, rest, nil
+}
+
+func isExecBoolFlag(arg string) bool {
+	name := strings.TrimPrefix(strings.TrimPrefix(arg, "--"), "-")
+	switch name {
+	case "async", "oneshot", "elevate", "h", "help":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExecValueFlag(arg string) bool {
+	name := strings.TrimPrefix(strings.TrimPrefix(arg, "--"), "-")
+	switch name {
+	case "target", "workspace", "request-id", "cwd", "script", "interp", "via":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAllProfilesFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--all-profiles" || a == "-all-profiles" {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
 	client.SetDefaultVersion(buildVersion)
-	initProxyRouting()
-	if len(os.Args) == 3 && os.Args[1] == "__desktop-pipe" {
-		os.Exit(desktop.PipeHelperMain(os.Args[2]))
+	prof, explicitProf, args, err := extractProfileFlag(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "wanctl: "+err.Error())
+		os.Exit(2)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "__desktop" {
+	if explicitProf {
+		if err := apppaths.SetActiveProfile(prof); err != nil {
+			fmt.Fprintln(os.Stderr, "wanctl: "+err.Error())
+			os.Exit(2)
+		}
+	}
+	if len(args) == 2 && args[0] == "__desktop-pipe" {
+		os.Exit(desktop.PipeHelperMain(args[1]))
+	}
+	if len(args) == 1 && args[0] == "__desktop" {
 		os.Exit(desktop.HelperMain(os.Stdin, os.Stdout))
 	}
-	if len(os.Args) < 2 {
+	initProxyRouting()
+	if len(args) == 0 {
 		// Bare `wanctl` prints help and local status without enrolling or starting an agent.
-		fmt.Print(usage)
+		fmt.Print(currentUsage())
 		fmt.Println(localStatusLine())
 		return
 	}
 	ctx := context.Background()
-	cmd, rest := os.Args[1], os.Args[2:]
+	cmd, rest := args[0], args[1:]
 	// Answer `<cmd> -h` before the first-run relay gate so unconfigured binaries can explain themselves.
 	if len(rest) == 1 && isHelpFlag(rest[0]) {
 		if _, ok := catalog.Lookup(cmd); ok {
-			if err := cmdHelp(os.Args[1:2]); err != nil {
+			if err := cmdHelp(args[:1]); err != nil {
 				fmt.Fprintln(os.Stderr, "wanctl: "+err.Error())
 				os.Exit(1)
 			}
 			return
 		}
 	}
-	if relayCommands[cmd] {
+	if relayCommands[cmd] && !(cmd == "peers" && hasAllProfilesFlag(rest)) {
 		if gateErr := ensureRelayConfigured(""); gateErr != nil {
 			fmt.Fprintln(os.Stderr, "wanctl: "+gateErr.Error())
 			os.Exit(1)
 		}
 	}
-	var err error
 	if fn, ok := map[string]func() error{
 		"relay":             func() error { return cmdRelay(rest) },
 		"portal":            func() error { return cmdPortal(rest) },
@@ -119,7 +254,7 @@ func main() {
 		"read":              func() error { return cmdRead(ctx, rest) },
 		"edit":              func() error { return cmdEdit(ctx, rest) },
 		"write":             func() error { return cmdWrite(ctx, rest) },
-		"peers":             func() error { return cmdPeers(ctx) },
+		"peers":             func() error { return cmdPeers(ctx, rest) },
 		"id":                cmdID,
 		"pair":              func() error { return cmdPair(ctx, rest) },
 		"trust":             func() error { return cmdTrust(rest) },
@@ -129,6 +264,7 @@ func main() {
 		"label":             func() error { return cmdLabel(rest) },
 		"login":             func() error { return cmdLogin(ctx, rest) },
 		"config":            func() error { return cmdConfig(rest) },
+		"profile":           func() error { return cmdProfile(rest) },
 		"doctor":            func() error { return cmdDoctor(ctx, rest) },
 		"stats":             func() error { return cmdStats(rest) },
 		"docs":              func() error { return cmdDocs(ctx, rest) },
@@ -152,7 +288,7 @@ func main() {
 	}[cmd]; ok {
 		err = fn()
 	} else {
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, currentUsage())
 		os.Exit(2)
 	}
 	if err != nil {
@@ -639,7 +775,24 @@ func cmdPair(ctx context.Context, args []string) error {
 	})
 }
 
-func cmdPeers(ctx context.Context) error {
+func cmdPeers(ctx context.Context, args []string) error {
+	fs := contFlagSet("peers")
+	allProfiles := fs.Bool("all-profiles", false, "query reachable devices across all configured profiles")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: wanctl peers [--all-profiles]")
+	}
+	if *allProfiles {
+		if apppaths.ActiveProfileOverride() != "" {
+			return fmt.Errorf("--all-profiles cannot be combined with --profile")
+		}
+		return cmdPeersAllProfiles(ctx)
+	}
 	return withClient(func(c *client.Client) error {
 		view, err := c.PeersAndShared(ctx)
 		if err != nil {

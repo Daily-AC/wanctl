@@ -89,6 +89,7 @@ REFUSALS — none of these mean retry as-is:
 | `screenshot` | `wanctl_screenshot` | Capture a device's screen and desktop coordinates |
 | `act` | `wanctl_act` | Operate a Windows desktop or Android device |
 | `config` | — | Show or persist relay, portal, transport and telemetry settings |
+| `profile` | — | Manage isolated provider profiles |
 | `doctor` | — | Probe relay DNS, TCP, TLS, proxy and transfer paths |
 | `stats` | — | Summarize local transfer, latency, hedge and reconnect telemetry |
 | `label` | — | Show or set this controller's self-description |
@@ -142,9 +143,10 @@ that a device is reachable at all.
 | Parameter | CLI | Type | Required | Meaning |
 |---|---|---|---|---|
 | — | `--target NS/DEV` | string | no | Ask this device for its agent mode and version instead of reporting local state. Omit it to read this machine only, which dials nothing. |
+| — | `--all-profiles` | boolean | no | Report local agent and login state across all configured profiles. |
 
 ```
-wanctl status [--target NS/DEV]
+wanctl status [--target NS/DEV | --all-profiles]
 ```
 
 ```
@@ -184,8 +186,13 @@ unpinned] has not been contacted yet, so its first call returns DEVICE
 IDENTITY CONFIRMATION REQUIRED. A device missing here is offline, in another
 namespace or no longer shared with you: say so rather than retrying.
 
+| Parameter | CLI | Type | Required | Meaning |
+|---|---|---|---|---|
+| — | `--all-profiles` | boolean | no | Query reachable devices concurrently across all configured profiles. |
+
 ```
 wanctl peers
+  wanctl peers --all-profiles
 ```
 
 ```
@@ -1123,6 +1130,32 @@ wanctl config
   wanctl config set relay=https://relay.example.com
   wanctl config set telemetry=on
   wanctl config unset portal
+```
+
+## `wanctl profile`
+
+*Manage isolated provider profiles*
+
+List, create, switch, inspect or remove isolated provider profiles. Each named
+profile stores its own token, relay, portal, device identity, known_servers,
+policy rules and agent state under profiles/<name>/, while default maps to the
+base config dir. Pass --profile <name> or set WANCTL_PROFILE=<name> to target
+a profile for one command.
+
+| Parameter | CLI | Type | Required | Meaning |
+|---|---|---|---|---|
+| — | `--relay URL` | string | no | Relay URL for `profile create` / `profile add`. |
+| — | `--portal URL` | string | no | Portal URL for `profile create` / `profile add`. |
+| — | `--transport ws\|http` | string | no | Transport for `profile create` / `profile add`. |
+| — | `--use` | boolean | no | Switch the active profile immediately after `profile create`. |
+| — | `--json` | boolean | no | Output `profile show` details as JSON. |
+
+```
+wanctl profile list
+  wanctl profile create work --relay https://relay.example.com
+  wanctl profile use work
+  wanctl profile show
+  wanctl profile remove work
 ```
 
 ## `wanctl doctor`
