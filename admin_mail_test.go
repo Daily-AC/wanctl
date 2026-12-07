@@ -60,14 +60,16 @@ func testSMTPTLS(t *testing.T, host string) (clientTLS, serverTLS *tls.Config) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	return &tls.Config{
+	clientCfg := &tls.Config{
 		ServerName: host,
 		RootCAs:    roots,
 		MinVersion: tls.VersionTLS12,
-	}, &tls.Config{
+	}
+	serverCfg := &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
 		MinVersion:   tls.VersionTLS12,
 	}
+	return clientCfg, serverCfg
 }
 
 type capturedMail struct {
