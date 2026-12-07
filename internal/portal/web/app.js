@@ -233,7 +233,8 @@
       times: function (n) { return ' · ' + n + ' 次'; },
       // 设备日志里的裁决是设备写的英文原值；中文界面逐个翻，没见过的原样显示。
       verdicts: {
-        'accepted': '已接受', 'approved': '已批准', 'late-approved': '事后批准',
+        'accepted': '已接受', 'accepted:lan': '已接受（局域网直连）',
+        'approved': '已批准', 'late-approved': '事后批准',
         'pre-approved': '规则放行', 'bypass': '免审批',
         'remembered:dir': '已批准并记住（本目录）', 'remembered:global': '已批准并记住（全局）',
         'denied': '已拒绝', 'finished': '已结束', 'console': '控制台操作',

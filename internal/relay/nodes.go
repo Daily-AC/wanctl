@@ -610,6 +610,9 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 	if r.upstreamStore != nil {
 		r.upstreamStore.Invalidate(body.Namespace, body.TokenHash)
 	}
+	if body.Namespace != "" {
+		r.revokeLANTicketsForNamespace(body.Namespace, body.Reason)
+	}
 	if body.Namespace != "" && body.Reason == "account_disabled" {
 		r.disconnectNamespace(body.Namespace)
 	}

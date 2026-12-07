@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -124,6 +125,13 @@ type Agent struct {
 	grants lateGrants
 	adb    adbLinkState
 
+	lanMu         sync.Mutex
+	lanActive     map[string]*activeLANState
+	lanRateLast   time.Time
+	lanRateMin    []time.Time
+	lanListenFn   func([]netip.Addr) ([]net.Listener, []string, error)
+	lanLocalIPsFn func() []netip.Addr
+
 	// Owned operational goroutines (except the metadata-only version reader in
 	// device_versions.go) register in wg and derive from stopCtx so Close joins them.
 	spawnMu sync.Mutex
@@ -177,6 +185,7 @@ func (a *Agent) Close() {
 		a.stop()
 	}
 	a.closeWorkspaces()
+	a.closeAllLAN()
 	a.desktop.Close()
 	a.wg.Wait()
 }
@@ -486,6 +495,7 @@ func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) 
 	}
 	ctrlDone := make(chan struct{})
 	defer close(ctrlDone)
+	defer a.closeAllLAN()
 	a.spawn(func() {
 		for {
 			select {
@@ -521,8 +531,15 @@ func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) 
 				return fmt.Errorf("control channel closed: %w", err)
 			}
 		}
-		if msg.Op == "open" && msg.ValidFor(a.DeviceID()) {
-			a.spawn(func() { a.serveSessionAt(ctx, relayURL, msg) })
+		switch msg.Op {
+		case "lan_open":
+			a.spawn(func() { a.handleLANOpen(ctx, relayURL, msg) })
+		case "lan_revoke":
+			a.revokeLANDirect(msg)
+		case "open":
+			if msg.ValidFor(a.DeviceID()) {
+				a.spawn(func() { a.serveSessionAt(ctx, relayURL, msg) })
+			}
 		}
 	}
 }
@@ -842,6 +859,10 @@ func (a *Agent) serveAuthorized(conn *tls.Conn, fp, peerName string, caps sessio
 			rejectHandshake(conn, protocol.Message{Kind: protocol.KindReject, Reason: "workspace connection access inactive or request outside workspace protocol"})
 			return
 		}
+		if audit.sessionCheck != nil && !audit.sessionCheck() {
+			rejectReq(m, "session access inactive", "session access inactive")
+			return
+		}
 		if check != nil && !check() {
 			rejectReq(m, "delegation inactive", "delegation inactive")
 			return
@@ -1110,6 +1131,7 @@ func httpBase(relayURL string) string {
 }
 
 func (a *Agent) deregisterHTTP(base string) {
+	a.closeAllLAN()
 	qv := url.Values{"device": {a.DeviceID()}}
 	if a.inst != "" {
 		qv.Set("inst", a.inst)
@@ -1125,6 +1147,7 @@ func (a *Agent) deregisterHTTP(base string) {
 }
 
 func (a *Agent) runHTTP(ctx context.Context) error {
+	defer a.closeAllLAN()
 	base := httpBase(a.currentRelayURL())
 	fmt.Printf("wanctl agent %q online via %s (http transport)\n  fingerprint: %s\n", a.opts.Name, base, a.id.Fingerprint)
 	hc := &http.Client{Transport: relayhttp.Shared(), Timeout: 35 * time.Second}
@@ -1200,11 +1223,25 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			resp.Body.Close()
+			a.closeAllLAN()
 			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "401"})
 			return fmt.Errorf("relay rejected token (401)")
 		}
+		if resp.StatusCode == http.StatusForbidden {
+			resp.Body.Close()
+			a.closeAllLAN()
+			if failures == 0 {
+				offlineSince = time.Now()
+				lastErrReason = "http_403"
+			}
+			failures++
+			report("relay poll returned %s", resp.Status)
+			sleepCtx(ctx, backoff)
+			continue
+		}
 		if resp.StatusCode == http.StatusConflict {
 			resp.Body.Close()
+			a.closeAllLAN()
 			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "409"})
 			return fmt.Errorf("another wanctl agent instance registered this device name; this instance is standing down")
 		}
@@ -1238,8 +1275,15 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		resp.Body.Close()
 		ordered := resp.Header.Get(httpconn.UpSeqCapabilityHeader) == "1"
 		windowed := resp.Header.Get(httpconn.DownWindowCapabilityHeader) == "4"
-		if msg.ValidFor(a.DeviceID()) {
-			a.spawn(func() { a.serveSessionHTTP(ctx, base, msg, ordered, windowed) })
+		switch msg.Op {
+		case "lan_open":
+			a.spawn(func() { a.handleLANOpen(ctx, base, msg) })
+		case "lan_revoke":
+			a.revokeLANDirect(msg)
+		default:
+			if msg.ValidFor(a.DeviceID()) {
+				a.spawn(func() { a.serveSessionHTTP(ctx, base, msg, ordered, windowed) })
+			}
 		}
 	}
 }
@@ -1374,6 +1418,7 @@ func (a *Agent) handleConsoleRPC(msg protocol.Message) protocol.Message {
 		}
 		a.console.Notify()
 		a.notifyTrustChanged(msg.FP, "", "revoked")
+		a.revokeLANForFP(msg.FP)
 		return protocol.Message{Kind: protocol.KindTrustRevoke}
 
 	case protocol.KindTimeoutSet:

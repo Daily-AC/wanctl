@@ -81,6 +81,9 @@ const (
 	KindApprovalPush    = "approval_push"    // portal -> approval phone, show or update an approval card (Data: ApprovalCard)
 	KindApprovalReply   = "approval_reply"   // approval phone -> portal, UNSOLICITED: the owner's decision (ApprovalID, Verdict)
 	KindGrantOnce       = "grant_once"       // portal -> device, allow one matching request within TimeoutSec (late approval)
+
+	// LAN direct ticket handshake (controller -> agent after mTLS on ephemeral LAN listener)
+	KindLANTicket = "lan_ticket"
 )
 
 // Message is the JSON body of a FrameJSON frame. Fields are reused across kinds;
@@ -167,7 +170,8 @@ type Message struct {
 	TimeoutSec  int             `json:"timeout_sec,omitempty"`  // timeout_set: approval wait in seconds (0 = restore default)
 	PairPort    int             `json:"pair_port,omitempty"`
 	PairCode    string          `json:"pair_code,omitempty"`
-	FP          string          `json:"fp,omitempty"`   // pair_decide: controller fingerprint
+	FP          string          `json:"fp,omitempty"` // pair_decide: controller fingerprint
+	LANTicket   string          `json:"lan_ticket,omitempty"`
 	Data        json.RawMessage `json:"data,omitempty"` // console_state / approval_notif payload
 }
 

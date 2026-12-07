@@ -774,6 +774,7 @@ func (r *Relay) revokeOAuthGrant(row OAuthRefresh) {
 	_, _ = r.oauthStore.RevokeOAuthRefresh(row.Hash)
 	if claim, err := mcpauth.OpenGrant(r.mcpSeed, row.Grant, time.Now()); err == nil {
 		_ = r.oauthStore.RevokeRelayTokenHash(claim.Namespace, HashToken(claim.Token))
+		r.revokeLANTicketsForNamespace(claim.Namespace, "token_revoked")
 	}
 }
 
@@ -782,7 +783,11 @@ func (r *Relay) RevokeOAuthRelayToken(namespace, token string) error {
 	if r.oauthStore == nil {
 		return fmt.Errorf("oauth is not configured")
 	}
-	return r.oauthStore.RevokeRelayTokenHash(namespace, HashToken(token))
+	err := r.oauthStore.RevokeRelayTokenHash(namespace, HashToken(token))
+	if err == nil {
+		r.revokeLANTicketsForNamespace(namespace, "token_revoked")
+	}
+	return err
 }
 
 // ResolveOAuthToken reports whether the namespace token inside an access token is still live.

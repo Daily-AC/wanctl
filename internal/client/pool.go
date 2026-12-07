@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"wanctl/internal/config"
+	"wanctl/internal/metrics"
 	"wanctl/internal/protocol"
 )
 
@@ -54,6 +55,7 @@ type poolKey struct {
 	relayURL  string
 	tokenHash [32]byte
 	transport string
+	lan       bool
 	callerFP  string
 	label     string
 	name      string
@@ -294,7 +296,7 @@ func (p *SessionPool) put(key poolKey, conn *tls.Conn) {
 	// Watch idle non-HTTP (WebSocket) connections with a zero-traffic parked
 	// read. HTTP connections avoid idle /h/down polling and reject writes on
 	// closed sessions with HTTP 401/404/410 on /h/up instead.
-	if key.transport != "http" {
+	if key.transport != "http" || key.lan {
 		r := &idleReader{conn: conn, done: make(chan struct{}), active: true}
 		entry.watch = r
 		go p.watchIdle(entry, r)
@@ -816,12 +818,24 @@ type connLease struct {
 	pc        *pooledConn
 	key       poolKey
 	pool      *SessionPool
+	path      string
+	timing    dialTiming
 	reused    bool
 	stopWatch func() bool
 	released  bool
 }
 
+func (l *connLease) effectivePath(c *Client) string {
+	if l != nil && (l.path == metrics.PathLAN || l.key.lan) {
+		return metrics.PathLAN
+	}
+	return c.telemetryPath()
+}
+
 func (l *connLease) proxyUsed(fallback *Client) bool {
+	if l != nil && (l.path == metrics.PathLAN || l.key.lan) {
+		return false
+	}
 	if l != nil && l.key.relayURL != "" {
 		return config.ProxyActiveFor(l.key.relayURL)
 	}
@@ -911,9 +925,23 @@ func (c *Client) tryCheckout(canonical, legacyTarget, relayURL string) (*connLea
 	if !ok {
 		return nil, nil
 	}
-	pe := c.pool.get(key)
+	var pe *pooledEntry
+	if c.lanDirectEnabled() {
+		lanKey := key
+		lanKey.lan = true
+		if pe = c.pool.get(lanKey); pe != nil {
+			key = lanKey
+		}
+	}
+	if pe == nil {
+		pe = c.pool.get(key)
+	}
 	if pe == nil {
 		return nil, nil
+	}
+	path := ""
+	if key.lan {
+		path = metrics.PathLAN
 	}
 	pc := &pooledConn{Conn: pe.conn, watch: pe.watch}
 	return &connLease{
@@ -923,6 +951,7 @@ func (c *Client) tryCheckout(canonical, legacyTarget, relayURL string) (*connLea
 		pc:      pc,
 		key:     key,
 		pool:    c.pool,
+		path:    path,
 		reused:  true,
 	}, nil
 }
@@ -959,6 +988,7 @@ func (c *Client) acquire(ctx context.Context, target string, pipelined, freshOnl
 	if err != nil {
 		return nil, err
 	}
+	timing := extractDialTiming(nc, c)
 	stopCancel := watchNetConnCancel(ctx, nc)
 	var (
 		tlsConn *tls.Conn
@@ -985,9 +1015,11 @@ func (c *Client) acquire(ctx context.Context, target string, pipelined, freshOnl
 		closeTLSConn(tlsConn)
 		return nil, ctx.Err()
 	}
-	lease := &connLease{client: c, conn: conn, tlsConn: tlsConn, hc: hc}
+	timing = extractDialTiming(nc, c)
+	lease := &connLease{client: c, conn: conn, tlsConn: tlsConn, hc: hc, path: timing.path, timing: timing}
 	if c.pool != nil {
 		if key, ok := c.poolKeyForRelay(canonical, dialURL); ok {
+			key.lan = timing.path == metrics.PathLAN
 			lease.key = key
 			lease.pool = c.pool
 		}

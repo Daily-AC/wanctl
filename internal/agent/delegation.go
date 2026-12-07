@@ -18,6 +18,7 @@ import (
 type sessionAudit struct {
 	grantID, credentialID, sessionID string
 	workspaceCheck                   func() bool
+	sessionCheck                     func() bool
 	// execOnly is the one command a scoped command token may run; empty for
 	// every other session. See docs/adr/0021-scoped-command-token.md.
 	execOnly string

@@ -65,7 +65,7 @@ func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io
 		start := time.Now()
 		bytesWire, compressed, err := pushOver(lease.conn, remotePath, r, size, mode)
 		if err == nil {
-			c.recordTransfer(ctx, lease.conn, metrics.DirUp, size, bytesWire, compressed, time.Since(start))
+			c.recordTransferWithPath(ctx, lease.conn, lease.effectivePath(c), metrics.DirUp, size, bytesWire, compressed, time.Since(start))
 			lease.release(true)
 			return nil
 		}
@@ -481,7 +481,7 @@ func (c *Client) Pull(ctx context.Context, target, remotePath, local string) err
 					}
 					committed = true
 					clean = true
-					c.recordTransfer(ctx, lease.conn, metrics.DirDown, res.written, bytesWire, true, time.Since(start))
+					c.recordTransferWithPath(ctx, lease.conn, lease.effectivePath(c), metrics.DirDown, res.written, bytesWire, true, time.Since(start))
 					fmt.Fprintf(os.Stderr, "pulled %s -> %s (%d bytes)\n", remotePath, local, res.written)
 					return nil
 				}
@@ -523,7 +523,7 @@ func (c *Client) Pull(ctx context.Context, target, remotePath, local string) err
 				}
 				committed = true
 				clean = true
-				c.recordTransfer(ctx, lease.conn, metrics.DirDown, got, got, false, time.Since(start))
+				c.recordTransferWithPath(ctx, lease.conn, lease.effectivePath(c), metrics.DirDown, got, got, false, time.Since(start))
 				fmt.Fprintf(os.Stderr, "pulled %s -> %s (%d bytes)\n", remotePath, local, got)
 				return nil
 			}

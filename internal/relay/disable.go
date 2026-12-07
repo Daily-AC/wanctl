@@ -141,6 +141,7 @@ func (r *Relay) adminAccountDisable(w http.ResponseWriter, req *http.Request) {
 	}
 	out := map[string]any{"namespace": ns, "disabled": at != nil, "disabled_at": at}
 	if set != nil && *set {
+		r.revokeLANTicketsForNamespace(ns, "account_disabled")
 		sessions, devices := r.disconnectNamespace(ns)
 		r.notifySatellitesInvalidate(ns, "", "account_disabled")
 		out["sessions_closed"], out["devices_disconnected"] = sessions, devices

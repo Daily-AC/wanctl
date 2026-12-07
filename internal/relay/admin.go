@@ -257,6 +257,7 @@ func (r *Relay) adminTokenRevoke(w http.ResponseWriter, req *http.Request) {
 	json.NewDecoder(req.Body).Decode(&body)
 	err := r.admin.RevokeToken(body.Namespace, body.ID)
 	if err == nil {
+		r.revokeLANTicketsForNamespace(body.Namespace, "token_revoked")
 		r.notifySatellitesInvalidate(body.Namespace, "", "token_revoked")
 	}
 	writeStatusOrError(w, http.StatusOK, err)
@@ -341,6 +342,7 @@ func (r *Relay) adminDeviceRemove(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.closeRevokedShares(body.Namespace)
+	r.revokeLANTicketsForDevice(body.Namespace, body.Device, "device_removed")
 	key := body.Namespace + "/" + body.Device
 	r.hmu.Lock()
 	delete(r.hagents, key)

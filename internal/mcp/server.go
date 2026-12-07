@@ -389,6 +389,7 @@ func (l *localFsSession) invalidatePool(target string) {
 func (l *localFsSession) client() (*client.Client, *mcpapi.CallToolResult) {
 	c, err := client.New()
 	if err == nil {
+		c.SetLANDirect(false)
 		l.mu.Lock()
 		pool := l.pool
 		l.mu.Unlock()
