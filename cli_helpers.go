@@ -18,6 +18,7 @@ import (
 	"wanctl/internal/catalog"
 	"wanctl/internal/client"
 	"wanctl/internal/config"
+	"wanctl/internal/relayhttp"
 	"wanctl/internal/script"
 )
 
@@ -157,7 +158,7 @@ func relayJSON(ctx context.Context, method, path string, auth func(*http.Request
 	if auth != nil {
 		auth(req)
 	}
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	resp, err := (&http.Client{Transport: relayhttp.Shared(), Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
 	}

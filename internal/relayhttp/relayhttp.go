@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -55,7 +56,39 @@ type hostState struct {
 	retryAt time.Time
 }
 
-var shared = sync.OnceValue(func() *Transport { return New(nil) })
+var (
+	defaultProxyMu    sync.RWMutex
+	defaultProxyFn    func(*http.Request) (*url.URL, error) = http.ProxyFromEnvironment
+	sharedInitialized atomic.Bool
+)
+
+// SetDefaultProxyFunc sets the package-wide proxy resolver used by Shared() and
+// New(nil) transports unless overridden per-transport with SetProxyFunc.
+// Passing nil restores http.ProxyFromEnvironment.
+func SetDefaultProxyFunc(fn func(*http.Request) (*url.URL, error)) {
+	defaultProxyMu.Lock()
+	if fn == nil {
+		defaultProxyFn = http.ProxyFromEnvironment
+	} else {
+		defaultProxyFn = fn
+	}
+	defaultProxyMu.Unlock()
+	if sharedInitialized.Load() {
+		shared().CloseIdleConnections()
+	}
+}
+
+func getDefaultProxyFunc() func(*http.Request) (*url.URL, error) {
+	defaultProxyMu.RLock()
+	fn := defaultProxyFn
+	defaultProxyMu.RUnlock()
+	return fn
+}
+
+var shared = sync.OnceValue(func() *Transport {
+	sharedInitialized.Store(true)
+	return New(nil)
+})
 
 // Shared returns the process-wide transport. Sharing it is what lets a CLI
 // command's session reuse the connection its /resolve and /h/dial opened, and
@@ -83,14 +116,34 @@ func New(tlsConf *tls.Config) *Transport {
 	if tlsConf != nil {
 		h3.TLSClientConfig = tlsConf.Clone()
 	}
-	return &Transport{
+	t := &Transport{
 		h2:       h2,
 		h3:       h3,
 		disabled: os.Getenv("WANCTL_HTTP3") == "0",
-		proxy:    http.ProxyFromEnvironment,
 		now:      time.Now,
 		hosts:    map[string]*hostState{},
 	}
+	h2.Proxy = t.resolveProxy
+	return t
+}
+
+// SetProxyFunc overrides the proxy resolver for this transport instance.
+// Passing nil reverts to the package default configured by SetDefaultProxyFunc.
+func (t *Transport) SetProxyFunc(fn func(*http.Request) (*url.URL, error)) {
+	t.mu.Lock()
+	t.proxy = fn
+	t.mu.Unlock()
+	t.h2.CloseIdleConnections()
+}
+
+func (t *Transport) resolveProxy(req *http.Request) (*url.URL, error) {
+	t.mu.Lock()
+	fn := t.proxy
+	t.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return getDefaultProxyFunc()(req)
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -121,7 +174,7 @@ func (t *Transport) eligible(req *http.Request) bool {
 	if t.disabled || req.URL.Scheme != "https" {
 		return false
 	}
-	if proxy, err := t.proxy(req); err != nil || proxy != nil {
+	if proxy, err := t.resolveProxy(req); err != nil || proxy != nil {
 		return false
 	}
 	return true

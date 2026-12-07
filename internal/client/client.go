@@ -476,12 +476,16 @@ type timedConn struct {
 	timing dialTiming
 }
 
+func (c *Client) relayProxyUsed() bool {
+	return config.ProxyActiveFor(c.relayURL)
+}
+
 func extractDialTiming(nc net.Conn, c *Client) dialTiming {
 	if tc, ok := nc.(*timedConn); ok {
 		return tc.timing
 	}
 	return dialTiming{
-		proxyUsed: c.proxyUsedForRelay(),
+		proxyUsed: c.relayProxyUsed(),
 		path:      c.telemetryPath(),
 	}
 }
@@ -503,7 +507,7 @@ func classifySessionError(defaultStage string, err error) (string, string) {
 
 func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, string, error) {
 	raw := strings.TrimSpace(target)
-	proxyUsed := c.proxyUsedForRelay()
+	proxyUsed := c.relayProxyUsed()
 	path := c.telemetryPath()
 	recordDialFail := func(dialStart time.Time, resolveMS int64, err error) {
 		stage, code := classifySessionError(metrics.ErrStageDial, err)
@@ -862,7 +866,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 				stage, code := classifySessionError(metrics.ErrStageRPC, err)
 				c.RecordSession(metrics.SessionEvent{
 					Path:        c.telemetryPath(),
-					ProxyUsed:   c.proxyUsedForRelay(),
+					ProxyUsed:   c.relayProxyUsed(),
 					PoolHit:     true,
 					FirstByteMS: time.Since(rpcStart).Milliseconds(),
 					ErrStage:    stage,
@@ -882,7 +886,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 				stage, code := classifySessionError(metrics.ErrStageRPC, err)
 				c.RecordSession(metrics.SessionEvent{
 					Path:        c.telemetryPath(),
-					ProxyUsed:   c.proxyUsedForRelay(),
+					ProxyUsed:   c.relayProxyUsed(),
 					PoolHit:     true,
 					FirstByteMS: time.Since(rpcStart).Milliseconds(),
 					ErrStage:    stage,
@@ -898,7 +902,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		if lease.reused {
 			c.RecordSession(metrics.SessionEvent{
 				Path:        c.telemetryPath(),
-				ProxyUsed:   c.proxyUsedForRelay(),
+				ProxyUsed:   c.relayProxyUsed(),
 				PoolHit:     true,
 				FirstByteMS: time.Since(rpcStart).Milliseconds(),
 			})
@@ -1006,7 +1010,7 @@ func (c *Client) recordLeaseSession(lease *connLease, rpcStart time.Time, err er
 	}
 	ev := metrics.SessionEvent{
 		Path:        c.telemetryPath(),
-		ProxyUsed:   c.proxyUsedForRelay(),
+		ProxyUsed:   c.relayProxyUsed(),
 		PoolHit:     lease.reused,
 		FirstByteMS: time.Since(rpcStart).Milliseconds(),
 	}

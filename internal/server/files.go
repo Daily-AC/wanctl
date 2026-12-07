@@ -4,15 +4,18 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"wanctl/internal/apppaths"
+	"wanctl/internal/filecodec"
 	"wanctl/internal/protocol"
 )
 
@@ -41,6 +44,10 @@ func handleFilePut(conn io.ReadWriter, m protocol.Message, policyRoot string, ma
 		return
 	}
 	defer upload.abort()
+	if m.Size > 0 && slices.Contains(m.Accept, filecodec.EncodingZstd) {
+		handleFilePutZstd(conn, m, upload, fail)
+		return
+	}
 	if err := protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindOK}); err != nil {
 		return
 	}
@@ -83,6 +90,128 @@ func handleFilePut(conn io.ReadWriter, m protocol.Message, policyRoot string, ma
 			protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindOK, Size: written})
 			return
 		default:
+			fail("unexpected frame during upload")
+			return
+		}
+	}
+}
+
+type zstdPutResult struct {
+	written int64
+	err     error
+}
+
+func handleFilePutZstd(conn io.ReadWriter, m protocol.Message, upload *pendingUpload, fail func(string)) {
+	if err := protocol.WriteMessage(conn, protocol.Message{
+		Kind:     protocol.KindOK,
+		Encoding: filecodec.EncodingZstd,
+	}); err != nil {
+		return
+	}
+	pr, pw := io.Pipe()
+	resCh := make(chan zstdPutResult, 1)
+	joined := false
+	defer func() {
+		if !joined {
+			_ = pw.CloseWithError(io.ErrUnexpectedEOF)
+			<-resCh
+		}
+	}()
+
+	go func() {
+		defer pr.Close()
+		dec, err := filecodec.NewDecoder(pr)
+		if err != nil {
+			resCh <- zstdPutResult{err: err}
+			return
+		}
+		defer dec.Close()
+		n, err := io.Copy(upload.file, io.LimitReader(dec, m.Size+1))
+		if err != nil {
+			resCh <- zstdPutResult{written: n, err: err}
+			return
+		}
+		if n > m.Size {
+			resCh <- zstdPutResult{written: n, err: errors.New("upload exceeds declared size or server limit")}
+			return
+		}
+		if n != m.Size {
+			resCh <- zstdPutResult{written: n, err: fmt.Errorf("upload size mismatch: got %d, want %d", n, m.Size)}
+			return
+		}
+		var extra [1]byte
+		extraN, eofErr := dec.Read(extra[:])
+		if extraN > 0 {
+			resCh <- zstdPutResult{written: n + int64(extraN), err: errors.New("upload exceeds declared size or server limit")}
+			return
+		}
+		if eofErr != io.EOF {
+			if eofErr == nil {
+				eofErr = errors.New("unexpected trailing data in zstd stream")
+			}
+			resCh <- zstdPutResult{written: n, err: eofErr}
+			return
+		}
+		var tail [1]byte
+		if tn, terr := pr.Read(tail[:]); tn > 0 || (terr != nil && terr != io.EOF) {
+			if tn > 0 {
+				resCh <- zstdPutResult{written: n, err: errors.New("trailing bytes after zstd stream")}
+				return
+			}
+			resCh <- zstdPutResult{written: n, err: terr}
+			return
+		}
+		resCh <- zstdPutResult{written: n}
+	}()
+
+	for {
+		t, payload, err := protocol.ReadFrame(conn)
+		if err != nil {
+			return
+		}
+		switch t {
+		case protocol.FrameData:
+			if _, werr := pw.Write(payload); werr != nil {
+				_ = pw.CloseWithError(werr)
+				res := <-resCh
+				joined = true
+				if res.err != nil {
+					fail(res.err.Error())
+				} else {
+					fail(werr.Error())
+				}
+				return
+			}
+		case protocol.FrameJSON:
+			control, err := protocol.DecodeMessage(payload)
+			if err != nil || control.Kind != protocol.KindEOF {
+				_ = pw.CloseWithError(errors.New("expected upload EOF control frame"))
+				<-resCh
+				joined = true
+				fail("expected upload EOF control frame")
+				return
+			}
+			_ = pw.Close()
+			res := <-resCh
+			joined = true
+			if res.err != nil {
+				fail(res.err.Error())
+				return
+			}
+			if res.written != m.Size {
+				fail(fmt.Sprintf("upload size mismatch: got %d, want %d", res.written, m.Size))
+				return
+			}
+			if err := upload.commit(); err != nil {
+				fail(err.Error())
+				return
+			}
+			protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindOK, Size: res.written})
+			return
+		default:
+			_ = pw.CloseWithError(errors.New("unexpected frame during upload"))
+			<-resCh
+			joined = true
 			fail("unexpected frame during upload")
 			return
 		}
@@ -216,6 +345,10 @@ func (u *pendingUpload) abort() {
 
 // HandleFileGet streams a regular file beneath policyRoot to the controller.
 func HandleFileGet(conn *tls.Conn, m protocol.Message, policyRoot string) {
+	handleFileGet(conn, m, policyRoot)
+}
+
+func handleFileGet(conn io.ReadWriter, m protocol.Message, policyRoot string) {
 	f, err := openPolicyFile(policyRoot, m.Path)
 	if err != nil {
 		protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindError, Reason: err.Error()})
@@ -227,12 +360,98 @@ func HandleFileGet(conn *tls.Conn, m protocol.Message, policyRoot string) {
 		protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindError, Reason: err.Error()})
 		return
 	}
+	size := info.Size()
+	mode := uint32(info.Mode().Perm())
+	buf := make([]byte, fileChunk)
+
+	if slices.Contains(m.Accept, filecodec.EncodingZstd) && size >= filecodec.MinProbeBytes && filecodec.ShouldTryExtension(m.Path) {
+		n, rerr := io.ReadFull(f, buf)
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindError, Reason: rerr.Error()})
+			return
+		}
+		firstChunk := buf[:n]
+		eof := rerr == io.EOF || rerr == io.ErrUnexpectedEOF
+		if filecodec.IsCompressibleSample(firstChunk) {
+			if err := protocol.WriteMessage(conn, protocol.Message{
+				Kind: protocol.KindFileMeta, Size: size, Mode: mode, Encoding: filecodec.EncodingZstd,
+			}); err != nil {
+				return
+			}
+			fw := newFrameDataWriter(conn)
+			enc, err := filecodec.NewEncoder(fw)
+			if err != nil {
+				return
+			}
+			if len(firstChunk) > 0 {
+				if _, err := enc.Write(firstChunk); err != nil {
+					_ = enc.Close()
+					return
+				}
+			}
+			if !eof {
+				for {
+					nr, rerr := f.Read(buf)
+					if nr > 0 {
+						if _, err := enc.Write(buf[:nr]); err != nil {
+							_ = enc.Close()
+							return
+						}
+					}
+					if rerr == io.EOF {
+						break
+					}
+					if rerr != nil {
+						_ = enc.Close()
+						protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindError, Reason: rerr.Error()})
+						return
+					}
+				}
+			}
+			if err := enc.Close(); err != nil {
+				return
+			}
+			if err := fw.Flush(); err != nil {
+				return
+			}
+			protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindEOF})
+			return
+		}
+		if err := protocol.WriteMessage(conn, protocol.Message{
+			Kind: protocol.KindFileMeta, Size: size, Mode: mode,
+		}); err != nil {
+			return
+		}
+		if len(firstChunk) > 0 {
+			if err := protocol.WriteFrame(conn, protocol.FrameData, firstChunk); err != nil {
+				return
+			}
+		}
+		if !eof {
+			for {
+				nr, rerr := f.Read(buf)
+				if nr > 0 {
+					if err := protocol.WriteFrame(conn, protocol.FrameData, buf[:nr]); err != nil {
+						return
+					}
+				}
+				if rerr == io.EOF {
+					break
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}
+		protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindEOF})
+		return
+	}
+
 	if err := protocol.WriteMessage(conn, protocol.Message{
-		Kind: protocol.KindFileMeta, Size: info.Size(), Mode: uint32(info.Mode().Perm()),
+		Kind: protocol.KindFileMeta, Size: size, Mode: mode,
 	}); err != nil {
 		return
 	}
-	buf := make([]byte, fileChunk)
 	for {
 		n, rerr := f.Read(buf)
 		if n > 0 {
@@ -248,6 +467,48 @@ func HandleFileGet(conn *tls.Conn, m protocol.Message, policyRoot string) {
 		}
 	}
 	protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindEOF})
+}
+
+type frameDataWriter struct {
+	conn io.Writer
+	buf  []byte
+}
+
+func newFrameDataWriter(conn io.Writer) *frameDataWriter {
+	return &frameDataWriter{conn: conn, buf: make([]byte, 0, fileChunk)}
+}
+
+func (w *frameDataWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		if len(w.buf) == 0 && len(p) >= fileChunk {
+			if err := protocol.WriteFrame(w.conn, protocol.FrameData, p[:fileChunk]); err != nil {
+				return total - len(p), err
+			}
+			p = p[fileChunk:]
+			continue
+		}
+		space := fileChunk - len(w.buf)
+		take := min(space, len(p))
+		w.buf = append(w.buf, p[:take]...)
+		p = p[take:]
+		if len(w.buf) == fileChunk {
+			if err := protocol.WriteFrame(w.conn, protocol.FrameData, w.buf); err != nil {
+				return total - len(p), err
+			}
+			w.buf = w.buf[:0]
+		}
+	}
+	return total, nil
+}
+
+func (w *frameDataWriter) Flush() error {
+	if len(w.buf) == 0 {
+		return nil
+	}
+	err := protocol.WriteFrame(w.conn, protocol.FrameData, w.buf)
+	w.buf = w.buf[:0]
+	return err
 }
 
 // openPolicyFile binds the policy decision to an os.Root-confined open so a

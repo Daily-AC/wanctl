@@ -25,7 +25,7 @@ func cmdConfig(args []string) error {
 }
 
 const configHelp = `wanctl config                      查看生效配置与来源
-wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry)
+wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry / proxy)
 wanctl config unset key ...        删除持久化设置
 
 例:
@@ -34,17 +34,23 @@ wanctl config unset key ...        删除持久化设置
   wanctl config set release_base=https://your-relay.example.com/dl
   wanctl config set auto_update=off
   wanctl config set telemetry=on
+  wanctl config set proxy=socks5h://127.0.0.1:1080
   wanctl config unset transport
 
 优先级: 命令行 flag > 环境变量 > 这里的配置 > 编译期默认值。`
 
-var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry"}
+var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry", "proxy"}
 
 type kv struct{ k, v string }
 
 func configShow() error {
 	for _, k := range configKeys {
-		v, source := config.Setting(k)
+		var v, source string
+		if k == "proxy" {
+			v, source = config.ProxySetting()
+		} else {
+			v, source = config.Setting(k)
+		}
 		if v == "" {
 			fmt.Printf("%-12s = (未设置)\n", k)
 			continue
@@ -149,6 +155,8 @@ func validateSetting(key, value string) error {
 			return fmt.Errorf("telemetry: want on or off, got %q", value)
 		}
 		return nil
+	case "proxy":
+		return config.ValidateProxy(value)
 	default:
 		return fmt.Errorf("unknown setting %q (known: %s)", key, strings.Join(configKeys, ", "))
 	}
@@ -198,6 +206,7 @@ func warnEnvShadow(pending []kv) {
 		"relay": "WANCTL_RELAY", "portal": "WANCTL_PORTAL",
 		"transport": "WANCTL_TRANSPORT", "release_base": "WANCTL_RELEASE_BASE",
 		"auto_update": "WANCTL_AUTO_UPDATE", "telemetry": "WANCTL_TELEMETRY",
+		"proxy": "WANCTL_PROXY",
 	}
 	for _, p := range pending {
 		if ev := os.Getenv(envKey[p.k]); ev != "" && ev != p.v {
