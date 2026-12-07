@@ -27,7 +27,6 @@ var (
 	verRE     = regexp.MustCompile(`^[a-zA-Z0-9.+_-]{0,48}$`)
 	errCodeRE = regexp.MustCompile(`^[a-z0-9_.-]{1,48}$`)
 	relayIDRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`)
-	ipv4SubRE = regexp.MustCompile(`(?:^|[^0-9])([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})(?:$|[^0-9])`)
 )
 
 var forbiddenPrefixes = []string{
@@ -63,12 +62,8 @@ func HasForbiddenContent(s string) bool {
 	if _, err := netip.ParseAddr(s); err == nil {
 		return true
 	}
-	if matches := ipv4SubRE.FindAllStringSubmatch(s, -1); len(matches) > 0 {
-		for _, m := range matches {
-			if isValidIPv4(m[1]) {
-				return true
-			}
-		}
+	if containsEmbeddedIPv4(s) {
+		return true
 	}
 	lower := strings.ToLower(s)
 	if strings.Contains(lower, "://") {
@@ -80,6 +75,33 @@ func HasForbiddenContent(s string) bool {
 		}
 	}
 	return false
+}
+
+func containsEmbeddedIPv4(s string) bool {
+	for i := 0; i < len(s); {
+		if !isIPv4RunByte(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isIPv4RunByte(s[j]) {
+			j++
+		}
+		run := s[i:j]
+		i = j
+		parts := strings.Split(run, ".")
+		for k := 0; k+3 < len(parts); k++ {
+			cand := parts[k] + "." + parts[k+1] + "." + parts[k+2] + "." + parts[k+3]
+			if _, err := netip.ParseAddr(cand); err == nil || isValidIPv4(cand) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isIPv4RunByte(b byte) bool {
+	return (b >= '0' && b <= '9') || b == '.'
 }
 
 func isValidIPv4(s string) bool {

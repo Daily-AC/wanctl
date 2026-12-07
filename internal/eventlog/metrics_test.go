@@ -322,3 +322,154 @@ func TestMetricsStoreCrossProcessLock(t *testing.T) {
 		f.Close()
 	}
 }
+
+func TestMetricsStoreConcurrentAppendAndDrainZeroTS(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	s, err := OpenMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const writers = 8
+	const perWriter = 30
+	const total = writers * perWriter
+
+	var (
+		mu       sync.Mutex
+		uploaded = make(map[string]int, total)
+		stopCh   = make(chan struct{})
+	)
+
+	drainOnce := func() error {
+		for {
+			batch, err := s.ReadPendingMetrics(16)
+			if err != nil {
+				return err
+			}
+			if len(batch) == 0 {
+				return nil
+			}
+			ids := make([]string, len(batch))
+			var maxTS time.Time
+			for i, ev := range batch {
+				ids[i] = ev.ID
+				if ev.TS.After(maxTS) {
+					maxTS = ev.TS
+				}
+			}
+			if err := s.MarkMetricsUploaded(ids, maxTS); err != nil {
+				return err
+			}
+			mu.Lock()
+			for _, id := range ids {
+				uploaded[id]++
+			}
+			mu.Unlock()
+		}
+	}
+
+	drainerErr := make(chan error, 1)
+	var drainerWG sync.WaitGroup
+	drainerWG.Add(1)
+	go func() {
+		defer drainerWG.Done()
+		for {
+			if err := drainOnce(); err != nil {
+				drainerErr <- err
+				return
+			}
+			select {
+			case <-stopCh:
+				drainerErr <- drainOnce()
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	var writerWG sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		writerWG.Add(1)
+		go func(workerID int) {
+			defer writerWG.Done()
+			for i := 0; i < perWriter; i++ {
+				ev := sampleSessionEvent(fmt.Sprintf("w%d-%03d", workerID, i), time.Time{}, int64(i+1))
+				if err := s.AppendMetric(ev); err != nil {
+					t.Errorf("AppendMetric: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+	writerWG.Wait()
+	close(stopCh)
+	drainerWG.Wait()
+	if err := <-drainerErr; err != nil {
+		t.Fatalf("drainer: %v", err)
+	}
+
+	if len(uploaded) != total {
+		t.Fatalf("drained %d unique events, want %d (dropped %d)", len(uploaded), total, total-len(uploaded))
+	}
+	for id, count := range uploaded {
+		if count != 1 {
+			t.Fatalf("event %s uploaded %d times, want 1", id, count)
+		}
+	}
+}
+
+func TestMetricsStoreOutOfOrderCallerTimestampsNeverDrop(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	s, err := OpenMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC)
+	t2 := t1.Add(100 * time.Millisecond)
+	t0 := t1.Add(-100 * time.Millisecond)
+
+	// Append t2 first and mark it uploaded.
+	if err := s.AppendMetric(sampleSessionEvent("ev-t2", t2, 20)); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := s.ReadPendingMetrics(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 1 || batch[0].ID != "ev-t2" {
+		t.Fatalf("expected [ev-t2], got %+v", batch)
+	}
+	if err := s.MarkMetricsUploaded([]string{"ev-t2"}, t2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now append an older caller-timestamped event ev-t1 (t1 < t2).
+	if err := s.AppendMetric(sampleSessionEvent("ev-t1", t1, 10)); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.ReadPendingMetrics(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].ID != "ev-t1" {
+		t.Fatalf("pending after out-of-order append = %+v, want [ev-t1]", pending)
+	}
+
+	// Simulate an older event ev-t0 arriving after ReadPendingMetrics([ev-t1])
+	// but before MarkMetricsUploaded([ev-t1], t1) runs.
+	if err := s.AppendMetric(sampleSessionEvent("ev-t0", t0, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkMetricsUploaded([]string{"ev-t1"}, t1); err != nil {
+		t.Fatal(err)
+	}
+	pending2, err := s.ReadPendingMetrics(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending2) != 1 || pending2[0].ID != "ev-t0" {
+		t.Fatalf("pending after concurrent older append = %+v, want [ev-t0]", pending2)
+	}
+}

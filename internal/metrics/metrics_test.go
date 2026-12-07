@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -132,6 +133,9 @@ func TestValidateRejectsForbiddenContentAndInvalidFields(t *testing.T) {
 		"192.168.1.1",
 		"10.0.0.1",
 		"err_172.16.0.5",
+		"999.192.168.1.1",
+		"300.10.0.0.1",
+		"010.000.000.001",
 		"::1",
 		"fe80::1",
 		"https://relay.example.com",
@@ -237,6 +241,49 @@ func TestValidateRejectsForbiddenContentAndInvalidFields(t *testing.T) {
 	}
 	if err := ValidateEvent(nanEv); err == nil {
 		t.Fatal("ValidateEvent accepted NaN rss_mb")
+	}
+
+	// Regression: overlapping/embedded IPv4 literals must be rejected across all string fields.
+	for _, embeddedIP := range []string{"999.192.168.1.1", "300.10.0.0.1", "999.8.8.8.8"} {
+		for _, field := range []string{"ver", "err_code", "reconnect_reason", "update_from", "update_to"} {
+			ev := Event{
+				ID:    "ev-emb",
+				TS:    time.Now().UTC(),
+				Group: GroupLifecycle,
+				Role:  RoleAgent,
+				OS:    "linux",
+				Arch:  "amd64",
+				Ver:   "v0.31.1",
+				Lifecycle: &LifecycleEvent{
+					UpdateFrom: "v0.31.0",
+					UpdateTo:   "v0.31.1",
+				},
+			}
+			switch field {
+			case "ver":
+				ev.Ver = embeddedIP
+			case "err_code":
+				ev.Group = GroupSession
+				ev.Lifecycle = nil
+				ev.Session = &SessionEvent{Path: PathRelayHTTP, ErrStage: ErrStageDial, ErrCode: embeddedIP}
+			case "reconnect_reason":
+				ev.Lifecycle.ReconnectReason = embeddedIP
+			case "update_from":
+				ev.Lifecycle.UpdateFrom = embeddedIP
+			case "update_to":
+				ev.Lifecycle.UpdateTo = embeddedIP
+			}
+			if err := ValidateEvent(ev); err == nil {
+				t.Errorf("ValidateEvent accepted embedded IPv4 %q in %s", embeddedIP, field)
+			}
+			if _, err := SanitizeEvent(ev); err == nil {
+				t.Errorf("SanitizeEvent accepted embedded IPv4 %q in %s", embeddedIP, field)
+			}
+			raw, _ := json.Marshal(ev)
+			if _, err := DecodeStrictEvent(raw); err == nil {
+				t.Errorf("DecodeStrictEvent accepted embedded IPv4 %q in %s", embeddedIP, field)
+			}
+		}
 	}
 }
 

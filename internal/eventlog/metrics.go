@@ -17,7 +17,7 @@ const (
 	metricsFileName    = "metrics.jsonl"
 	metricsLockName    = "metrics.lock"
 	metricsCursorName  = "metrics.cursor"
-	maxCursorRecentIDs = 512
+	maxCursorRecentIDs = 2048
 )
 
 // MetricsCursor tracks the high-water timestamp and bounded recent event IDs
@@ -36,6 +36,7 @@ type MetricsStore struct {
 	cursorPath  string
 	maxBytes    int64
 	backupCount int
+	lastAutoTS  time.Time
 }
 
 // OpenMetrics opens the metrics store under <config>/logs/.
@@ -90,17 +91,46 @@ func (s *MetricsStore) withLock(fn func() error) error {
 // AppendMetric sanitizes/validates ev and appends it to metrics.jsonl, rotating
 // segments before exceeding maxBytes (1 MiB x 4 files <= 4 MiB total).
 func (s *MetricsStore) AppendMetric(ev metrics.Event) error {
+	tsZero := ev.TS.IsZero()
+	if tsZero {
+		ev.TS = time.Now().UTC()
+	}
 	clean, err := metrics.SanitizeEvent(ev)
 	if err != nil {
 		return err
 	}
-	b, err := json.Marshal(clean)
-	if err != nil {
-		return err
-	}
-	line := append(b, '\n')
 
 	return s.withLock(func() error {
+		cur, err := s.readCursorLocked()
+		if err != nil {
+			return err
+		}
+		if tsZero {
+			ts := time.Now().UTC()
+			if !cur.LastUploadedTS.IsZero() && ts.Before(cur.LastUploadedTS) {
+				ts = cur.LastUploadedTS
+			}
+			if !s.lastAutoTS.IsZero() && ts.Before(s.lastAutoTS) {
+				ts = s.lastAutoTS
+			}
+			s.lastAutoTS = ts
+			clean.TS = ts
+		} else if !cur.LastUploadedTS.IsZero() && clean.TS.Before(cur.LastUploadedTS) {
+			// Out-of-order caller timestamp older than the cursor high-water mark:
+			// roll back LastUploadedTS while keeping RecentIDs so the new event is
+			// not silently skipped and already-uploaded events stay deduplicated.
+			cur.LastUploadedTS = clean.TS
+			if err := s.writeCursorLocked(cur); err != nil {
+				return err
+			}
+		}
+
+		b, err := json.Marshal(clean)
+		if err != nil {
+			return err
+		}
+		line := append(b, '\n')
+
 		if err := s.rotateIfNeededLocked(int64(len(line))); err != nil {
 			return err
 		}
@@ -239,6 +269,45 @@ func (s *MetricsStore) readCursorLocked() (MetricsCursor, error) {
 	return cur, nil
 }
 
+func (s *MetricsStore) writeCursorLocked(cur MetricsCursor) error {
+	data, err := json.Marshal(cur)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(s.cursorPath), "metrics.cursor.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.cursorPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // ReadCursor returns the persisted upload cursor (zero value if none exists yet).
 func (s *MetricsStore) ReadCursor() (MetricsCursor, error) {
 	var cur MetricsCursor
@@ -282,18 +351,13 @@ func (s *MetricsStore) ReadPendingMetrics(limit int) ([]metrics.Event, error) {
 }
 
 // MarkMetricsUploaded atomically updates metrics.cursor under metrics.lock with
-// the newly uploaded event IDs and high-water timestamp.
+// the newly uploaded event IDs and advances LastUploadedTS without skipping any
+// remaining pending events.
 func (s *MetricsStore) MarkMetricsUploaded(ids []string, lastTS time.Time) error {
 	return s.withLock(func() error {
 		cur, err := s.readCursorLocked()
 		if err != nil {
 			return err
-		}
-		if !lastTS.IsZero() {
-			ts := lastTS.UTC()
-			if ts.After(cur.LastUploadedTS) {
-				cur.LastUploadedTS = ts
-			}
 		}
 		seen := make(map[string]struct{}, len(cur.RecentIDs)+len(ids))
 		merged := make([]string, 0, len(cur.RecentIDs)+len(ids))
@@ -315,46 +379,72 @@ func (s *MetricsStore) MarkMetricsUploaded(ids []string, lastTS time.Time) error
 				merged = append(merged, id)
 			}
 		}
-		if len(merged) > maxCursorRecentIDs {
-			merged = merged[len(merged)-maxCursorRecentIDs:]
-		}
-		cur.RecentIDs = merged
 
-		data, err := json.Marshal(cur)
+		events, err := s.readAllLocked(cur.LastUploadedTS)
 		if err != nil {
 			return err
 		}
-		data = append(data, '\n')
-		tmp, err := os.CreateTemp(filepath.Dir(s.cursorPath), "metrics.cursor.*.tmp")
-		if err != nil {
-			return err
-		}
-		tmpName := tmp.Name()
-		cleanup := true
-		defer func() {
-			if cleanup {
-				_ = os.Remove(tmpName)
+		var (
+			hasPending    bool
+			minPendingTS  time.Time
+			maxUploadedTS = cur.LastUploadedTS
+			eventTSByID   = make(map[string]time.Time, len(events))
+		)
+		for _, ev := range events {
+			eventTSByID[ev.ID] = ev.TS
+			if _, ok := seen[ev.ID]; ok {
+				if ev.TS.After(maxUploadedTS) {
+					maxUploadedTS = ev.TS
+				}
+			} else if !hasPending || ev.TS.Before(minPendingTS) {
+				minPendingTS = ev.TS
+				hasPending = true
 			}
-		}()
-		if err := tmp.Chmod(0o600); err != nil {
-			_ = tmp.Close()
-			return err
 		}
-		if _, err := tmp.Write(data); err != nil {
-			_ = tmp.Close()
-			return err
+
+		nextLastTS := cur.LastUploadedTS
+		if !lastTS.IsZero() && lastTS.UTC().After(nextLastTS) {
+			nextLastTS = lastTS.UTC()
 		}
-		if err := tmp.Sync(); err != nil {
-			_ = tmp.Close()
-			return err
+		if maxUploadedTS.After(nextLastTS) {
+			nextLastTS = maxUploadedTS
 		}
-		if err := tmp.Close(); err != nil {
-			return err
+		if hasPending && nextLastTS.After(minPendingTS) {
+			nextLastTS = minPendingTS
 		}
-		if err := os.Rename(tmpName, s.cursorPath); err != nil {
-			return err
+
+		// Retain all uploaded IDs whose on-disk events have TS >= nextLastTS,
+		// pruning IDs strictly older than nextLastTS, and cap at maxCursorRecentIDs.
+		var keep []string
+		for _, id := range merged {
+			if ts, inStore := eventTSByID[id]; inStore && !nextLastTS.IsZero() && ts.Before(nextLastTS) {
+				continue
+			}
+			keep = append(keep, id)
 		}
-		cleanup = false
-		return nil
+		if len(keep) > maxCursorRecentIDs {
+			mustKeep := make([]string, 0, len(keep))
+			other := make([]string, 0, len(keep))
+			for _, id := range keep {
+				if ts, inStore := eventTSByID[id]; inStore && (nextLastTS.IsZero() || !ts.Before(nextLastTS)) {
+					mustKeep = append(mustKeep, id)
+				} else {
+					other = append(other, id)
+				}
+			}
+			if len(mustKeep) >= maxCursorRecentIDs {
+				keep = mustKeep[len(mustKeep)-maxCursorRecentIDs:]
+			} else {
+				rem := maxCursorRecentIDs - len(mustKeep)
+				if len(other) > rem {
+					other = other[len(other)-rem:]
+				}
+				keep = append(other, mustKeep...)
+			}
+		}
+
+		cur.LastUploadedTS = nextLastTS
+		cur.RecentIDs = keep
+		return s.writeCursorLocked(cur)
 	})
 }
