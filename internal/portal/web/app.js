@@ -175,7 +175,18 @@
       dlJoin: 'Point it at this instance (once; change it later with wanctl config)',
       dlAll: 'All builds',
       pairOwnerOnly: function (o) { return 'This device is shared with you by ' + o + '. Only the owner can add a controller to its allow-list — forward this link to them.'; },
-      ok: 'Got it', trustedNow: 'Trusted. Ask the AI to run the command again.'
+      ok: 'Got it', trustedNow: 'Trusted. Ask the AI to run the command again.',
+      telOn: 'Cloud telemetry — on', telOff: 'Cloud telemetry — off',
+      telOnHint: 'Uploading sanitized metrics to your own relay while keeping local metrics.jsonl.',
+      telOffHint: 'Default OFF. Diagnostics stay local in metrics.jsonl on your device.',
+      telUpdated: function (w) { return 'Preference updated: ' + w; },
+      telSavedOn: 'Cloud telemetry enabled', telSavedOff: 'Cloud telemetry disabled',
+      telEvents: function (n) { return n + ' events in the last 24h'; },
+      telEmpty: 'No cloud telemetry events in the last 24h yet.',
+      telErr: 'Cannot load telemetry summary right now.',
+      telSessFmt: function (tot, ok, err) { return tot + ' (' + ok + ' ok · ' + err + ' err)'; },
+      telTxFmt: function (raw, wire, pct, mbps) { return raw + ' raw → ' + wire + ' wire (' + pct + '% saved)' + (mbps ? ' · ' + mbps + ' MB/s' : ''); },
+      telDial: 'Dial', telFirstByte: 'First byte', telChunk: 'Chunk'
     },
     zh: {
       never: '从未', justNow: '刚刚', min: ' 分钟前', hour: ' 小时前', day: ' 天前',
@@ -338,7 +349,18 @@
       dlJoin: '装完接入这个实例（一次配置，之后 wanctl config 随时改）',
       dlAll: '全部构建产物',
       pairOwnerOnly: function (o) { return '这台设备是 ' + o + ' 共享给你的。把新控制端加进白名单只能由设备主人来做 —— 请把这条链接原样转给 ta。'; },
-      ok: '知道了', trustedNow: '已信任。回去让 AI 再跑一次命令。'
+      ok: '知道了', trustedNow: '已信任。回去让 AI 再跑一次命令。',
+      telOn: '云端遥测 —— 已开启', telOff: '云端遥测 —— 已关闭',
+      telOnHint: '正在向你自己的中继上传脱敏指标，同时保留本机 metrics.jsonl。',
+      telOffHint: '默认关闭。诊断数据仅保存在本机 metrics.jsonl 中。',
+      telUpdated: function (w) { return '偏好更新时间：' + w; },
+      telSavedOn: '已开启云端遥测', telSavedOff: '已关闭云端遥测',
+      telEvents: function (n) { return '近 24 小时共 ' + n + ' 条事件'; },
+      telEmpty: '近 24 小时暂无云端遥测事件。',
+      telErr: '暂时无法加载遥测摘要。',
+      telSessFmt: function (tot, ok, err) { return tot + '（' + ok + ' 成功 · ' + err + ' 失败）'; },
+      telTxFmt: function (raw, wire, pct, mbps) { return '原始 ' + raw + ' → 传输 ' + wire + '（节省 ' + pct + '%）' + (mbps ? ' · ' + mbps + ' MB/s' : ''); },
+      telDial: '建连', telFirstByte: '首字节', telChunk: '分块'
     }
   };
 
@@ -1493,7 +1515,7 @@
 
   var curSet = 'tokens';
   var setLoaders = {
-    tokens: loadTokens, notify: loadNotify, email: loadEmail,
+    tokens: loadTokens, notify: loadNotify, telemetry: loadTelemetry, email: loadEmail,
     invites: function () { loadRequests(); return loadInvites(); },
     friends: loadFriends, acl: loadACL, downloads: loadDownloads, audit: loadAudit
   };
@@ -1678,6 +1700,110 @@
       jpost('/api/notify', { delete: true }).then(function () { toast(t().cleared); loadNotify(); }).catch(oops);
     });
   };
+
+  /* ── 遥测与诊断 ──────────────────────────────────────────────────── */
+  var telPref = { enabled: false, updated_at: null }, telBusy = false, telSummaryData = null;
+  function humanBytes(n) {
+    n = Number(n) || 0;
+    if (n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+  function paintTelemetryPref() {
+    var on = !!(telPref && telPref.enabled);
+    var sw = $('#telSw');
+    sw.className = 'sw' + (on ? ' on' : '');
+    sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    $('#telTxt').textContent = on ? t().telOn : t().telOff;
+    $('#telStateHint').textContent = on ? t().telOnHint : t().telOffHint;
+    var upd = $('#telUpdated');
+    if (telPref && telPref.updated_at) {
+      upd.hidden = false;
+      upd.textContent = t().telUpdated(fmt(telPref.updated_at));
+    } else {
+      upd.hidden = true;
+      upd.textContent = '';
+    }
+  }
+  function paintTelemetrySummary(s) {
+    if (!s) {
+      $('#telSessions').textContent = '—';
+      $('#telTransfer').textContent = '—';
+      $('#telLatency').textContent = '—';
+      $('#telHedge').textContent = '—';
+      $('#telLAN').textContent = '—';
+      return;
+    }
+    var note = $('#telSumNote');
+    note.className = 'tcap';
+    note.textContent = s.total_events > 0 ? t().telEvents(s.total_events) : t().telEmpty;
+    $('#telSessions').textContent = s.session_count > 0
+      ? t().telSessFmt(s.session_count, s.session_ok || 0, s.session_err || 0)
+      : '0';
+    var pct = Number(s.compression_savings_pct || 0).toFixed(1);
+    var mbps = s.throughput_mbps > 0 ? Number(s.throughput_mbps).toFixed(2) : '';
+    $('#telTransfer').textContent = (s.transfer_count > 0 || s.bytes_raw > 0)
+      ? t().telTxFmt(humanBytes(s.bytes_raw), humanBytes(s.bytes_wire), pct, mbps)
+      : '0 B';
+    var lat = [];
+    if (s.dial_ms && s.dial_ms.count > 0) lat.push(t().telDial + ' ' + s.dial_ms.p50_ms + ' / ' + s.dial_ms.p95_ms + ' ms');
+    if (s.first_byte_ms && s.first_byte_ms.count > 0) lat.push(t().telFirstByte + ' ' + s.first_byte_ms.p50_ms + ' / ' + s.first_byte_ms.p95_ms + ' ms');
+    if ((s.p50_chunk_ms && s.p50_chunk_ms.count > 0) || (s.p95_chunk_ms && s.p95_chunk_ms.count > 0)) {
+      var cp50 = s.p50_chunk_ms ? s.p50_chunk_ms.p50_ms : 0;
+      var cp95 = s.p95_chunk_ms ? s.p95_chunk_ms.p95_ms : 0;
+      lat.push(t().telChunk + ' ' + cp50 + ' / ' + cp95 + ' ms');
+    }
+    $('#telLatency').textContent = lat.length ? lat.join(' · ') : '—';
+    $('#telHedge').textContent = s.hedge_sent > 0
+      ? (s.hedge_won || 0) + ' / ' + s.hedge_sent + ' (' + Number(s.hedge_win_rate_pct || 0).toFixed(1) + '%)'
+      : '0 / 0 (—)';
+    $('#telLAN').textContent = s.lan_attempted > 0
+      ? (s.lan_ok || 0) + ' / ' + s.lan_attempted + ' (' + Number(s.lan_success_rate_pct || 0).toFixed(1) + '%)'
+      : '0 / 0 (—)';
+  }
+  function loadTelemetrySummary(showErrToast) {
+    $('#telSumNote').className = 'tcap';
+    $('#telSumNote').textContent = t().loading;
+    return jget('/api/telemetry/summary?since=24h').then(function (s) {
+      telSummaryData = s;
+      paintTelemetrySummary(s);
+    }).catch(function (e) {
+      telSummaryData = null;
+      paintTelemetrySummary(null);
+      $('#telSumNote').className = 'tcap no';
+      $('#telSumNote').textContent = t().telErr;
+      if (showErrToast) oops(e);
+    });
+  }
+  function loadTelemetry() {
+    paintTelemetryPref();
+    jget('/api/telemetry/pref').then(function (p) {
+      telPref = p || { enabled: false };
+      paintTelemetryPref();
+    }).catch(oops);
+    loadTelemetrySummary(false);
+  }
+  $('#telSw').onclick = function () {
+    if (telBusy) return;
+    var next = !(telPref && telPref.enabled);
+    telBusy = true;
+    $('#telSw').disabled = true;
+    jpost('/api/telemetry/pref', { enabled: next }).then(function (r) {
+      return r.text().then(function (txt) {
+        return txt ? JSON.parse(txt) : { enabled: next };
+      });
+    }).then(function (saved) {
+      telPref = saved || { enabled: next };
+      paintTelemetryPref();
+      toast(telPref.enabled ? t().telSavedOn : t().telSavedOff);
+    }).catch(oops).finally(function () {
+      telBusy = false;
+      $('#telSw').disabled = false;
+    });
+  };
+  $('#telRefresh').onclick = function () { loadTelemetrySummary(true); };
 
   /* ── 申请访问 ─────────────────────────────────────────────────────────
      陌生人从官网点进来、用 GitHub 登录、在等待邀请页上申请，就落在这里。
