@@ -43,7 +43,7 @@ const (
 // Setting resolves one endpoint setting and reports where the value came from
 // ("env WANCTL_…", "config file", "build default", or "" when unset). The keys
 // are the ones `wanctl config` exposes: relay, portal, transport,
-// release_base, auto_update.
+// release_base, auto_update, telemetry, proxy.
 func Setting(key string) (value, source string) {
 	envKey, def := "", ""
 	switch key {
@@ -59,6 +59,8 @@ func Setting(key string) (value, source string) {
 		envKey, def = "WANCTL_AUTO_UPDATE", DefaultAutoUpdate
 	case "telemetry":
 		envKey, def = "WANCTL_TELEMETRY", DefaultTelemetry
+	case "proxy":
+		return ProxySetting()
 	default:
 		return "", ""
 	}

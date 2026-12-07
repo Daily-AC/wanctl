@@ -12,6 +12,7 @@ require (
 	github.com/ergochat/readline v0.1.3
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.10.0
+	github.com/klauspost/compress v1.20.5
 	github.com/mark3labs/mcp-go v0.55.1
 	github.com/quic-go/quic-go v0.63.0
 	golang.org/x/crypto v0.58.0

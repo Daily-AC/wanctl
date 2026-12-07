@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"wanctl/internal/admission"
 	"wanctl/internal/httpstream"
 	"wanctl/internal/limits"
+	"wanctl/internal/metrics"
 	"wanctl/internal/relayhttp"
 )
 
@@ -40,19 +42,35 @@ type conn struct {
 	laneBusy      [2][laneCount]int // upload, download; lane 0 can multiplex small uploads
 	laneWake      chan struct{}
 
-	readM        sync.Mutex
-	leftover     []byte
-	leftoverSlab *downSlab
-	eof          bool
-	endErr       error  // what Read returns at the end instead of io.EOF, when the relay said why
-	ackSeq       uint64 // highest down-poll sequence fully received
-	ackable      bool   // the relay has answered this session with the ack protocol
-	downMax      int    // bytes this reader asks one down poll to carry
-	downWindow   atomic.Bool
-	batch        *downBatch
-	prefetchWG   sync.WaitGroup
-	closeCtx     context.Context
-	closeCancel  context.CancelFunc
+	readM          sync.Mutex
+	leftover       []byte
+	leftoverSlab   *downSlab
+	eof            bool
+	endErr         error  // what Read returns at the end instead of io.EOF, when the relay said why
+	ackSeq         uint64 // highest down-poll sequence fully received
+	ackable        bool   // the relay has answered this session with the ack protocol
+	downMax        int    // bytes this reader asks one down poll to carry
+	downWindow     atomic.Bool
+	windowSized    bool
+	fastStreak     int
+	recentDurs     [3]time.Duration
+	recentDurCount int
+	recentDurIdx   int
+	batch          *downBatch
+	prefetchWG     sync.WaitGroup
+	closeCtx       context.Context
+	closeCancel    context.CancelFunc
+
+	hedgeMu    sync.Mutex
+	hedgeDurs  [hedgeHistoryLen]time.Duration
+	hedgeCount int
+	hedgeIdx   int
+
+	metricsMu  sync.Mutex
+	obs        metrics.Observer
+	downStats  dirTransferStats
+	upStats    dirTransferStats
+	statsDirty bool
 
 	writeM     sync.Mutex
 	pending    []byte
@@ -98,11 +116,15 @@ const (
 	downRetryDelay   = 250 * time.Millisecond
 
 	// Adaptive per-poll chunk sizing (doubles on fast full chunks, halves on slow ones).
-	downMaxFloor   = 2 << 20
-	downMaxCeiling = 16 << 20
-	downGrowWithin = 4 * time.Second
+	downMaxFloor         = 2 << 20
+	downMaxCeiling       = 16 << 20
+	downGrowWithin       = 4 * time.Second
+	windowDownMaxFloor   = 256 << 10
+	windowDownInitial    = 512 << 10
+	windowDownMaxCeiling = 4 << 20
+	windowDownMedianMax  = 2 * time.Second
 
-	// Caps agent lane-0 unwindowed down poll so initial bulk bytes don't stall /h/poll.
+	// Caps lane-0 unwindowed down poll so initial bulk bytes don't stall /h/poll.
 	laneZeroDownMax    = 256 << 10
 	maxRetainedPending = 64 << 10
 )
@@ -199,6 +221,10 @@ var downSlabSizes = [...]int{
 
 var downSlabPools [len(downSlabSizes)]sync.Pool
 
+// activeDownSlabs tracks outstanding acquired downSlabs for deterministic
+// zero-leak verification in tests.
+var activeDownSlabs atomic.Int64
+
 func init() {
 	for i, sz := range downSlabSizes {
 		tier, size := i, sz
@@ -214,6 +240,7 @@ func init() {
 func acquireDownSlab(n int) *downSlab {
 	for i, sz := range downSlabSizes {
 		if n <= sz {
+			activeDownSlabs.Add(1)
 			return downSlabPools[i].Get().(*downSlab)
 		}
 	}
@@ -224,6 +251,7 @@ func releaseDownSlab(slab *downSlab) {
 	if slab == nil || slab.tier < 0 || slab.tier >= len(downSlabPools) {
 		return
 	}
+	activeDownSlabs.Add(-1)
 	downSlabPools[slab.tier].Put(slab)
 }
 
@@ -282,7 +310,10 @@ func readDownBody(resp *http.Response) ([]byte, *downSlab, error) {
 
 // downShrinkPast is how long a chunk may take before the next one is halved;
 // a variable so tests need not wait it out.
-var downShrinkPast = 30 * time.Second
+var (
+	downShrinkPast       = 30 * time.Second
+	windowDownShrinkPast = 6 * time.Second
+)
 
 // ErrDeviceGone is what a session's reader gets when the relay ended the
 // session because the device's agent went offline or was restarted. It is not
@@ -393,6 +424,10 @@ func MarkWindow(nc net.Conn) {
 		c.downWindow.Store(true)
 		c.readM.Lock()
 		c.ackable = true
+		if !c.windowSized {
+			c.downMax = windowDownInitial
+			c.windowSized = true
+		}
 		c.readM.Unlock()
 	}
 }
@@ -483,6 +518,7 @@ type downResult struct {
 	ackable bool
 	window  bool
 	retried bool   // a response body was cut short before this complete result
+	hedged  bool   // won via a hedged duplicate request
 	end     string // SessionEndHeader on a 410
 	took    time.Duration
 	err     error
@@ -503,11 +539,49 @@ type downBatch struct {
 	results   chan downResult
 	pending   map[uint64]downResult
 	next, end uint64
+	sync      batchSyncState
+}
+
+func (c *conn) doDownAttempt(ctx context.Context, rawURL string, want uint64, limit, lane int, activeLane *atomic.Int32) (downResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return downResult{want: want, max: limit, err: err}, err
+	}
+	admission.SetBearer(req, c.token)
+	if activeLane != nil && lane != 0 {
+		activeLane.Store(int32(lane))
+	}
+	resp, err := c.laneClient(lane).Do(req)
+	result := downResult{want: want, max: limit}
+	if err == nil {
+		result.status = resp.StatusCode
+		result.end = resp.Header.Get(SessionEndHeader)
+		result.ackable = resp.Header.Get(DownAckCapabilityHeader) == "1"
+		result.window = resp.Header.Get(DownWindowCapabilityHeader) == "4"
+		result.seq, _ = strconv.ParseUint(resp.Header.Get(DownSeqHeader), 10, 64)
+		if result.seq != 0 {
+			result.ackable = true
+		}
+		if resp.StatusCode == http.StatusOK {
+			startedBody := c.clock.Now()
+			result.data, result.slab, err = readDownBody(resp)
+			result.took = c.clock.Now().Sub(startedBody)
+		}
+		resp.Body.Close()
+	}
+	if activeLane != nil && lane != 0 {
+		activeLane.Store(0)
+	}
+	return result, err
 }
 
 // downPoll retries the same numbered chunk on a different lane after a
 // carrier failure. A poll without want keeps the legacy single-request shape.
 func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retryable bool) downResult {
+	return c.downPollOnLane(ctx, ack, want, limit, retryable, nil)
+}
+
+func (c *conn) downPollOnLane(ctx context.Context, ack, want uint64, limit int, retryable bool, activeLane *atomic.Int32) downResult {
 	nextLane := 1
 	hadBodyFailure := false
 	rawURL := c.downURL(ack, want, limit)
@@ -515,33 +589,14 @@ func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retrya
 		if err := ctx.Err(); err != nil {
 			return downResult{want: want, err: err}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return downResult{want: want, err: err}
+		if attempt > 1 {
+			c.recordDownRetry()
 		}
-		admission.SetBearer(req, c.token)
 		lane := 0
 		if want != 0 {
 			lane = c.acquireLane(1, nextLane)
 		}
-		resp, err := c.laneClient(lane).Do(req)
-		result := downResult{want: want, max: limit}
-		if err == nil {
-			result.status = resp.StatusCode
-			result.end = resp.Header.Get(SessionEndHeader)
-			result.ackable = resp.Header.Get(DownAckCapabilityHeader) == "1"
-			result.window = resp.Header.Get(DownWindowCapabilityHeader) == "4"
-			result.seq, _ = strconv.ParseUint(resp.Header.Get(DownSeqHeader), 10, 64)
-			if result.seq != 0 {
-				result.ackable = true
-			}
-			if resp.StatusCode == http.StatusOK {
-				startedBody := c.clock.Now()
-				result.data, result.slab, err = readDownBody(resp)
-				result.took = c.clock.Now().Sub(startedBody)
-			}
-			resp.Body.Close()
-		}
+		result, err := c.doDownAttempt(ctx, rawURL, want, limit, lane, activeLane)
 		if want != 0 {
 			c.releaseLane(1, lane)
 		}
@@ -556,6 +611,7 @@ func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retrya
 		if ctx.Err() != nil {
 			return downResult{want: want, err: ctx.Err()}
 		}
+		c.recordDownLaneReset()
 		if !retryable && !result.ackable {
 			return downResult{want: want, err: fmt.Errorf("down poll failed and cannot be retried: %w (this relay has not answered with %s, so it does not hold undelivered bytes)", err, DownAckCapabilityHeader)}
 		}
@@ -575,7 +631,16 @@ func (c *conn) downPoll(ctx context.Context, ack, want uint64, limit int, retrya
 
 func (c *conn) startBatch() {
 	ctx, cancel := context.WithCancel(c.closeCtx)
-	b := &downBatch{ctx: ctx, cancel: cancel, results: make(chan downResult, DownWindowSize), pending: make(map[uint64]downResult), next: c.ackSeq + 1, end: c.ackSeq + DownWindowSize}
+	next := c.ackSeq + 1
+	b := &downBatch{
+		ctx:     ctx,
+		cancel:  cancel,
+		results: make(chan downResult, DownWindowSize),
+		pending: make(map[uint64]downResult),
+		next:    next,
+		end:     c.ackSeq + DownWindowSize,
+		sync:    newBatchSyncState(next),
+	}
 	c.batch = b
 	ack := c.ackSeq
 	for want := b.next; want <= b.end; want++ {
@@ -584,13 +649,13 @@ func (c *conn) startBatch() {
 }
 
 func (c *conn) launchPoll(b *downBatch, ack, want uint64) {
-	limit := min(c.downMax, 4<<20)
+	limit := min(c.downMax, windowDownMaxCeiling)
 	c.prefetchWG.Add(1)
 	b.wg.Add(1)
 	go func() {
 		defer c.prefetchWG.Done()
 		defer b.wg.Done()
-		b.results <- c.downPoll(b.ctx, ack, want, limit, true)
+		c.runPollCoordinator(b, ack, want, limit)
 	}()
 }
 
@@ -606,18 +671,29 @@ func (c *conn) stopBatch() {
 	}
 	b := c.batch
 	b.cancel()
-	b.wg.Wait()
-	for k, r := range b.pending {
-		r.release()
-		delete(b.pending, k)
-	}
+	done := make(chan struct{})
+	go func() {
+		b.wg.Wait()
+		close(done)
+	}()
 	for {
 		select {
 		case r := <-b.results:
 			r.release()
-		default:
-			c.batch = nil
-			return
+		case <-done:
+			for k, r := range b.pending {
+				r.release()
+				delete(b.pending, k)
+			}
+			for {
+				select {
+				case r := <-b.results:
+					r.release()
+				default:
+					c.batch = nil
+					return
+				}
+			}
 		}
 	}
 }
@@ -628,11 +704,22 @@ func (c *conn) nextBatchResult() downResult {
 		if r, ok := b.pending[b.next]; ok {
 			delete(b.pending, b.next)
 			b.next++
+			b.sync.update(b.next, b.pending)
 			return r
 		}
 		select {
 		case r := <-b.results:
+			if r.want < b.next {
+				r.release()
+				continue
+			}
+			if r.want == b.next {
+				b.next++
+				b.sync.update(b.next, b.pending)
+				return r
+			}
 			b.pending[r.want] = r
+			b.sync.update(b.next, b.pending)
 		case <-c.closeCtx.Done():
 			return downResult{err: io.EOF}
 		}
@@ -676,7 +763,7 @@ func (c *conn) Read(p []byte) (int, error) {
 			r = c.nextBatchResult()
 		} else {
 			limit := c.downMax
-			if c.role == "agent" && c.downWindow.Load() {
+			if c.downWindow.Load() {
 				limit = min(limit, laneZeroDownMax)
 			}
 			r = c.downPoll(c.closeCtx, c.ackSeq, 0, limit, c.ackable)
@@ -696,6 +783,10 @@ func (c *conn) Read(p []byte) (int, error) {
 		}
 		if r.window {
 			c.downWindow.Store(true)
+			if !c.windowSized {
+				c.downMax = windowDownInitial
+				c.windowSized = true
+			}
 		}
 		switch r.status {
 		case http.StatusNoContent:
@@ -710,11 +801,6 @@ func (c *conn) Read(p []byte) (int, error) {
 				c.stopBatch()
 				return 0, fmt.Errorf("down poll: want %d received sequence %d", r.want, r.seq)
 			}
-			if r.retried {
-				c.adjustDownMax(len(r.data), r.took, io.ErrUnexpectedEOF)
-			} else {
-				c.adjustDownMax(len(r.data), r.took, nil)
-			}
 			if r.seq > 0 {
 				if r.seq <= c.ackSeq {
 					r.release()
@@ -722,12 +808,23 @@ func (c *conn) Read(p []byte) (int, error) {
 				}
 				c.ackSeq = r.seq
 			}
+			if len(r.data) > 0 {
+				c.recordDownChunk(len(r.data), r.took)
+				if !windowed {
+					c.recordChunkDuration(r.took)
+				}
+			}
+			var readErr error
+			if r.retried {
+				readErr = io.ErrUnexpectedEOF
+			}
+			c.adjustDownMax(len(r.data), r.max, r.took, readErr, r.hedged)
 			if windowed && len(r.data) < r.max && c.batch != nil {
 				c.stopBatch()
 			}
-			if !windowed && c.downWindow.Load() && len(r.data) == r.max {
+			if !windowed && c.downWindow.Load() && len(r.data) >= r.max {
 				c.startBatch()
-			} else if windowed && c.batch != nil && len(r.data) == r.max {
+			} else if windowed && c.batch != nil && len(r.data) >= r.max {
 				c.extendBatch()
 			}
 			if len(r.data) == 0 {
@@ -764,13 +861,52 @@ func (c *conn) Read(p []byte) (int, error) {
 }
 
 // adjustDownMax sizes the next poll's chunk from how the last one arrived.
-func (c *conn) adjustDownMax(n int, took time.Duration, readErr error) {
-	switch {
-	case readErr != nil || took > downShrinkPast:
-		c.downMax = max(c.downMax/2, downMaxFloor)
-	case n >= c.downMax && took < downGrowWithin:
-		c.downMax = min(c.downMax*2, downMaxCeiling)
+func (c *conn) adjustDownMax(n, reqMax int, took time.Duration, readErr error, hedged bool) {
+	if !c.downWindow.Load() {
+		switch {
+		case readErr != nil || took > downShrinkPast:
+			c.downMax = max(c.downMax/2, downMaxFloor)
+		case n >= c.downMax && took < downGrowWithin:
+			c.downMax = min(c.downMax*2, downMaxCeiling)
+		}
+		return
 	}
+
+	if n > 0 {
+		c.recentDurs[c.recentDurIdx] = took
+		c.recentDurIdx = (c.recentDurIdx + 1) % len(c.recentDurs)
+		if c.recentDurCount < len(c.recentDurs) {
+			c.recentDurCount++
+		}
+	}
+
+	switch {
+	case readErr != nil || hedged || took > windowDownShrinkPast:
+		c.downMax = max(c.downMax/2, windowDownMaxFloor)
+		c.fastStreak = 0
+	case n >= reqMax && took < downGrowWithin:
+		c.fastStreak++
+		if c.fastStreak >= 2 && c.recentMedian3() < windowDownMedianMax {
+			c.downMax = min(c.downMax*2, windowDownMaxCeiling)
+			c.fastStreak = 0
+		}
+	default:
+		c.fastStreak = 0
+	}
+}
+
+func (c *conn) recentMedian3() time.Duration {
+	n := c.recentDurCount
+	if n == 0 {
+		return 0
+	}
+	var buf [3]time.Duration
+	copy(buf[:n], c.recentDurs[:n])
+	slices.Sort(buf[:n])
+	if n == 2 {
+		return (buf[0] + buf[1]) / 2
+	}
+	return buf[n/2]
 }
 
 func (c *conn) Write(p []byte) (int, error) {
@@ -922,11 +1058,13 @@ func (c *conn) post(seq uint64, slab *upSlab, data []byte) error {
 	rawURL := c.upURL(seq)
 	var lastErr error
 	nextLane := 1
+	started := c.clock.Now()
 	for attempt := 1; attempt <= upAttempts; attempt++ {
 		if attempt > 1 {
 			if !c.upOrdered.Load() {
 				break
 			}
+			c.recordUpRetry()
 			// Close() cancels closeCtx to halt download prefetches before
 			// waiting on upWG so accepted writes still flush; do not abort
 			// an in-flight upload retry on closeCtx.
@@ -976,6 +1114,7 @@ func (c *conn) post(seq uint64, slab *upSlab, data []byte) error {
 		if err != nil {
 			lastErr = err
 			c.closeFailedLane(lane)
+			c.recordUpLaneReset()
 			c.releaseLane(0, lane)
 			nextLane = nextBulkLane(lane)
 			continue
@@ -989,15 +1128,18 @@ func (c *conn) post(seq uint64, slab *upSlab, data []byte) error {
 		if bodyErr != nil {
 			lastErr = bodyErr
 			c.closeFailedLane(lane)
+			c.recordUpLaneReset()
 			nextLane = nextBulkLane(lane)
 			continue
 		}
 		switch {
 		case resp.StatusCode == http.StatusOK:
+			c.recordUpChunk(len(data), c.clock.Now().Sub(started))
 			return nil
 		case resp.StatusCode >= 500:
 			lastErr = fmt.Errorf("up chunk: relay returned %d", resp.StatusCode)
 			c.closeFailedLane(lane)
+			c.recordUpLaneReset()
 			nextLane = nextBulkLane(lane)
 			continue
 		default:
@@ -1070,6 +1212,7 @@ func (c *conn) Close() error {
 	// The last writes must land before the close, or the relay would end the
 	// session with the tail of the stream still in flight.
 	c.upWG.Wait()
+	c.emitMetricsOnClose()
 	if c.uploadErr() != nil {
 		// An earlier upload failed, so sending tail behind a sequence gap can
 		// make /h/close reject the upload (503) and skip freeing our side's

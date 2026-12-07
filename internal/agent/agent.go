@@ -1050,7 +1050,7 @@ func (a *Agent) deregisterHTTP(base string) {
 		return
 	}
 	admission.SetBearer(req, a.opts.Token)
-	if resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req); err == nil {
+	if resp, err := (&http.Client{Transport: relayhttp.Shared(), Timeout: 3 * time.Second}).Do(req); err == nil {
 		resp.Body.Close()
 	}
 }

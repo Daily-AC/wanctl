@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"wanctl/internal/relayhttp"
 )
 
 // Enrollment is what the relay hands back for a valid one-time code.
@@ -27,7 +29,7 @@ func ExchangeCode(ctx context.Context, relay, code string) (Enrollment, error) {
 		return Enrollment{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	cl := &http.Client{Timeout: 20 * time.Second}
+	cl := &http.Client{Transport: relayhttp.Shared(), Timeout: 20 * time.Second}
 	resp, err := cl.Do(req)
 	if err != nil {
 		return Enrollment{}, fmt.Errorf("连接 relay 失败: %w", err)
@@ -67,7 +69,7 @@ func DiscoverInstance(ctx context.Context, portal string) (Instance, error) {
 	if err != nil {
 		return Instance{}, err
 	}
-	cl := &http.Client{Timeout: 15 * time.Second}
+	cl := &http.Client{Transport: relayhttp.Shared(), Timeout: 15 * time.Second}
 	resp, err := cl.Do(req)
 	if err != nil {
 		return Instance{}, fmt.Errorf("连接门户失败: %w", err)

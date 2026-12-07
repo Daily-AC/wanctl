@@ -25,9 +25,11 @@ import (
 	"wanctl/internal/eventlog"
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
+	"wanctl/internal/relayhttp"
 	"wanctl/internal/script"
 	"wanctl/internal/serverlog"
 	"wanctl/internal/transport"
+	"wanctl/internal/wsconn"
 )
 
 // Deployment defaults live in internal/config (injectable via -ldflags; env overrides at runtime).
@@ -63,8 +65,15 @@ func cmdHelp(args []string) error {
 	return nil
 }
 
+func initProxyRouting() {
+	fn := config.ProxyFunc()
+	relayhttp.SetDefaultProxyFunc(fn)
+	wsconn.SetDefaultProxyFunc(fn)
+}
+
 func main() {
 	client.SetDefaultVersion(buildVersion)
+	initProxyRouting()
 	if len(os.Args) == 3 && os.Args[1] == "__desktop-pipe" {
 		os.Exit(desktop.PipeHelperMain(os.Args[2]))
 	}
@@ -178,12 +187,22 @@ func cmdAgent(ctx context.Context, args []string) error {
 	shell := fs.String("shell", "", "shell (default powershell on Windows, /bin/sh elsewhere)")
 	yes := fs.Bool("yes", false, "auto-trust new controllers (unattended)")
 	tr := fs.String("transport", config.Transport(), "transport: ws or http (http is proxy-agnostic)")
+	proxyURL := fs.String("proxy", "", "outbound proxy URL (http://, https://, socks5://, socks5h://, or none)")
 	mode := fs.String("mode", "", "policy mode: normal (prompt on miss) or bypass (auto-allow, DANGEROUS). Empty = keep the last persisted mode (default normal).")
 	managed := fs.Bool("managed", false, "agent is owned by an external supervisor")
 	portalFPS := fs.String("portal-fps", config.PortalFingerprintsEnv(), "comma-separated portal admin fingerprints to seed locally")
 	portalPK := fs.String("portal-pk", "", "deprecated alias for one --portal-fps entry")
 	approvalsStdio := fs.Bool("approvals-stdio", false, "for the wanctl Android app, which runs the agent as its child: stdout carries approval cards (wanctl-approval lines) and stdin carries the owner's decisions")
 	fs.Parse(args)
+	if *proxyURL != "" {
+		if err := config.ValidateProxy(*proxyURL); err != nil {
+			return err
+		}
+		if err := os.Setenv("WANCTL_PROXY", *proxyURL); err != nil {
+			return err
+		}
+	}
+	initProxyRouting()
 	portalRaw := *portalFPS
 	if *portalPK != "" {
 		if portalRaw != "" {
@@ -749,7 +768,7 @@ func cmdLogs(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return fetchServerLogs(ctx, http.DefaultClient, portalURL, os.Getenv("WANCTL_ADMIN_SECRET"), q, os.Stdout)
+		return fetchServerLogs(ctx, &http.Client{Transport: relayhttp.Shared(), Timeout: 30 * time.Second}, portalURL, os.Getenv("WANCTL_ADMIN_SECRET"), q, os.Stdout)
 	}
 	if *follow {
 		return fmt.Errorf("--follow requires --service and is not yet supported")

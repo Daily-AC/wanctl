@@ -131,10 +131,13 @@ type Message struct {
 	Reason     string `json:"reason,omitempty"`
 	PairingURL string `json:"pairing_url,omitempty"` // reject: portal URL for retroactive TOFU pairing
 
-	// file_put / file_get / file_meta (or spill file on exit)
-	Path string `json:"path,omitempty"`
-	Size int64  `json:"size,omitempty"`
-	Mode uint32 `json:"mode,omitempty"` // file permission bits
+	// file_put / file_get / file_meta / ok (or spill file on exit)
+	Path     string   `json:"path,omitempty"`
+	Size     int64    `json:"size,omitempty"`
+	Mode     uint32   `json:"mode,omitempty"` // file permission bits
+	Encoding string   `json:"encoding,omitempty"`
+	Accept   []string `json:"accept,omitempty"`
+	Caps     []string `json:"caps,omitempty"`
 
 	// file_read reuses Path, Offset (1-based line), Limit (max lines).
 	Old         string      `json:"old,omitempty"`             // edit: text to find; never empty
