@@ -210,21 +210,28 @@ func sanitizeDisplayURL(raw string) string {
 }
 
 func probeProxy(target *url.URL) ProxyProbeResult {
+	val, cfgSrc := config.ProxySetting()
 	req := &http.Request{URL: target}
-	pu, err := http.ProxyFromEnvironment(req)
+	pu, err := config.ProxyFunc()(req)
 	if err != nil {
-		return ProxyProbeResult{Active: true, Error: err.Error()}
+		return ProxyProbeResult{Active: true, Source: cfgSrc, Error: err.Error()}
 	}
 	if pu == nil {
+		if val == config.ProxyNone {
+			return ProxyProbeResult{Active: false, Source: cfgSrc + " (none)"}
+		}
 		return ProxyProbeResult{Active: false}
 	}
 	sanitized := *pu
 	sanitized.User = nil
-	src := "env"
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		if os.Getenv(k) != "" {
-			src = "env " + k
-			break
+	src := cfgSrc
+	if src == "" {
+		src = "env"
+		for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+			if os.Getenv(k) != "" {
+				src = "env " + k
+				break
+			}
 		}
 	}
 	return ProxyProbeResult{

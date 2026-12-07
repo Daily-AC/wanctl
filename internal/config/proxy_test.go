@@ -55,6 +55,9 @@ func TestProxySettingStoreAndPrecedence(t *testing.T) {
 	if v, src := ProxySetting(); v != "" || src != "" {
 		t.Fatalf("unset ProxySetting() = (%q, %q), want empty", v, src)
 	}
+	if v, src := Setting("proxy"); v != "" || src != "" {
+		t.Fatalf("unset Setting(\"proxy\") = (%q, %q), want empty", v, src)
+	}
 	if got := Proxy(); got != "" {
 		t.Fatalf("unset Proxy() = %q, want empty", got)
 	}
@@ -68,10 +71,16 @@ func TestProxySettingStoreAndPrecedence(t *testing.T) {
 	if v, src := ProxySetting(); v != "socks5h://127.0.0.1:1080" || src != "config file" {
 		t.Fatalf("file ProxySetting() = (%q, %q)", v, src)
 	}
+	if v, src := Setting("proxy"); v != "socks5h://127.0.0.1:1080" || src != "config file" {
+		t.Fatalf("file Setting(\"proxy\") = (%q, %q)", v, src)
+	}
 
 	t.Setenv("WANCTL_PROXY", "http://127.0.0.1:7890")
 	if v, src := ProxySetting(); v != "http://127.0.0.1:7890" || src != "env WANCTL_PROXY" {
 		t.Fatalf("env ProxySetting() = (%q, %q)", v, src)
+	}
+	if v, src := Setting("proxy"); v != "http://127.0.0.1:7890" || src != "env WANCTL_PROXY" {
+		t.Fatalf("env Setting(\"proxy\") = (%q, %q)", v, src)
 	}
 
 	t.Setenv("WANCTL_PROXY", "")

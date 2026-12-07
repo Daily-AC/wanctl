@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"sync"
@@ -16,6 +16,7 @@ import (
 	"wanctl/internal/admission"
 	"wanctl/internal/config"
 	"wanctl/internal/eventlog"
+	"wanctl/internal/httpconn"
 	"wanctl/internal/limits"
 	"wanctl/internal/metrics"
 	"wanctl/internal/relayhttp"
@@ -75,17 +76,7 @@ func (c *Client) telemetryPath() string {
 }
 
 func (c *Client) proxyUsedForRelay() bool {
-	origin, err := config.RelayHTTPOrigin(c.relayURL)
-	if err != nil {
-		return false
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	req := &http.Request{URL: u}
-	pu, err := http.ProxyFromEnvironment(req)
-	return err == nil && pu != nil
+	return config.ProxyActiveFor(c.relayURL)
 }
 
 func (c *Client) recordMetricEvent(ev metrics.Event) {
@@ -129,15 +120,38 @@ func (c *Client) RecordTransfer(ev metrics.TransferEvent) {
 	})
 }
 
-func (c *Client) recordTransfer(ctx context.Context, dir string, bytesRaw, bytesWire int64, compressed bool, duration time.Duration) {
-	c.RecordTransfer(metrics.TransferEvent{
+type netConnUnwrapper interface {
+	NetConn() net.Conn
+}
+
+func applyConnTransferStats(conn any, dir string, ev *metrics.TransferEvent) {
+	if conn == nil || ev == nil {
+		return
+	}
+	var nc net.Conn
+	if u, ok := conn.(netConnUnwrapper); ok {
+		nc = u.NetConn()
+	} else if c, ok := conn.(net.Conn); ok {
+		nc = c
+	}
+	if nc == nil {
+		return
+	}
+	nc = unwrapTimedConn(nc)
+	httpconn.TakeTransferStatsForDir(nc, dir).ApplyTo(ev)
+}
+
+func (c *Client) recordTransfer(ctx context.Context, conn any, dir string, bytesRaw, bytesWire int64, compressed bool, duration time.Duration) {
+	ev := metrics.TransferEvent{
 		Dir:        dir,
 		Path:       c.telemetryPath(),
 		BytesRaw:   bytesRaw,
 		BytesWire:  bytesWire,
 		Compressed: compressed,
 		DurationMS: duration.Milliseconds(),
-	})
+	}
+	applyConnTransferStats(conn, dir, &ev)
+	c.RecordTransfer(ev)
 	c.FlushTelemetryBestEffort(ctx)
 }
 
