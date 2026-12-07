@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +96,12 @@ type lanAttemptResult struct {
 	conn   *tls.Conn
 	timing dialTiming
 	reason string
+}
+
+func isLANDialTimeout(dialCtx context.Context, err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(dialCtx.Err(), context.DeadlineExceeded)
 }
 
 func mapRelayLANReason(reason string) string {
@@ -191,7 +198,11 @@ func (c *Client) tryLANDirect(ctx context.Context, dialURL, canonical string, pi
 			tlsMS := time.Since(tlsStart).Milliseconds()
 			if err != nil {
 				_ = raw.Close()
-				ch <- candOutcome{reason: metrics.LANFallbackHandshakeErr}
+				why := metrics.LANFallbackHandshakeErr
+				if isLANDialTimeout(dialCtx, err) {
+					why = metrics.LANFallbackTimeout200ms
+				}
+				ch <- candOutcome{reason: why}
 				return
 			}
 			if dr.FirstSeen || dr.PeerFP != pinned.Fingerprint {
@@ -212,7 +223,7 @@ func (c *Client) tryLANDirect(ctx context.Context, dialURL, canonical string, pi
 				stopClose()
 				_ = dr.Conn.Close()
 				why := metrics.LANFallbackTicketRejected
-				if errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+				if isLANDialTimeout(dialCtx, err) {
 					why = metrics.LANFallbackTimeout200ms
 				}
 				ch <- candOutcome{reason: why}
@@ -223,7 +234,7 @@ func (c *Client) tryLANDirect(ctx context.Context, dialURL, canonical string, pi
 				stopClose()
 				_ = dr.Conn.Close()
 				why := metrics.LANFallbackTicketRejected
-				if errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+				if err != nil && isLANDialTimeout(dialCtx, err) {
 					why = metrics.LANFallbackTimeout200ms
 				}
 				ch <- candOutcome{reason: why}

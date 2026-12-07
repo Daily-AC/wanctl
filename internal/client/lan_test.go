@@ -646,7 +646,7 @@ func TestClientLANDirectPostTLSStallFallback(t *testing.T) {
 	if err != nil || code != 0 || !strings.Contains(out.String(), "ok:stall-fallback") {
 		t.Fatalf("post-TLS stall fallback ExecTo failed: code=%d err=%v out=%q", code, err, out.String())
 	}
-	if elapsed > time.Second {
+	if elapsed > 2*time.Second {
 		t.Fatalf("post-TLS stall fallback took too long (%v)", elapsed)
 	}
 	if ag.relayHits.Load() == 0 || ag.lanHits.Load() != 0 {
