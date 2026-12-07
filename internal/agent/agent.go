@@ -33,6 +33,7 @@ import (
 	"wanctl/internal/elevate"
 	"wanctl/internal/eventlog"
 	"wanctl/internal/httpconn"
+	"wanctl/internal/metrics"
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
 	"wanctl/internal/relayhttp"
@@ -66,22 +67,26 @@ type Options struct {
 
 // Agent is a running controlled node.
 type Agent struct {
-	desktop         desktop.Service
-	deviceID        string
-	id              *transport.Identity
-	known           *transport.Store
-	portalAdmins    *config.PortalAdmins
-	opts            Options
-	engine          *policy.Engine
-	console         *console.Service
-	log             *eventlog.Logger
-	inst            string
-	apprMu          sync.Mutex
-	appr            policy.Approver
-	notifyMu        sync.RWMutex
-	notifyPolicy    agentNotifyPolicy
-	notifyClient    *http.Client
-	httpPollBackoff time.Duration // optional retry backoff override for tests; <=0 uses 2s
+	desktop                    desktop.Service
+	deviceID                   string
+	id                         *transport.Identity
+	known                      *transport.Store
+	portalAdmins               *config.PortalAdmins
+	opts                       Options
+	engine                     *policy.Engine
+	console                    *console.Service
+	log                        *eventlog.Logger
+	inst                       string
+	apprMu                     sync.Mutex
+	appr                       policy.Approver
+	notifyMu                   sync.RWMutex
+	notifyPolicy               agentNotifyPolicy
+	notifyClient               *http.Client
+	httpPollBackoff            time.Duration // optional retry backoff override for tests; <=0 uses 2s
+	metricsStore               *eventlog.MetricsStore
+	telemetryHTTP              *http.Client
+	telemetrySyncInterval      time.Duration
+	telemetryHeartbeatInterval time.Duration
 
 	openCUStart    desktop.OpenCUStart // Android APK launcher; nil uses the Windows helper
 	openCUVersion  *installedVersionCache
@@ -384,6 +389,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancel()
 
 	a.openCUVersion.start(a.shutdown())
+	a.recordStartupMetric()
+	a.spawn(func() { a.runTelemetryLoop(ctx) })
 	a.spawn(func() { a.runNotifyPolicy(ctx) })
 	a.spawn(func() { a.watchADBLink(ctx) })
 	if a.phone != nil {
@@ -396,7 +403,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	nc, resp, err := wsconn.Dial(ctx, ctrlURL, admission.Header(a.opts.Token))
 	if err != nil {
 		if resp != nil && resp.StatusCode == 401 {
+			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "401"})
 			return fmt.Errorf("relay rejected token (401)")
+		}
+		if ctx.Err() == nil {
+			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: classifyReconnectReason(err)})
 		}
 		return fmt.Errorf("connect relay: %w", err)
 	}
@@ -441,6 +452,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return nil
 			default:
+				a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: classifyReconnectReason(err)})
 				return fmt.Errorf("control channel closed: %w", err)
 			}
 		}
@@ -492,22 +504,62 @@ func (a *Agent) handleSession(ctx context.Context, nc net.Conn, auth sessionauth
 		defer cancel()
 		defer wsconn.CloseOnCancel(ctx, nc)()
 	}
+	path := a.telemetryPath()
+	tlsStart := time.Now()
 	conn, fp, err := transport.ServerHandshake(ctx, nc, a.id)
+	tlsMS := time.Since(tlsStart).Milliseconds()
 	if err != nil {
+		stage, code := metrics.ClassifyError(err)
+		if stage == metrics.ErrStageNone {
+			stage = metrics.ErrStageTLS
+		}
+		a.recordAgentSession(metrics.SessionEvent{
+			Path:     path,
+			TLSMS:    tlsMS,
+			ErrStage: stage,
+			ErrCode:  code,
+		})
 		return
 	}
 	defer conn.Close()
 	defer wsconn.CloseOnCancel(ctx, conn)()
 
+	fbStart := time.Now()
 	hello, err := protocol.ReadMessage(conn)
+	fbMS := time.Since(fbStart).Milliseconds()
 	if err != nil {
+		stage, code := metrics.ClassifyError(err)
+		if stage == metrics.ErrStageNone {
+			stage = metrics.ErrStageHello
+		}
+		a.recordAgentSession(metrics.SessionEvent{
+			Path:        path,
+			TLSMS:       tlsMS,
+			FirstByteMS: fbMS,
+			ErrStage:    stage,
+			ErrCode:     code,
+		})
 		return
 	}
 	if hello.Kind != protocol.KindHello && hello.Kind != protocol.KindConsoleHello && hello.Kind != protocol.KindWorkspaceHello {
+		a.recordAgentSession(metrics.SessionEvent{
+			Path:        path,
+			TLSMS:       tlsMS,
+			FirstByteMS: fbMS,
+			ErrStage:    metrics.ErrStageHello,
+			ErrCode:     "rejected",
+		})
 		return
 	}
 	hello.Name, hello.Label = peerText(hello.Name), peerText(hello.Label)
 	refuseReason := func(decision, reason string) {
+		a.recordAgentSession(metrics.SessionEvent{
+			Path:        path,
+			TLSMS:       tlsMS,
+			FirstByteMS: fbMS,
+			ErrStage:    metrics.ErrStageHello,
+			ErrCode:     "rejected",
+		})
 		a.refuse(conn, fp, hello.Name, decision, protocol.Message{Kind: protocol.KindReject, Reason: reason}, audit)
 	}
 	if !auth.ValidFor(a.DeviceID()) {
@@ -556,6 +608,11 @@ func (a *Agent) handleSession(ctx context.Context, nc net.Conn, auth sessionauth
 		}
 	}
 	protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindOK, Name: a.opts.Name, WorkspaceReuse: hello.Kind == protocol.KindWorkspaceHello})
+	a.recordAgentSession(metrics.SessionEvent{
+		Path:        path,
+		TLSMS:       tlsMS,
+		FirstByteMS: fbMS,
+	})
 	a.logSessionEvent(audit, eventlog.Event{Type: "connect", PeerFP: fp, PeerName: hello.Name, Decision: "accepted"})
 	if hello.Kind == protocol.KindConsoleHello {
 		a.serveConsole(ctx, conn)
@@ -1008,6 +1065,8 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		backoff = 2 * time.Second
 	}
 	failures := 0
+	var offlineSince time.Time
+	var lastErrReason string
 	report := func(format string, args ...any) {
 		if failures == 1 || failures%30 == 0 {
 			fmt.Fprintf(os.Stderr, "wanctl: "+format+" (%d consecutive)\n", append(args, failures)...)
@@ -1029,6 +1088,10 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 				a.deregisterHTTP(base)
 				return nil
 			}
+			if failures == 0 {
+				offlineSince = time.Now()
+				lastErrReason = classifyReconnectReason(err)
+			}
 			failures++
 			report("relay poll failed: %v", err)
 			sleepCtx(ctx, backoff)
@@ -1036,14 +1099,20 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			resp.Body.Close()
+			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "401"})
 			return fmt.Errorf("relay rejected token (401)")
 		}
 		if resp.StatusCode == http.StatusConflict {
 			resp.Body.Close()
+			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "409"})
 			return fmt.Errorf("another wanctl agent instance registered this device name; this instance is standing down")
 		}
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			resp.Body.Close()
+			if failures == 0 {
+				offlineSince = time.Now()
+				lastErrReason = fmt.Sprintf("http_%d", resp.StatusCode)
+			}
 			failures++
 			report("relay poll returned %s", resp.Status)
 			sleepCtx(ctx, backoff)
@@ -1051,7 +1120,17 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		}
 		if failures > 0 {
 			fmt.Fprintf(os.Stderr, "wanctl: relay poll recovered after %d consecutive failures\n", failures)
+			offlineMS := time.Since(offlineSince).Milliseconds()
+			if lastErrReason == "" {
+				lastErrReason = "unknown"
+			}
+			a.RecordLifecycle(metrics.LifecycleEvent{
+				ReconnectReason:   lastErrReason,
+				OfflineDurationMS: offlineMS,
+			})
 			failures = 0
+			offlineSince = time.Time{}
+			lastErrReason = ""
 		}
 		var msg sessionauth.Open
 		json.NewDecoder(resp.Body).Decode(&msg)
@@ -1418,4 +1497,14 @@ func (a *Agent) DeviceID() string {
 		return a.deviceID
 	}
 	return a.opts.Name
+}
+
+// InstalledVersion returns the agent's current or newly installed release version.
+func (a *Agent) InstalledVersion() string {
+	a.installMu.Lock()
+	defer a.installMu.Unlock()
+	if a.installVersion != "" {
+		return a.installVersion
+	}
+	return a.opts.Version
 }
