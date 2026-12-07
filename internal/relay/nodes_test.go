@@ -804,3 +804,113 @@ func TestNodeURLSecurityAndOriginValidation(t *testing.T) {
 		t.Fatalf("expected 200 OK for loopback http://127.0.0.1:18080, got %d", resp.StatusCode)
 	}
 }
+
+func TestSatelliteStaleHeartbeatAfterMoveToPrimaryIsRejectedAndEvicted(t *testing.T) {
+	const adminSecret = "secret-secret-secret-secret-32bytes"
+	admin := newFakeNodeAdmin()
+	ts := &fakeNodeTokenStore{tokens: map[string]string{"tok-alice": "alice"}, admin: admin}
+	primary := New(ts)
+	primary.SetAdmin(admin)
+	primary.SetAdminSecret(adminSecret)
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+	primary.SetNodeInfo("tchk", "hk", primarySrv.URL)
+
+	satA := New(upstream.New(primarySrv.URL, adminSecret))
+	satA.SetAdminSecret(adminSecret)
+	satA.SetUpstreamRelay(primarySrv.URL, adminSecret)
+	satASrv := httptest.NewServer(satA.Handler())
+	defer satASrv.Close()
+	satA.SetNodeInfo("sat-a", "cn", satASrv.URL)
+	satA.StartSatellite()
+	defer satA.StopSatellite()
+
+	resolveNode := func() protocol.NodeResolveResponse {
+		req, _ := http.NewRequest(http.MethodGet, primarySrv.URL+"/resolve?target=alice/work", nil)
+		req.Header.Set("Authorization", "Bearer tok-alice")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("/resolve err: %v", err)
+		}
+		defer resp.Body.Close()
+		var out protocol.NodeResolveResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	// Agent connects on sat-a and drops TCP without /h/deregister.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		req, _ := http.NewRequestWithContext(ctxA, http.MethodGet, satASrv.URL+"/h/poll?device=work&name=work&inst=inst-a", nil)
+		req.Header.Set("Authorization", "Bearer tok-alice")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if resolveNode().NodeID == "sat-a" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := resolveNode(); got.NodeID != "sat-a" {
+		t.Fatalf("expected sat-a initially, got %+v", got)
+	}
+	cancelA()
+	<-doneA
+
+	// Agent moves to primary.
+	ctxP, cancelP := context.WithCancel(context.Background())
+	doneP := make(chan struct{})
+	go func() {
+		defer close(doneP)
+		req, _ := http.NewRequestWithContext(ctxP, http.MethodGet, primarySrv.URL+"/h/poll?device=work&name=work&inst=inst-p", nil)
+		req.Header.Set("Authorization", "Bearer tok-alice")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if primary.deviceLiveLocal("alice", "work") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !primary.deviceLiveLocal("alice", "work") {
+		t.Fatal("primary did not become locally live for alice/work")
+	}
+
+	// sat-a fires delayed heartbeat sync -> primary must NOT resurrect satPresence and must return Replaced=true so sat-a evicts.
+	satA.syncAllPresenceToUpstream()
+	if satA.deviceLiveLocal("alice", "work") {
+		t.Fatal("sat-a did not evict stale local hagent when agent moved to primary")
+	}
+	primary.nodesMu.Lock()
+	_, resurrected := primary.satPresence["alice/work"]
+	primary.nodesMu.Unlock()
+	if resurrected {
+		t.Fatal("primary resurrected ghost satPresence entry from stale sat-a heartbeat")
+	}
+
+	// Agent deregisters from primary cleanly.
+	cancelP()
+	<-doneP
+	deregReq, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/h/deregister?device=work&inst=inst-p", nil)
+	deregReq.Header.Set("Authorization", "Bearer tok-alice")
+	deregResp, err := http.DefaultClient.Do(deregReq)
+	if err != nil {
+		t.Fatalf("/h/deregister err: %v", err)
+	}
+	deregResp.Body.Close()
+
+	if primary.deviceLive("alice", "work") {
+		t.Fatal("primary.deviceLive is still true after deregister (ghost sat-a presence)")
+	}
+	if satA.deviceLiveLocal("alice", "work") {
+		t.Fatal("satA.deviceLiveLocal still true")
+	}
+}

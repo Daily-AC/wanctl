@@ -387,6 +387,11 @@ func (r *Relay) adminNodesPresence(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if r.deviceLiveLocal(ev.Namespace, ev.DeviceID) && ev.Heartbeat {
+		writeJSON(w, protocol.NodePresenceResponse{Replaced: true})
+		return
+	}
+
 	r.nodesMu.Lock()
 	r.pruneExpiredSatellitePresenceLocked(now)
 	cur := r.satPresence[key]
