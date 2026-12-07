@@ -25,6 +25,8 @@ const (
 	// RelayMCPBodyBytes bounds one JSON-RPC request to the relay-hosted MCP
 	// endpoint: wanctl_push_blob carries up to 8 MiB of base64.
 	RelayMCPBodyBytes int64 = 16 << 20 // 16 MiB
+	// RelayMetricsBodyBytes bounds one /metrics/ingest batch (up to 200 events).
+	RelayMetricsBodyBytes int64 = 256 << 10 // 256 KiB
 
 	HTTPReadHeaderTimeout = 10 * time.Second
 	HTTPReadTimeout       = 30 * time.Second
