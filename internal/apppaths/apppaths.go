@@ -10,11 +10,19 @@ import (
 	"strings"
 )
 
-// ConfigDir returns the per-user directory where wanctl stores its identity,
-// config, rules, and logs, creating it if needed. WANCTL_CONFIG_DIR overrides
-// the location (used for test isolation and for running multiple roles on one
-// machine).
+// ConfigDir returns the active profile's per-user directory where wanctl stores
+// its identity, config, rules, and logs, creating it if needed.
+// For the default profile this is BaseDir(); for named profiles it is
+// <BaseDir>/profiles/<name>.
 func ConfigDir() (string, error) {
+	return activeConfigDir()
+}
+
+// BaseDir returns the root per-user configuration directory (ignoring profile
+// subdirectories), creating it if needed. WANCTL_CONFIG_DIR overrides the
+// location (used for test isolation and for running multiple roles on one
+// machine).
+func BaseDir() (string, error) {
 	if override := os.Getenv("WANCTL_CONFIG_DIR"); override != "" {
 		if err := os.MkdirAll(override, 0o700); err != nil {
 			return "", err

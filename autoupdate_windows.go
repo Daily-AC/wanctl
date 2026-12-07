@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"wanctl/internal/apppaths"
 	"wanctl/internal/config"
 )
 
@@ -26,6 +27,9 @@ func restartAgentForUpdate(self string, osArgs []string, lock *config.AgentLock)
 	_ = config.RemovePID()
 
 	cmd := selfCommand(self, append([]string{"agent"}, successorArgs(osArgs)...)...)
+	if prof, _, perr := apppaths.ActiveProfile(); perr == nil && prof != "" {
+		cmd.Env = withEnvVar(os.Environ(), apppaths.EnvProfile, prof)
+	}
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.SysProcAttr = detachSysProcAttr()

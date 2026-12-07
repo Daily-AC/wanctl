@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"wanctl/internal/apppaths"
 	"wanctl/internal/config"
 	"wanctl/internal/relayhttp"
 	wanrelease "wanctl/internal/release"
@@ -431,8 +432,25 @@ func awaitManagedRestart(oldPID int, alive func(int) bool, currentPID func() int
 	return managedRestartStopped
 }
 
+func managedRestartCommand(self string, pid int, prof string) *exec.Cmd {
+	args := []string{"__restart-managed"}
+	if prof != "" {
+		args = append(args, "--profile", prof)
+	}
+	args = append(args, strconv.Itoa(pid))
+	cmd := selfCommand(self, args...)
+	if prof != "" {
+		cmd.Env = withEnvVar(os.Environ(), apppaths.EnvProfile, prof)
+	}
+	return cmd
+}
+
 func scheduleManagedRestart(self string, pid int) error {
-	cmd := exec.Command(self, "__restart-managed", strconv.Itoa(pid))
+	prof, _, err := apppaths.ActiveProfile()
+	if err != nil {
+		return err
+	}
+	cmd := managedRestartCommand(self, pid, prof)
 	cmd.SysProcAttr = detachSysProcAttr()
 	if err := cmd.Start(); err != nil {
 		return err

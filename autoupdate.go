@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -174,9 +175,39 @@ func (u *autoUpdater) installLatest(ctx context.Context) (string, error) {
 func (u *autoUpdater) updated() bool      { return u.handedOver.Load() }
 func (u *autoUpdater) binaryPath() string { return u.probe.self }
 
-// successorArgs strips program name and subcommand for Windows respawn, which supplies "agent" itself.
+// successorArgs strips program name and the "agent" subcommand for Windows
+// respawn, preserving any flags (such as --profile) placed before or after "agent".
 func successorArgs(osArgs []string) []string {
 	if len(osArgs) < 2 {
+		return nil
+	}
+	var pre []string
+	for i := 1; i < len(osArgs); i++ {
+		arg := osArgs[i]
+		if arg == "--profile" || arg == "-profile" {
+			pre = append(pre, arg)
+			if i+1 < len(osArgs) {
+				pre = append(pre, osArgs[i+1])
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--profile=") || strings.HasPrefix(arg, "-profile=") {
+			pre = append(pre, arg)
+			continue
+		}
+		if arg == "agent" {
+			out := make([]string, 0, len(pre)+len(osArgs[i+1:]))
+			out = append(out, pre...)
+			out = append(out, osArgs[i+1:]...)
+			if len(out) == 0 {
+				return nil
+			}
+			return out
+		}
+		pre = append(pre, arg)
+	}
+	if len(osArgs) == 2 {
 		return nil
 	}
 	return osArgs[2:]
