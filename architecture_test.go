@@ -72,6 +72,7 @@ var archPackageLayers = map[string]int{
 	"internal/relay/docstore": 1,
 	"internal/relay/migrate":  1,
 	"internal/relay/upstream": 1,
+	"internal/relayprobe":     1,
 	"internal/server":         1,
 	"internal/transport":      1,
 	"internal/wsconn":         1,

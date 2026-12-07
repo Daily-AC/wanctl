@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -27,6 +28,7 @@ import (
 	"wanctl/internal/metrics"
 	"wanctl/internal/protocol"
 	"wanctl/internal/relayhttp"
+	"wanctl/internal/relayprobe"
 	"wanctl/internal/transport"
 	"wanctl/internal/wsconn"
 )
@@ -83,6 +85,14 @@ type Client struct {
 	version            string
 	recordLocalMetrics bool
 	metricsStore       *eventlog.MetricsStore
+
+	nodeMu           sync.Mutex
+	nodeRouting      bool
+	relayNodePin     string
+	prober           *relayprobe.Prober
+	selectedNodeID   string
+	selectedRelayURL string
+	lastNetSig       string
 }
 
 // SetLabel overrides the controller's self-description (who/why), shown to the
@@ -123,6 +133,7 @@ func New() (*Client, error) {
 	c := NewWith(id, known, relayURL, token, tr)
 	c.label = config.EnvOr("WANCTL_LABEL", config.StoredLabel())
 	c.recordLocalMetrics = true
+	c.EnableNodeRouting(config.RelayNode())
 	return c, nil
 }
 
@@ -233,7 +244,15 @@ type peerInfo struct {
 }
 
 func (c *Client) relayGet(ctx context.Context, path string) (*http.Response, error) {
-	base, err := config.RelayHTTPOrigin(c.relayURL)
+	relayURL, err := c.activeRelayURL(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.relayGetAt(ctx, relayURL, path)
+}
+
+func (c *Client) relayGetAt(ctx context.Context, relayURL, path string) (*http.Response, error) {
+	base, err := config.RelayHTTPOrigin(relayURL)
 	if err != nil {
 		return nil, err
 	}
@@ -344,72 +363,108 @@ func (c *Client) migrateLegacyPin(canonical, legacyTarget string) error {
 
 // resolve canonicalizes targets before pinning; only a 404 falls back to peers-based resolution.
 func (c *Client) resolve(ctx context.Context, target string) (string, error) {
-	raw := strings.TrimSpace(target)
-	if c.pool != nil {
-		if entry, ok := c.pool.getResolved(c.resolveKey(raw)); ok {
-			if err := c.migrateLegacyPin(entry.target, entry.legacyTarget); err != nil {
-				return "", err
-			}
-			return entry.target, nil
-		}
-	}
-	canonical, legacyTarget, err := c.resolveUncached(ctx, raw)
+	res, err := c.resolveInfo(ctx, target)
 	if err != nil {
 		return "", err
 	}
+	return res.target, nil
+}
+
+func (c *Client) resolveInfo(ctx context.Context, target string) (resolvedTarget, error) {
+	raw := strings.TrimSpace(target)
+	baseRelay, err := c.activeRelayURL(ctx)
+	if err != nil {
+		return resolvedTarget{}, err
+	}
 	if c.pool != nil {
-		c.pool.putResolved(c.resolveKey(raw), canonical, legacyTarget)
-		if canonical != raw {
-			c.pool.putResolved(c.resolveKey(canonical), canonical, "")
+		if entry, ok := c.pool.getResolved(c.resolveKeyFor(baseRelay, raw)); ok {
+			if err := c.migrateLegacyPin(entry.target, entry.legacyTarget); err != nil {
+				return resolvedTarget{}, err
+			}
+			return resolvedTarget{
+				target:       entry.target,
+				legacyTarget: entry.legacyTarget,
+				nodeID:       entry.nodeID,
+				nodeURL:      entry.nodeURL,
+			}, nil
 		}
 	}
-	return canonical, nil
+	res, err := c.resolveUncachedAt(ctx, baseRelay, raw)
+	if err != nil {
+		return resolvedTarget{}, err
+	}
+	if c.pool != nil {
+		c.pool.putResolved(c.resolveKeyFor(baseRelay, raw), res)
+		if res.target != raw {
+			c.pool.putResolved(c.resolveKeyFor(baseRelay, res.target), resolvedTarget{
+				target:  res.target,
+				nodeID:  res.nodeID,
+				nodeURL: res.nodeURL,
+			})
+		}
+	}
+	return res, nil
 }
 
 func (c *Client) resolveUncached(ctx context.Context, target string) (canonical, legacyTarget string, err error) {
+	baseRelay, err := c.activeRelayURL(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	res, err := c.resolveUncachedAt(ctx, baseRelay, target)
+	if err != nil {
+		return "", "", err
+	}
+	return res.target, res.legacyTarget, nil
+}
+
+func (c *Client) resolveUncachedAt(ctx context.Context, baseRelay, target string) (resolvedTarget, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
+		var err error
 		if target, err = c.resolveLegacy(ctx, target); err != nil {
-			return "", "", err
+			return resolvedTarget{}, err
 		}
 	}
 	if strings.Contains(target, "/") {
 		if _, _, ok := splitOwnerDevice(target); !ok {
-			return "", "", fmt.Errorf("invalid target %q: expected owner/device", target)
+			return resolvedTarget{}, fmt.Errorf("invalid target %q: expected owner/device", target)
 		}
 	}
-	resp, err := c.relayGet(ctx, "/resolve?"+url.Values{"target": {target}}.Encode())
+	resp, err := c.relayGetAt(ctx, baseRelay, "/resolve?"+url.Values{"target": {target}}.Encode())
 	if err != nil {
-		return "", "", err
+		return resolvedTarget{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		resolved, err := c.resolveLegacy(ctx, target)
-		return resolved, "", err
+		return resolvedTarget{target: resolved}, err
 	}
 	if resp.StatusCode != 200 {
 		if c.pool != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			c.pool.invalidateScope(c.peerKey())
+			c.pool.invalidateScope(c.peerKeyFor(baseRelay))
 		}
 		if detail := relayExplanation(resp); detail != "" {
-			return "", "", fmt.Errorf("%s", detail)
+			return resolvedTarget{}, fmt.Errorf("%s", detail)
 		}
-		return "", "", fmt.Errorf("cannot resolve device (%d); for duplicate names use a device ID", resp.StatusCode)
+		return resolvedTarget{}, fmt.Errorf("cannot resolve device (%d); for duplicate names use a device ID", resp.StatusCode)
 	}
-	var out struct {
-		Target       string `json:"target"`
-		LegacyTarget string `json:"legacy_target"`
-	}
+	var out protocol.NodeResolveResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", "", err
+		return resolvedTarget{}, err
 	}
 	if _, _, ok := splitOwnerDevice(out.Target); !ok {
-		return "", "", fmt.Errorf("relay returned invalid device target")
+		return resolvedTarget{}, fmt.Errorf("relay returned invalid device target")
 	}
 	if err := c.migrateLegacyPin(out.Target, out.LegacyTarget); err != nil {
-		return "", "", err
+		return resolvedTarget{}, err
 	}
-	return out.Target, out.LegacyTarget, nil
+	return resolvedTarget{
+		target:       out.Target,
+		legacyTarget: out.LegacyTarget,
+		nodeID:       out.NodeID,
+		nodeURL:      normalizeNodeURL(out.NodeURL),
+	}, nil
 }
 
 // canonicalDevice maps an alias back to the device's real name (exact name wins).
@@ -464,11 +519,12 @@ func (c *Client) connectKind(ctx context.Context, target, helloKind string) (*tl
 }
 
 type dialTiming struct {
-	dialMS    int64
-	resolveMS int64
-	tlsMS     int64
-	proxyUsed bool
-	path      string
+	dialMS       int64
+	resolveMS    int64
+	tlsMS        int64
+	proxyUsed    bool
+	path         string
+	dialRelayURL string
 }
 
 type timedConn struct {
@@ -506,8 +562,17 @@ func classifySessionError(defaultStage string, err error) (string, string) {
 }
 
 func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, string, error) {
+	nc, canonical, _, err := c.dialTargetWithRelay(ctx, target)
+	return nc, canonical, err
+}
+
+func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Conn, string, string, error) {
 	raw := strings.TrimSpace(target)
-	proxyUsed := c.relayProxyUsed()
+	baseRelay, err := c.activeRelayURL(ctx)
+	if err != nil {
+		return nil, "", "", err
+	}
+	proxyUsed := config.ProxyActiveFor(baseRelay)
 	path := c.telemetryPath()
 	recordDialFail := func(dialStart time.Time, resolveMS int64, err error) {
 		stage, code := classifySessionError(metrics.ErrStageDial, err)
@@ -522,57 +587,62 @@ func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, strin
 		})
 	}
 	if c.pool != nil {
-		if entry, ok := c.pool.getResolved(c.resolveKey(raw)); ok {
+		if entry, ok := c.pool.getResolved(c.resolveKeyFor(baseRelay, raw)); ok {
 			if err := c.migrateLegacyPin(entry.target, entry.legacyTarget); err != nil {
-				return nil, "", err
+				return nil, "", "", err
 			}
+			dialURL := entry.dialRelay(baseRelay)
 			dialStart := time.Now()
-			nc, err := c.dial(ctx, entry.target)
-			if err == nil {
+			nc, derr := c.dialAt(ctx, dialURL, entry.target)
+			if derr == nil {
 				return &timedConn{
 					Conn: nc,
 					timing: dialTiming{
-						dialMS:    time.Since(dialStart).Milliseconds(),
-						proxyUsed: proxyUsed,
-						path:      path,
+						dialMS:       time.Since(dialStart).Milliseconds(),
+						proxyUsed:    config.ProxyActiveFor(dialURL),
+						path:         path,
+						dialRelayURL: dialURL,
 					},
-				}, entry.target, nil
+				}, entry.target, dialURL, nil
 			}
-			c.invalidateOnDialError(ctx, raw, entry.target, err)
-			if ctx.Err() != nil || isAuthDialError(err) || raw == entry.target {
-				recordDialFail(dialStart, 0, err)
-				return nil, "", err
+			c.invalidateOnDialError(ctx, raw, entry.target, derr)
+			if ctx.Err() != nil || isAuthDialError(derr) || (raw == entry.target && !isDeviceOfflineDialError(derr)) {
+				recordDialFail(dialStart, 0, derr)
+				return nil, "", "", derr
 			}
 		}
 	}
 	var (
 		nc        net.Conn
-		err       error
 		resolveMS int64
+		res       resolvedTarget
+		dialURL   = baseRelay
 	)
 	dialStart := time.Now()
 	if raw == "" {
 		resStart := time.Now()
-		if target, err = c.resolve(ctx, target); err != nil {
+		res, err = c.resolveInfo(ctx, target)
+		if err != nil {
 			recordDialFail(dialStart, time.Since(resStart).Milliseconds(), err)
-			return nil, "", err
+			return nil, "", "", err
 		}
 		resolveMS = time.Since(resStart).Milliseconds()
-		nc, err = c.dial(ctx, target)
+		dialURL = res.dialRelay(baseRelay)
+		nc, err = c.dialAt(ctx, dialURL, res.target)
 	} else {
 		// Dial and /resolve in parallel to save a round trip; handshake still enforces the resolved pin.
 		type resolved struct {
-			target    string
+			res       resolvedTarget
 			resolveMS int64
 			err       error
 		}
 		rc := make(chan resolved, 1)
 		go func() {
 			resStart := time.Now()
-			t, err := c.resolve(ctx, target)
-			rc <- resolved{t, time.Since(resStart).Milliseconds(), err}
+			r, err := c.resolveInfo(ctx, target)
+			rc <- resolved{r, time.Since(resStart).Milliseconds(), err}
 		}()
-		nc, err = c.dial(ctx, raw)
+		nc, err = c.dialAt(ctx, baseRelay, raw)
 		r := <-rc
 		resolveMS = r.resolveMS
 		if r.err != nil {
@@ -580,38 +650,59 @@ func (c *Client) dialTarget(ctx context.Context, target string) (net.Conn, strin
 				nc.Close()
 			}
 			recordDialFail(dialStart, resolveMS, r.err)
-			return nil, "", r.err
+			return nil, "", "", r.err
 		}
-		target = r.target
-		if err != nil && target != raw {
-			nc, err = c.dial(ctx, target)
+		res = r.res
+		dialURL = res.dialRelay(baseRelay)
+		crossNode := res.nodeURL != "" && !sameRelayOrigin(res.nodeURL, baseRelay)
+		if crossNode {
+			if nc != nil {
+				nc.Close()
+			}
+			nc, err = c.dialAt(ctx, dialURL, res.target)
+		} else if err != nil && res.target != raw {
+			nc, err = c.dialAt(ctx, dialURL, res.target)
 		}
 	}
+	target = res.target
 	if err != nil {
 		c.invalidateOnDialError(ctx, raw, target, err)
 		recordDialFail(dialStart, resolveMS, err)
-		return nil, "", err
+		return nil, "", "", err
 	}
 	return &timedConn{
 		Conn: nc,
 		timing: dialTiming{
-			dialMS:    time.Since(dialStart).Milliseconds(),
-			resolveMS: resolveMS,
-			proxyUsed: proxyUsed,
-			path:      path,
+			dialMS:       time.Since(dialStart).Milliseconds(),
+			resolveMS:    resolveMS,
+			proxyUsed:    config.ProxyActiveFor(dialURL),
+			path:         path,
+			dialRelayURL: dialURL,
 		},
-	}, target, nil
+	}, target, dialURL, nil
 }
 
 func (c *Client) dial(ctx context.Context, target string) (net.Conn, error) {
-	if c.transport == "http" {
-		return c.dialHTTP(ctx, target)
+	baseRelay, err := c.activeRelayURL(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return c.dialWS(ctx, target)
+	return c.dialAt(ctx, baseRelay, target)
 }
 
-func (c *Client) dialWS(ctx context.Context, target string) (net.Conn, error) {
-	dialURL := c.relayURL + "/dial?" + url.Values{"target": {target}}.Encode()
+func (c *Client) dialAt(ctx context.Context, relayURL, target string) (net.Conn, error) {
+	if c.transport == "http" {
+		return c.dialHTTPAt(ctx, relayURL, target)
+	}
+	return c.dialWSAt(ctx, relayURL, target)
+}
+
+func (c *Client) dialWSAt(ctx context.Context, relayURL, target string) (net.Conn, error) {
+	wsBase, err := wsRelayURL(relayURL)
+	if err != nil {
+		wsBase = strings.TrimRight(relayURL, "/")
+	}
+	dialURL := wsBase + "/dial?" + url.Values{"target": {target}}.Encode()
 	nc, resp, err := wsconn.Dial(ctx, dialURL, admission.Header(c.token))
 	if err != nil {
 		if resp != nil {
@@ -622,12 +713,12 @@ func (c *Client) dialWS(ctx context.Context, target string) (net.Conn, error) {
 	return nc, nil
 }
 
-func (c *Client) dialHTTP(ctx context.Context, target string) (net.Conn, error) {
-	base, err := config.RelayHTTPOrigin(c.relayURL)
+func (c *Client) dialHTTPAt(ctx context.Context, relayURL, target string) (net.Conn, error) {
+	base, err := config.RelayHTTPOrigin(relayURL)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.relayGet(ctx, "/h/dial?"+url.Values{"target": {target}}.Encode())
+	resp, err := c.relayGetAt(ctx, base, "/h/dial?"+url.Values{"target": {target}}.Encode())
 	if err != nil {
 		return nil, err
 	}

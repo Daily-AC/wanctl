@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"wanctl/internal/protocol"
 	"wanctl/internal/transport"
 )
 
@@ -22,6 +23,15 @@ func (r *Relay) registerDeviceID(ns, id, name, fp string) (bool, error) {
 	}
 	if store, ok := r.admin.(DeviceRegistrationStore); ok {
 		return store.RegisterDevice(ns, id, name, fp)
+	}
+	if r.upstreamStore != nil {
+		return r.upstreamStore.RegisterDevice(protocol.NodeRegisterDeviceRequest{
+			Namespace:   ns,
+			DeviceID:    id,
+			Device:      id,
+			Name:        name,
+			Fingerprint: fp,
+		})
 	}
 	return false, nil
 }
@@ -82,27 +92,10 @@ func (p *PGStore) RegisterDevice(ns, id, name, fp string) (bool, error) {
 }
 
 func (r *Relay) liveLabels(ns string) map[string]string {
-	labels := map[string]string{}
-	add := func(device, name string) {
-		if name == "" {
-			name = device
-		}
+	labels := r.satelliteLiveLabels(ns)
+	for device, name := range r.liveLabelsLocal(ns) {
 		labels[device] = name
 	}
-	r.mu.Lock()
-	for _, a := range r.agents {
-		if a.ns == ns {
-			add(a.device, a.name)
-		}
-	}
-	r.mu.Unlock()
-	r.hmu.Lock()
-	for _, a := range r.hagents {
-		if a.ns == ns && time.Since(a.lastSeen) <= httpAgentTTL {
-			add(a.device, a.name)
-		}
-	}
-	r.hmu.Unlock()
 	return labels
 }
 
@@ -134,30 +127,14 @@ func (r *Relay) handleResolve(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	key, auth, reason, ok := r.dialAccessAllowed(access, req.URL.Query().Get("target"))
-	if !ok {
-		if reason == "" {
-			reason = "device unavailable or ambiguous; use its device ID"
-		}
-		http.Error(w, reason, http.StatusConflict)
+	target := req.URL.Query().Get("target")
+	if r.handleSatelliteResolve(w, req, access, target) {
 		return
 	}
-	out := map[string]string{"target": key}
-	if r.admin != nil {
-		rows, err := r.admin.ListDevices(auth.OwnerNamespace)
-		if err != nil {
-			http.Error(w, "device lookup failed", http.StatusServiceUnavailable)
-			return
-		}
-		for _, row := range rows {
-			if row["name"] != auth.Device || row["owner"] != auth.OwnerNamespace {
-				continue
-			}
-			if legacy, _ := row["legacy_name"].(string); legacy != "" {
-				out["legacy_target"] = auth.OwnerNamespace + "/" + legacy
-			}
-			break
-		}
+	out, status, errMsg := r.resolveForAccess(access, target, req)
+	if status != http.StatusOK {
+		http.Error(w, errMsg, status)
+		return
 	}
 	writeJSON(w, out)
 }

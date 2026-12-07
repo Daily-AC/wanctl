@@ -23,6 +23,8 @@ import (
 	"wanctl/internal/httpstream"
 	"wanctl/internal/limits"
 	"wanctl/internal/notify"
+	"wanctl/internal/protocol"
+	"wanctl/internal/relay/upstream"
 	"wanctl/internal/serverlog"
 	"wanctl/internal/sessionauth"
 	"wanctl/internal/wsconn"
@@ -97,6 +99,17 @@ type Relay struct {
 	upstreamURL     string
 	upstreamSecret  string
 	upstreamClient  *http.Client
+	upstreamStore   *upstream.Store
+
+	nodesMu       sync.Mutex
+	nodeID        string
+	nodeRegion    string
+	nodePublicURL string
+	satellites    map[string]*satelliteNode
+	satPresence   map[string]*satellitePresence
+	satStartOnce  sync.Once
+	satStopOnce   sync.Once
+	satStop       chan struct{}
 
 	telemetrySweepOnce sync.Once
 	telemetryStopOnce  sync.Once
@@ -137,7 +150,7 @@ type Relay struct {
 
 // New constructs a Relay backed by the given TokenStore.
 func New(ts TokenStore) *Relay {
-	return &Relay{
+	r := &Relay{
 		ts:                 ts,
 		agents:             map[string]*agentConn{},
 		pending:            map[string]*pendingSession{},
@@ -150,7 +163,14 @@ func New(ts TokenStore) *Relay {
 		notifySend:         notify.NewSender(notify.Options{}),
 		clock:              httpstream.RealClock{},
 		telemetrySweepStop: make(chan struct{}),
+		satellites:         map[string]*satelliteNode{},
+		satPresence:        map[string]*satellitePresence{},
+		satStop:            make(chan struct{}),
 	}
+	if us := extractUpstreamStore(ts); us != nil {
+		r.SetUpstreamStore(us)
+	}
+	return r
 }
 
 // SetClock injects a deterministic clock seam for simulation/tests (nil restores real clock).
@@ -185,6 +205,8 @@ func (r *Relay) newSideQueue() *sideQueue {
 func (r *Relay) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/resolve", r.handleResolve)
+	mux.HandleFunc("/nodes", r.handleNodes)
+	mux.HandleFunc("/h/nodes", r.handleNodes)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	mux.HandleFunc("/agent", r.handleAgent)
 	mux.HandleFunc("/agent/notify-policy", r.handleAgentNotifyPolicy)
@@ -389,6 +411,9 @@ func (r *Relay) dialAllowedReason(callerNS, target string) (targetKey string, au
 			device = resolved
 		case own && bare:
 			peer, why, found := r.resolveShared(callerNS, device)
+			if !found && r.admin == nil && r.upstreamStore != nil {
+				peer, why, found = r.resolveUpstreamShared(callerNS, device)
+			}
 			if !found {
 				return "", auth, why, false
 			}
@@ -479,15 +504,15 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	} else {
-		if err := r.allowLegacyRegistration(ns, reg.Device); err != nil {
-			failReg(err.Error())
-			return
-		}
 		if reg.Name != "" && !validDeviceName(reg.Name) {
 			failReg("invalid device name")
 			return
 		}
-		created = r.recordDeviceRegistration(ns, reg.Device, reg.Fingerprint)
+		created, err = r.recordLegacyDeviceRegistration(ns, reg.Device, reg.Fingerprint, reg.Name)
+		if err != nil {
+			failReg(err.Error())
+			return
+		}
 	}
 	kickVersions := r.queueDeviceVersions(ns, reg.Device, reg.Inst, jsonVersion(reg.WanctlVersion), jsonVersion(reg.OpenCUVersion), reg.WanctlVersion != nil || reg.OpenCUVersion != nil)
 	key := ns + "/" + reg.Device
@@ -496,6 +521,7 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	r.agents[key] = ac
 	r.mu.Unlock()
+	r.clearSatellitePresence(ns, reg.Device)
 	if !r.accountsEnabled(ns) {
 		r.mu.Lock()
 		if r.agents[key] == ac {
@@ -509,6 +535,19 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	}
 	r.registrationMu.Unlock()
 	kickVersions()
+	r.reportSatellitePresence(protocol.NodePresenceEvent{
+		Inst:          reg.Inst,
+		Namespace:     ns,
+		DeviceID:      reg.Device,
+		DisplayName:   reg.Name,
+		FP:            reg.Fingerprint,
+		Online:        true,
+		Transport:     "ws",
+		Delegation:    ac.delegation,
+		ScopedExec:    ac.scopedExec,
+		WanctlVersion: jsonVersion(reg.WanctlVersion),
+		OpenCUVersion: jsonVersion(reg.OpenCUVersion),
+	})
 	if !wasLive {
 		r.emitDeviceEvent(ns, reg.Device, onlineEvent(reg.Device))
 	}
@@ -525,6 +564,15 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 		r.mu.Unlock()
 		if removed {
 			r.pruneDeviceVersions(ns, reg.Device)
+		}
+		if removed && !r.deviceLiveLocal(ns, reg.Device) {
+			r.reportSatellitePresence(protocol.NodePresenceEvent{
+				Inst:      reg.Inst,
+				Namespace: ns,
+				DeviceID:  reg.Device,
+				Online:    false,
+				Transport: "ws",
+			})
 		}
 		if removed && !r.deviceLive(ns, reg.Device) {
 			r.emitDeviceEvent(ns, reg.Device, offlineEvent(reg.Device))
@@ -666,7 +714,7 @@ func (r *Relay) handlePeers(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	writeJSON(w, r.accessPeers(access))
+	writeJSON(w, r.accessPeersWithUpstream(access))
 }
 
 func pipe(a, b io.ReadWriteCloser) {

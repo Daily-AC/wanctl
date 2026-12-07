@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -37,6 +38,7 @@ import (
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
 	"wanctl/internal/relayhttp"
+	"wanctl/internal/relayprobe"
 	"wanctl/internal/server"
 	"wanctl/internal/sessionauth"
 	"wanctl/internal/termsafe"
@@ -54,6 +56,7 @@ type Options struct {
 	Shell     string
 	AutoYes   bool
 	Transport string      // "ws" (default) or "http" (proxy-agnostic)
+	RelayNode string      // "auto" (default) or explicit node ID
 	Mode      policy.Mode // "normal" (default) or "bypass"
 	PortalFP  string      // deprecated single portal admin fingerprint
 	PortalFPs []string    // pre-trusted portal admin fingerprints, enrolled locally
@@ -87,6 +90,15 @@ type Agent struct {
 	telemetryHTTP              *http.Client
 	telemetrySyncInterval      time.Duration
 	telemetryHeartbeatInterval time.Duration
+
+	relayMu              sync.RWMutex
+	prober               *relayprobe.Prober
+	activeRelayURL       string
+	activeNodeID         string
+	lastNetSig           string
+	nodeNetCheckInterval time.Duration
+	nodeProbeInterval    time.Duration
+	pollWake             chan struct{}
 
 	openCUStart    desktop.OpenCUStart // Android APK launcher; nil uses the Windows helper
 	openCUVersion  *installedVersionCache
@@ -244,6 +256,7 @@ func New(opts Options) (*Agent, error) {
 	}
 	a := &Agent{
 		versionChanged: make(chan struct{}, 1),
+		pollWake:       make(chan struct{}, 1),
 		deviceID:       deviceID, id: id, known: known, portalAdmins: portalAdmins, opts: opts, engine: engine, log: logger,
 		inst:     inst,
 		sessions: map[string]*server.ShellSession{}, jobs: newJobStore(),
@@ -396,25 +409,73 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.phone != nil {
 		a.spawn(func() { a.phone.serveDecisions(ctx) })
 	}
+	if _, err := a.selectRelayNode(ctx, false); err != nil {
+		return err
+	}
 	if a.opts.Transport == "http" {
+		a.spawn(func() {
+			a.watchNodeRouting(ctx, func() {
+				select {
+				case a.pollWake <- struct{}{}:
+				default:
+				}
+			})
+		})
 		return a.runHTTP(ctx)
 	}
-	ctrlURL := strings.TrimRight(a.opts.RelayURL, "/") + "/agent"
-	nc, resp, err := wsconn.Dial(ctx, ctrlURL, admission.Header(a.opts.Token))
-	if err != nil {
-		if resp != nil && resp.StatusCode == 401 {
-			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "401"})
-			return fmt.Errorf("relay rejected token (401)")
+	var switchRequested atomic.Bool
+	var wsConnMu sync.Mutex
+	var activeWS net.Conn
+	a.spawn(func() {
+		a.watchNodeRouting(ctx, func() {
+			switchRequested.Store(true)
+			wsConnMu.Lock()
+			c := activeWS
+			wsConnMu.Unlock()
+			if c != nil {
+				_ = c.Close()
+			}
+		})
+	})
+
+	for {
+		switchRequested.Store(false)
+		relayURL := a.currentRelayURL()
+		ctrlURL := strings.TrimRight(relayURL, "/") + "/agent"
+		nc, resp, err := wsconn.Dial(ctx, ctrlURL, admission.Header(a.opts.Token))
+		if err != nil {
+			if resp != nil && resp.StatusCode == 401 {
+				a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "401"})
+				return fmt.Errorf("relay rejected token (401)")
+			}
+			if ctx.Err() == nil {
+				a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: classifyReconnectReason(err)})
+			}
+			return fmt.Errorf("connect relay: %w", err)
 		}
-		if ctx.Err() == nil {
-			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: classifyReconnectReason(err)})
+		wsConnMu.Lock()
+		activeWS = nc
+		wsConnMu.Unlock()
+		stopCancel := wsconn.CloseOnCancel(ctx, nc)
+		err = a.runWSControl(ctx, nc, relayURL)
+		stopCancel()
+		wsConnMu.Lock()
+		if activeWS == nc {
+			activeWS = nil
 		}
-		return fmt.Errorf("connect relay: %w", err)
+		wsConnMu.Unlock()
+		nc.Close()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if switchRequested.Load() {
+			continue
+		}
+		return err
 	}
-	defer nc.Close()
-	// Without this the Decode below parks forever on an idle control channel and
-	// cancellation (SIGTERM, `wanctl stop`) is never observed.
-	defer wsconn.CloseOnCancel(ctx, nc)()
+}
+
+func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) error {
 	enc := json.NewEncoder(nc)
 	reg := map[string]string{"op": "register", "device": a.DeviceID(), "device_id": a.DeviceID(), "name": a.opts.Name, "fingerprint": a.id.Fingerprint, "inst": a.inst, "delegation": "1", "scoped_exec": "1"}
 	for k, v := range a.versionFields() {
@@ -423,10 +484,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := enc.Encode(reg); err != nil {
 		return err
 	}
+	ctrlDone := make(chan struct{})
+	defer close(ctrlDone)
 	a.spawn(func() {
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-ctrlDone:
 				return
 			case <-a.versionChanged:
 				report := a.versionFields()
@@ -437,7 +502,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 	})
-	fmt.Printf("wanctl agent %q online via %s\n  fingerprint: %s\n", a.opts.Name, a.opts.RelayURL, a.id.Fingerprint)
+	fmt.Printf("wanctl agent %q online via %s\n  fingerprint: %s\n", a.opts.Name, relayURL, a.id.Fingerprint)
 	// On an approval phone stdin carries the app's decisions, and a prompt
 	// reading it would swallow them.
 	if a.phone == nil && term.IsTerminal(int(os.Stdin.Fd())) {
@@ -457,14 +522,18 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 		if msg.Op == "open" && msg.ValidFor(a.DeviceID()) {
-			a.spawn(func() { a.serveSession(ctx, msg) })
+			a.spawn(func() { a.serveSessionAt(ctx, relayURL, msg) })
 		}
 	}
 }
 
 // serveSession opens the per-session WebSocket on the relay and serves it.
 func (a *Agent) serveSession(ctx context.Context, open sessionauth.Open) {
-	url := strings.TrimRight(a.opts.RelayURL, "/") + open.URL
+	a.serveSessionAt(ctx, a.currentRelayURL(), open)
+}
+
+func (a *Agent) serveSessionAt(ctx context.Context, relayURL string, open sessionauth.Open) {
+	url := strings.TrimRight(relayURL, "/") + open.URL
 	nc, _, err := wsconn.Dial(ctx, url, admission.Header(a.opts.Token))
 	if err != nil {
 		return
@@ -1056,7 +1125,7 @@ func (a *Agent) deregisterHTTP(base string) {
 }
 
 func (a *Agent) runHTTP(ctx context.Context) error {
-	base := httpBase(a.opts.RelayURL)
+	base := httpBase(a.currentRelayURL())
 	fmt.Printf("wanctl agent %q online via %s (http transport)\n  fingerprint: %s\n", a.opts.Name, base, a.id.Fingerprint)
 	hc := &http.Client{Transport: relayhttp.Shared(), Timeout: 35 * time.Second}
 	q := url.Values{"device": {a.DeviceID()}, "device_id": {a.DeviceID()}, "name": {a.opts.Name}, "fp": {a.id.Fingerprint}, "inst": {a.inst}, "delegation": {"1"}, "scoped_exec": {"1"}}
@@ -1073,6 +1142,15 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		}
 	}
 	for {
+		nextBase := httpBase(a.currentRelayURL())
+		if nextBase != base {
+			a.deregisterHTTP(base)
+			base = nextBase
+			failures = 0
+			offlineSince = time.Time{}
+			lastErrReason = ""
+			fmt.Printf("wanctl agent %q switched relay to %s (http transport)\n", a.opts.Name, base)
+		}
 		if ctx.Err() != nil {
 			a.deregisterHTTP(base)
 			return nil
@@ -1080,13 +1158,36 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		for k, v := range a.versionFields() {
 			q.Set(k, v)
 		}
-		req, _ := http.NewRequestWithContext(ctx, "GET", base+"/h/poll?"+q.Encode(), nil)
+		if a.pollWake != nil {
+			select {
+			case <-a.pollWake:
+			default:
+			}
+		}
+		pollCtx, cancelPoll := context.WithCancel(ctx)
+		req, _ := http.NewRequestWithContext(pollCtx, "GET", base+"/h/poll?"+q.Encode(), nil)
 		admission.SetBearer(req, a.opts.Token)
+		watchDone := make(chan struct{})
+		if a.pollWake != nil {
+			go func() {
+				select {
+				case <-a.pollWake:
+					cancelPoll()
+				case <-watchDone:
+				case <-ctx.Done():
+				}
+			}()
+		}
 		resp, err := hc.Do(req)
+		close(watchDone)
+		cancelPoll()
 		if err != nil {
 			if ctx.Err() != nil {
 				a.deregisterHTTP(base)
 				return nil
+			}
+			if httpBase(a.currentRelayURL()) != base {
+				continue
 			}
 			if failures == 0 {
 				offlineSince = time.Now()

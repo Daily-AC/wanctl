@@ -68,7 +68,16 @@ type peerCacheEntry struct {
 type resolveCacheEntry struct {
 	target       string
 	legacyTarget string
+	nodeID       string
+	nodeURL      string
 	storedAt     time.Time
+}
+
+func (e resolveCacheEntry) dialRelay(fallback string) string {
+	if e.nodeURL != "" {
+		return e.nodeURL
+	}
+	return fallback
 }
 
 // idleReader parks a single Read of up to one 5-byte protocol frame header on
@@ -635,7 +644,7 @@ func (p *SessionPool) getResolved(key resolveCacheKey) (resolveCacheEntry, bool)
 	return e, true
 }
 
-func (p *SessionPool) putResolved(key resolveCacheKey, target, legacyTarget string) {
+func (p *SessionPool) putResolved(key resolveCacheKey, res resolvedTarget) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -656,7 +665,13 @@ func (p *SessionPool) putResolved(key resolveCacheKey, target, legacyTarget stri
 			delete(p.resolve, oldestKey)
 		}
 	}
-	p.resolve[key] = resolveCacheEntry{target: target, legacyTarget: legacyTarget, storedAt: now}
+	p.resolve[key] = resolveCacheEntry{
+		target:       res.target,
+		legacyTarget: res.legacyTarget,
+		nodeID:       res.nodeID,
+		nodeURL:      res.nodeURL,
+		storedAt:     now,
+	}
 }
 
 func clonePeerInfo(in peerInfo) peerInfo {
@@ -708,13 +723,31 @@ func (c *Client) tokenDigest() [32]byte {
 	return sha256.Sum256([]byte(c.token))
 }
 
+func (c *Client) effectiveScopeRelay() string {
+	c.nodeMu.Lock()
+	sel := c.selectedRelayURL
+	c.nodeMu.Unlock()
+	if sel != "" {
+		return sel
+	}
+	return c.relayURL
+}
+
 func (c *Client) peerKey() peerCacheKey {
-	return peerCacheKey{relayURL: c.relayURL, tokenHash: c.tokenDigest(), transport: c.transport}
+	return c.peerKeyFor(c.effectiveScopeRelay())
+}
+
+func (c *Client) peerKeyFor(relayURL string) peerCacheKey {
+	return peerCacheKey{relayURL: relayURL, tokenHash: c.tokenDigest(), transport: c.transport}
 }
 
 func (c *Client) resolveKey(rawTarget string) resolveCacheKey {
+	return c.resolveKeyFor(c.effectiveScopeRelay(), rawTarget)
+}
+
+func (c *Client) resolveKeyFor(relayURL, rawTarget string) resolveCacheKey {
 	return resolveCacheKey{
-		relayURL:  c.relayURL,
+		relayURL:  relayURL,
 		tokenHash: c.tokenDigest(),
 		transport: c.transport,
 		rawTarget: strings.TrimSpace(rawTarget),
@@ -722,6 +755,10 @@ func (c *Client) resolveKey(rawTarget string) resolveCacheKey {
 }
 
 func (c *Client) poolKeyFor(canonical string) (poolKey, bool) {
+	return c.poolKeyForRelay(canonical, c.relayURL)
+}
+
+func (c *Client) poolKeyForRelay(canonical, relayURL string) (poolKey, bool) {
 	if c.id == nil || canonical == "" {
 		return poolKey{}, false
 	}
@@ -730,7 +767,7 @@ func (c *Client) poolKeyFor(canonical string) (poolKey, bool) {
 		return poolKey{}, false
 	}
 	return poolKey{
-		relayURL:  c.relayURL,
+		relayURL:  relayURL,
 		tokenHash: c.tokenDigest(),
 		transport: c.transport,
 		callerFP:  c.id.Fingerprint,
@@ -855,11 +892,11 @@ func (p *SessionPool) hasIdleForScope(scope peerCacheKey) bool {
 	return false
 }
 
-func (c *Client) tryCheckout(canonical, legacyTarget string) (*connLease, error) {
+func (c *Client) tryCheckout(canonical, legacyTarget, relayURL string) (*connLease, error) {
 	if err := c.migrateLegacyPin(canonical, legacyTarget); err != nil {
 		return nil, err
 	}
-	key, ok := c.poolKeyFor(canonical)
+	key, ok := c.poolKeyForRelay(canonical, relayURL)
 	if !ok {
 		return nil, nil
 	}
@@ -883,27 +920,31 @@ func (c *Client) acquire(ctx context.Context, target string, pipelined, freshOnl
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	baseRelay, err := c.activeRelayURL(ctx)
+	if err != nil {
+		return nil, err
+	}
 	trimmed := strings.TrimSpace(target)
 	if c.pool != nil && !freshOnly {
-		if entry, ok := c.pool.getResolved(c.resolveKey(trimmed)); ok {
-			lease, err := c.tryCheckout(entry.target, entry.legacyTarget)
+		if entry, ok := c.pool.getResolved(c.resolveKeyFor(baseRelay, trimmed)); ok {
+			lease, err := c.tryCheckout(entry.target, entry.legacyTarget, entry.dialRelay(baseRelay))
 			if err != nil || lease != nil {
 				return lease, err
 			}
-		} else if c.pool.hasIdleForScope(c.peerKey()) {
+		} else if c.pool.hasIdleForScope(c.peerKeyFor(baseRelay)) || entryHasAnyScope(c.pool, c.tokenDigest(), c.transport) {
 			// Refresh the short-TTL resolve mapping so an existing idle mTLS
 			// session (up to IdleTTL) is still reused after PeerCacheTTL expires.
-			canonical, err := c.resolve(ctx, target)
+			res, err := c.resolveInfo(ctx, target)
 			if err != nil {
 				return nil, err
 			}
-			lease, err := c.tryCheckout(canonical, "")
+			lease, err := c.tryCheckout(res.target, res.legacyTarget, res.dialRelay(baseRelay))
 			if err != nil || lease != nil {
 				return lease, err
 			}
 		}
 	}
-	nc, canonical, err := c.dialTarget(ctx, target)
+	nc, canonical, dialURL, err := c.dialTargetWithRelay(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -935,12 +976,27 @@ func (c *Client) acquire(ctx context.Context, target string, pipelined, freshOnl
 	}
 	lease := &connLease{client: c, conn: conn, tlsConn: tlsConn, hc: hc}
 	if c.pool != nil {
-		if key, ok := c.poolKeyFor(canonical); ok {
+		if key, ok := c.poolKeyForRelay(canonical, dialURL); ok {
 			lease.key = key
 			lease.pool = c.pool
 		}
 	}
 	return lease, nil
+}
+
+func entryHasAnyScope(p *SessionPool, tokenHash [32]byte, transport string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.total == 0 {
+		return false
+	}
+	now := p.now()
+	for k, list := range p.conns {
+		if len(list) > 0 && k.tokenHash == tokenHash && k.transport == transport && now.Sub(list[len(list)-1].idleSince) < p.idleTTL {
+			return true
+		}
+	}
+	return false
 }
 
 // remoteProtocolError marks an explicit application-level protocol error sent
