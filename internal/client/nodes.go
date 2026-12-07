@@ -157,13 +157,16 @@ func wsRelayURL(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-func normalizeNodeURL(raw string) string {
+func normalizeNodeURL(raw, baseOrigin string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	origin, err := config.RelayHTTPOrigin(raw)
+	origin, err := relayhttp.NodeOrigin(raw)
 	if err != nil {
+		return ""
+	}
+	if !relayhttp.AllowsNodeScheme(origin, baseOrigin) {
 		return ""
 	}
 	return origin

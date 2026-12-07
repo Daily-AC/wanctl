@@ -185,8 +185,8 @@ func (p *Prober) FetchDirectory(ctx context.Context, baseRelayURL, token string)
 		if n.ID == "" || seen[n.ID] {
 			continue
 		}
-		nodeOrigin, oerr := relayhttp.RelayHTTPOrigin(n.URL)
-		if oerr != nil {
+		nodeOrigin, oerr := relayhttp.NodeOrigin(n.URL)
+		if oerr != nil || !relayhttp.AllowsNodeScheme(nodeOrigin, origin) {
 			continue
 		}
 		n.URL = nodeOrigin

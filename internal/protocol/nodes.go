@@ -72,11 +72,17 @@ type NodePresenceEvent struct {
 	DisplayName   string `json:"display_name,omitempty"`
 	FP            string `json:"fp,omitempty"`
 	Online        bool   `json:"online"`
+	Heartbeat     bool   `json:"heartbeat,omitempty"`
 	Transport     string `json:"transport,omitempty"`
 	Delegation    bool   `json:"delegation,omitempty"`
 	ScopedExec    bool   `json:"scoped_exec,omitempty"`
 	WanctlVersion string `json:"wanctl_version,omitempty"`
 	OpenCUVersion string `json:"opencu_version,omitempty"`
+}
+
+// NodePresenceResponse is returned by POST /admin/nodes/presence.
+type NodePresenceResponse struct {
+	Replaced bool `json:"replaced,omitempty"`
 }
 
 // NodeInvalidateRequest is pushed by the primary hub to POST /admin/nodes/invalidate

@@ -290,3 +290,134 @@ func TestClientEnableNodeRoutingAutoAndPinned(t *testing.T) {
 		t.Fatalf("pinned tchk routing expected slow-dev, got %v err=%v", devs, err)
 	}
 }
+
+func TestClientDeadCachedNodeURLInvalidatesAndFollows(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	var targetNode atomic.Value
+
+	primary := relay.New(relay.EnvTokenStore("tok:alice"))
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/resolve" {
+			_ = json.NewEncoder(w).Encode(protocol.NodeResolveResponse{
+				Target:  "alice/box",
+				NodeID:  targetNode.Load().(string),
+				NodeURL: targetNode.Load().(string),
+			})
+			return
+		}
+		primary.Handler().ServeHTTP(w, r)
+	}))
+	defer primarySrv.Close()
+
+	// Dead satellite that will be closed before dialing.
+	deadNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+
+	// Live satellite hosting the agent.
+	liveNode := relay.New(relay.EnvTokenStore("tok:alice"))
+	liveSrv := httptest.NewServer(liveNode.Handler())
+	defer liveSrv.Close()
+
+	agDir := t.TempDir()
+	t.Setenv("WANCTL_CONFIG_DIR", agDir)
+	agID, err := transport.LoadOrCreateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := agent.New(agent.Options{
+		RelayURL:  liveSrv.URL,
+		Token:     "tok",
+		Name:      "box",
+		Transport: "http",
+		AutoYes:   true,
+		Mode:      policy.ModeBypass,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ag.Close)
+	agCtx, agCancel := context.WithCancel(context.Background())
+	defer agCancel()
+	go ag.Run(agCtx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, liveSrv.URL+"/h/peers", nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			var p struct{ Devices []string }
+			_ = json.NewDecoder(resp.Body).Decode(&p)
+			resp.Body.Close()
+			if len(p.Devices) > 0 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	targetNode.Store(deadNode.URL)
+
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	c := NewWith(seededTestID(t, "ctrl"), transport.NewMemStore(), primarySrv.URL, "tok", "http")
+	pool := NewSessionPool()
+	defer pool.Close()
+	c.UseSessionPool(pool)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Populate route cache with deadNode.URL for canonical target.
+	canonical, err := c.resolve(ctx, "box")
+	if err != nil {
+		t.Fatalf("initial resolve: %v", err)
+	}
+	if err := c.known.Pin(canonical, agID.Fingerprint, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shut down deadNode completely (connection refused) and point primary to liveSrv.URL.
+	deadNode.Close()
+	targetNode.Store(liveSrv.URL)
+
+	// Dial canonical target directly (alice/box) — must invalidate dead cached nodeURL and re-resolve!
+	var stdout, stderr bytes.Buffer
+	code, err := c.ExecTo(ctx, ExecRequest{Target: canonical, Command: "echo recovered-dead-node", OneShot: true}, &stdout, &stderr)
+	if err != nil || code != 0 || !strings.Contains(stdout.String(), "recovered-dead-node") {
+		t.Fatalf("expected dead cached nodeURL invalidation + follow, code=%d err=%v out=%q", code, err, stdout.String())
+	}
+}
+
+func TestNormalizeNodeURLSecurityAndPooledProxyUsed(t *testing.T) {
+	if got := normalizeNodeURL("http://sat.example.com", "https://primary.example.com"); got != "" {
+		t.Fatalf("expected non-loopback http downgrade rejected, got %q", got)
+	}
+	if got := normalizeNodeURL("http://127.0.0.1:8080", "https://primary.example.com"); got != "http://127.0.0.1:8080" {
+		t.Fatalf("expected loopback http allowed, got %q", got)
+	}
+	if got := normalizeNodeURL("https://sat.example.com/badpath", "https://primary.example.com"); got != "" {
+		t.Fatalf("expected non-root path rejected, got %q", got)
+	}
+	if got := normalizeNodeURL("https://user:pass@sat.example.com", "https://primary.example.com"); got != "" {
+		t.Fatalf("expected userinfo rejected, got %q", got)
+	}
+
+	t.Setenv("WANCTL_PROXY", "http://127.0.0.1:9999")
+	c := &Client{relayURL: "https://primary.example.com"}
+	lease := &connLease{key: poolKey{relayURL: "https://sat.example.com"}}
+	if !lease.proxyUsed(nil) {
+		t.Fatal("lease.proxyUsed(nil) expected true when lease.key.relayURL is set and WANCTL_PROXY is active")
+	}
+	fallbackLease := &connLease{}
+	if fallbackLease.proxyUsed(nil) {
+		t.Fatal("empty lease.proxyUsed(nil) expected false")
+	}
+	if !fallbackLease.proxyUsed(c) {
+		t.Fatal("empty lease.proxyUsed(c) expected true via fallback.relayProxyUsed()")
+	}
+	t.Setenv("WANCTL_PROXY", "none")
+	if lease.proxyUsed(c) {
+		t.Fatal("lease.proxyUsed expected false when WANCTL_PROXY=none")
+	}
+}

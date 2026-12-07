@@ -463,7 +463,7 @@ func (c *Client) resolveUncachedAt(ctx context.Context, baseRelay, target string
 		target:       out.Target,
 		legacyTarget: out.LegacyTarget,
 		nodeID:       out.NodeID,
-		nodeURL:      normalizeNodeURL(out.NodeURL),
+		nodeURL:      normalizeNodeURL(out.NodeURL, baseRelay),
 	}, nil
 }
 
@@ -606,7 +606,7 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 				}, entry.target, dialURL, nil
 			}
 			c.invalidateOnDialError(ctx, raw, entry.target, derr)
-			if ctx.Err() != nil || isAuthDialError(derr) || (raw == entry.target && !isDeviceOfflineDialError(derr)) {
+			if ctx.Err() != nil || isAuthDialError(derr) || (raw == entry.target && entry.nodeURL == "") {
 				recordDialFail(dialStart, 0, derr)
 				return nil, "", "", derr
 			}
@@ -952,12 +952,13 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		rpcStart := time.Now()
 		lease.armCancel(ctx)
 		if err := protocol.WriteMessage(lease.conn, req); err != nil {
+			proxyUsed := lease.proxyUsed(c)
 			lease.release(false)
 			if lease.reused {
 				stage, code := classifySessionError(metrics.ErrStageRPC, err)
 				c.RecordSession(metrics.SessionEvent{
 					Path:        c.telemetryPath(),
-					ProxyUsed:   c.relayProxyUsed(),
+					ProxyUsed:   proxyUsed,
 					PoolHit:     true,
 					FirstByteMS: time.Since(rpcStart).Milliseconds(),
 					ErrStage:    stage,
@@ -972,12 +973,13 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		}
 		reply, err := protocol.ReadMessage(lease.conn)
 		if err != nil {
+			proxyUsed := lease.proxyUsed(c)
 			lease.release(false)
 			if lease.reused {
 				stage, code := classifySessionError(metrics.ErrStageRPC, err)
 				c.RecordSession(metrics.SessionEvent{
 					Path:        c.telemetryPath(),
-					ProxyUsed:   c.relayProxyUsed(),
+					ProxyUsed:   proxyUsed,
 					PoolHit:     true,
 					FirstByteMS: time.Since(rpcStart).Milliseconds(),
 					ErrStage:    stage,
@@ -993,7 +995,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		if lease.reused {
 			c.RecordSession(metrics.SessionEvent{
 				Path:        c.telemetryPath(),
-				ProxyUsed:   c.relayProxyUsed(),
+				ProxyUsed:   lease.proxyUsed(c),
 				PoolHit:     true,
 				FirstByteMS: time.Since(rpcStart).Milliseconds(),
 			})
@@ -1101,7 +1103,7 @@ func (c *Client) recordLeaseSession(lease *connLease, rpcStart time.Time, err er
 	}
 	ev := metrics.SessionEvent{
 		Path:        c.telemetryPath(),
-		ProxyUsed:   c.relayProxyUsed(),
+		ProxyUsed:   lease.proxyUsed(c),
 		PoolHit:     lease.reused,
 		FirstByteMS: time.Since(rpcStart).Milliseconds(),
 	}

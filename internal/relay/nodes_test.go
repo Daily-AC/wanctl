@@ -510,3 +510,297 @@ func TestSatelliteProxyACLRevocationAndLegacyDeviceID(t *testing.T) {
 		t.Fatal("satellite did not enforce account-disabled (403) after primary invalidation push")
 	}
 }
+
+func TestSatelliteStaleHeartbeatDoesNotHijackAndEvictsReplaced(t *testing.T) {
+	const adminSecret = "secret-secret-secret-secret-32bytes"
+	admin := newFakeNodeAdmin()
+	ts := &fakeNodeTokenStore{tokens: map[string]string{"tok-alice": "alice"}, admin: admin}
+	primary := New(ts)
+	primary.SetAdmin(admin)
+	primary.SetAdminSecret(adminSecret)
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+	primary.SetNodeInfo("tchk", "hk", primarySrv.URL)
+
+	satA := New(upstream.New(primarySrv.URL, adminSecret))
+	satA.SetAdminSecret(adminSecret)
+	satA.SetUpstreamRelay(primarySrv.URL, adminSecret)
+	satASrv := httptest.NewServer(satA.Handler())
+	defer satASrv.Close()
+	satA.SetNodeInfo("sat-a", "cn", satASrv.URL)
+	satA.StartSatellite()
+	defer satA.StopSatellite()
+
+	satB := New(upstream.New(primarySrv.URL, adminSecret))
+	satB.SetAdminSecret(adminSecret)
+	satB.SetUpstreamRelay(primarySrv.URL, adminSecret)
+	satBSrv := httptest.NewServer(satB.Handler())
+	defer satBSrv.Close()
+	satB.SetNodeInfo("sat-b", "us", satBSrv.URL)
+	satB.StartSatellite()
+	defer satB.StopSatellite()
+
+	resolveNode := func() protocol.NodeResolveResponse {
+		req, _ := http.NewRequest(http.MethodGet, primarySrv.URL+"/resolve?target=alice/work", nil)
+		req.Header.Set("Authorization", "Bearer tok-alice")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("/resolve err: %v", err)
+		}
+		defer resp.Body.Close()
+		var out protocol.NodeResolveResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	// Agent registers HTTP poll session on sat-a, then drops TCP without /h/deregister.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		req, _ := http.NewRequestWithContext(ctxA, http.MethodGet, satASrv.URL+"/h/poll?device=work&name=work&inst=inst-a", nil)
+		req.Header.Set("Authorization", "Bearer tok-alice")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if resolveNode().NodeID == "sat-a" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := resolveNode(); got.NodeID != "sat-a" {
+		t.Fatalf("expected sat-a initially, got %+v", got)
+	}
+	cancelA()
+	<-doneA
+
+	if !satA.deviceLiveLocal("alice", "work") {
+		t.Fatal("expected sat-a to still hold stale hagent after dropped /h/poll")
+	}
+
+	// Agent reconnects to sat-b.
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	go func() {
+		req, _ := http.NewRequestWithContext(ctxB, http.MethodGet, satBSrv.URL+"/h/poll?device=work&name=work&inst=inst-b", nil)
+		req.Header.Set("Authorization", "Bearer tok-alice")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if resolveNode().NodeID == "sat-b" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := resolveNode(); got.NodeID != "sat-b" {
+		t.Fatalf("expected primary /resolve to switch to sat-b, got %+v", got)
+	}
+
+	// sat-a fires periodic heartbeat sync -> primary must reject takeover and sat-a must evict stale hagent.
+	satA.syncAllPresenceToUpstream()
+	if got := resolveNode(); got.NodeID != "sat-b" || got.NodeURL != satBSrv.URL {
+		t.Fatalf("stale sat-a heartbeat hijacked presence: %+v", got)
+	}
+	if satA.deviceLiveLocal("alice", "work") {
+		t.Fatal("sat-a did not evict stale hagent after Replaced=true heartbeat response")
+	}
+
+	// Empty Inst on Online: false must NOT wipe non-empty sat-b Inst.
+	b, _ := json.Marshal(protocol.NodePresenceEvent{
+		NodeID:    "sat-b",
+		Namespace: "alice",
+		DeviceID:  "work",
+		Online:    false,
+		Inst:      "",
+	})
+	req, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/presence", bytes.NewReader(b))
+	req.Header.Set("X-Admin-Secret", adminSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("presence offline request err: %v", err)
+	}
+	resp.Body.Close()
+	if got := resolveNode(); got.NodeID != "sat-b" {
+		t.Fatalf("empty Inst offline event wiped sat-b presence: %+v", got)
+	}
+
+	// adminDeviceRemove must clear satPresence on primary.
+	rmReq, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/devices/remove", strings.NewReader(`{"namespace":"alice","device":"work"}`))
+	rmReq.Header.Set("X-Admin-Secret", adminSecret)
+	rmResp, err := http.DefaultClient.Do(rmReq)
+	if err != nil || rmResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin/devices/remove failed: %v %v", rmResp, err)
+	}
+	rmResp.Body.Close()
+	primary.nodesMu.Lock()
+	_, stillPresent := primary.satPresence["alice/work"]
+	primary.nodesMu.Unlock()
+	if stillPresent {
+		t.Fatal("adminDeviceRemove did not clear satPresence entry")
+	}
+
+	// Re-populate satPresence and verify disconnectNamespace clears it.
+	primary.reportSatellitePresenceToSelfForTest("sat-b", "alice", "work", "inst-b")
+	primary.disconnectNamespace("alice")
+	primary.nodesMu.Lock()
+	_, stillPresent = primary.satPresence["alice/work"]
+	primary.nodesMu.Unlock()
+	if stillPresent {
+		t.Fatal("disconnectNamespace did not clear satPresence entry")
+	}
+}
+
+func (r *Relay) reportSatellitePresenceToSelfForTest(nodeID, ns, dev, inst string) {
+	r.nodesMu.Lock()
+	defer r.nodesMu.Unlock()
+	r.satPresence[ns+"/"+dev] = &satellitePresence{
+		nodeID:    nodeID,
+		namespace: ns,
+		deviceID:  dev,
+		inst:      inst,
+		updatedAt: time.Now().UTC(),
+		expiresAt: time.Now().UTC().Add(time.Minute),
+	}
+}
+
+func TestSatelliteResolvePrefersLiveLocalOverStaleUpstream(t *testing.T) {
+	const adminSecret = "secret-secret-secret-secret-32bytes"
+	primary := New(EnvTokenStore("tok-alice:alice"))
+	primary.SetAdminSecret(adminSecret)
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+	primary.SetNodeInfo("tchk", "hk", primarySrv.URL)
+
+	satB := New(upstream.New(primarySrv.URL, adminSecret))
+	satB.SetAdminSecret(adminSecret)
+	satB.SetUpstreamRelay(primarySrv.URL, adminSecret)
+	satBSrv := httptest.NewServer(satB.Handler())
+	defer satBSrv.Close()
+	satB.SetNodeInfo("sat-b", "us", satBSrv.URL)
+
+	// Pretend upstream still thinks device is on sat-a.
+	regBody, _ := json.Marshal(protocol.NodeRegisterRequest{ID: "sat-a", URL: "https://sat-a.example.com"})
+	regReq, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("X-Admin-Secret", adminSecret)
+	if resp, err := http.DefaultClient.Do(regReq); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("register sat-a failed: %v %v", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+	primary.reportSatellitePresenceToSelfForTest("sat-a", "alice", "work", "inst-a")
+
+	// Meanwhile sat-b already has a live local hagent for alice/work.
+	satB.hmu.Lock()
+	satB.hagents["alice/work"] = &httpAgent{
+		ns:       "alice",
+		device:   "work",
+		inst:     "inst-b",
+		lastSeen: time.Now(),
+	}
+	satB.hmu.Unlock()
+
+	req, _ := http.NewRequest(http.MethodGet, satBSrv.URL+"/resolve?target=alice/work", nil)
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("satB /resolve err: %v %v", resp, err)
+	}
+	defer resp.Body.Close()
+	var res protocol.NodeResolveResponse
+	_ = json.NewDecoder(resp.Body).Decode(&res)
+	if res.NodeID != "sat-b" || res.NodeURL != satBSrv.URL {
+		t.Fatalf("satB /resolve did not prefer live local agent: %+v", res)
+	}
+}
+
+func TestPrimaryDefaultNodeIDRejectsSatelliteIDDefault(t *testing.T) {
+	const adminSecret = "secret-secret-secret-secret-32bytes"
+	primary := New(EnvTokenStore("tok:alice"))
+	primary.SetAdminSecret(adminSecret)
+	// Do NOT call SetNodeInfo -> effectiveNodeID() is "default".
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+
+	body, _ := json.Marshal(protocol.NodeRegisterRequest{
+		ID:  "default",
+		URL: "https://sat.example.com",
+	})
+	req, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/register", bytes.NewReader(body))
+	req.Header.Set("X-Admin-Secret", adminSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("register err: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict registering id=default when primary uses default node ID, got %d", resp.StatusCode)
+	}
+}
+
+func TestNodeURLSecurityAndOriginValidation(t *testing.T) {
+	const adminSecret = "secret-secret-secret-secret-32bytes"
+	primary := New(EnvTokenStore("tok:alice"))
+	primary.SetAdminSecret(adminSecret)
+	primary.SetNodeInfo("tchk", "hk", "https://primary.example.com")
+	// Invalid URLs must be ignored rather than clobbering valid publicURL.
+	primary.SetNodeInfo("tchk", "hk", "https://user:pass@primary.example.com")
+	primary.SetNodeInfo("tchk", "hk", "https://primary.example.com/unexpected")
+	if primary.nodePublicURL != "https://primary.example.com" {
+		t.Fatalf("SetNodeInfo stored invalid URL: %q", primary.nodePublicURL)
+	}
+
+	// effectivePublicURL must ignore untrusted non-loopback req.Host when nodePublicURL is empty.
+	rNoPub := New(EnvTokenStore("tok:alice"))
+	rNoPub.SetNodeInfo("sat", "us", "")
+	untrustedReq := httptest.NewRequest(http.MethodGet, "http://evil.example.com/resolve", nil)
+	untrustedReq.Host = "evil.example.com"
+	if got := rNoPub.effectivePublicURL(untrustedReq); got != "" {
+		t.Fatalf("effectivePublicURL trusted arbitrary Host: %q", got)
+	}
+	loopbackReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/resolve", nil)
+	loopbackReq.Host = "127.0.0.1:8080"
+	if got := rNoPub.effectivePublicURL(loopbackReq); got != "http://127.0.0.1:8080" {
+		t.Fatalf("effectivePublicURL on loopback = %q, want http://127.0.0.1:8080", got)
+	}
+
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+
+	// Reject non-loopback http:// satellite when primary is https://primary.example.com.
+	for _, badURL := range []string{
+		"http://sat.example.com",
+		"https://sat.example.com/path",
+		"https://u:p@sat.example.com",
+	} {
+		body, _ := json.Marshal(protocol.NodeRegisterRequest{ID: "sat", URL: badURL})
+		req, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/register", bytes.NewReader(body))
+		req.Header.Set("X-Admin-Secret", adminSecret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("register err: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for %q, got %d", badURL, resp.StatusCode)
+		}
+	}
+
+	// Loopback http://127.0.0.1 is allowed for local dev/testing even when primary is https://.
+	okBody, _ := json.Marshal(protocol.NodeRegisterRequest{ID: "sat-local", URL: "http://127.0.0.1:18080"})
+	req, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/register", bytes.NewReader(okBody))
+	req.Header.Set("X-Admin-Secret", adminSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("register loopback err: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for loopback http://127.0.0.1:18080, got %d", resp.StatusCode)
+	}
+}

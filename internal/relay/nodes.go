@@ -14,6 +14,7 @@ import (
 
 	"wanctl/internal/delegation"
 	"wanctl/internal/protocol"
+	"wanctl/internal/relay/httpkit"
 	"wanctl/internal/relay/upstream"
 	"wanctl/internal/relayhttp"
 )
@@ -50,19 +51,27 @@ type satellitePresence struct {
 }
 
 // SetNodeInfo configures this relay's node directory identity and public URL.
+// Invalid non-empty publicURL values are ignored rather than stored or clearing
+// an existing valid public URL.
 func (r *Relay) SetNodeInfo(id, region, publicURL string) {
 	id = strings.ToLower(strings.TrimSpace(id))
+	trimmedPub := strings.TrimSpace(publicURL)
+	var validPub string
+	updatePub := trimmedPub == ""
+	if trimmedPub != "" {
+		if origin, err := relayhttp.NodeOrigin(trimmedPub); err == nil {
+			validPub = origin
+			updatePub = true
+		}
+	}
 	r.nodesMu.Lock()
 	r.nodeID = id
 	r.nodeRegion = strings.TrimSpace(region)
-	if strings.TrimSpace(publicURL) != "" {
-		if origin, err := relayhttp.RelayHTTPOrigin(publicURL); err == nil {
-			r.nodePublicURL = origin
-		} else {
-			r.nodePublicURL = strings.TrimRight(strings.TrimSpace(publicURL), "/")
-		}
-	} else {
-		r.nodePublicURL = ""
+	if updatePub {
+		r.nodePublicURL = validPub
+	}
+	if r.nodeInst == "" {
+		r.nodeInst = newID()
 	}
 	r.nodesMu.Unlock()
 }
@@ -162,6 +171,17 @@ func (r *Relay) effectiveNodeID() string {
 	return protocol.DefaultNodeID
 }
 
+func (r *Relay) effectiveNodeInst() string {
+	r.nodesMu.Lock()
+	inst := r.nodeInst
+	if inst == "" {
+		inst = newID()
+		r.nodeInst = inst
+	}
+	r.nodesMu.Unlock()
+	return inst
+}
+
 func (r *Relay) effectivePublicURL(req *http.Request) string {
 	r.nodesMu.Lock()
 	pub := r.nodePublicURL
@@ -169,9 +189,14 @@ func (r *Relay) effectivePublicURL(req *http.Request) string {
 	if pub != "" {
 		return pub
 	}
-	if req != nil && req.Host != "" {
+	if envPub := httpkit.PublicOrigin(); envPub != "" {
+		if origin, err := relayhttp.NodeOrigin(envPub); err == nil {
+			return origin
+		}
+	}
+	if req != nil && req.Host != "" && relayhttp.IsLoopbackHost(req.Host) {
 		scheme := "http"
-		if req.TLS != nil || strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https") {
+		if req.TLS != nil {
 			scheme = "https"
 		}
 		return scheme + "://" + req.Host
@@ -222,6 +247,7 @@ func (r *Relay) buildNodeDirectory(req *http.Request) protocol.NodeDirectory {
 	primaryURL := r.effectivePublicURL(req)
 
 	r.nodesMu.Lock()
+	r.pruneExpiredSatellitePresenceLocked(now)
 	region := r.nodeRegion
 	var nodes []protocol.RelayNode
 	if primaryURL != "" {
@@ -293,13 +319,17 @@ func (r *Relay) adminNodesRegister(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid node id", http.StatusBadRequest)
 		return
 	}
-	if r.nodeID != "" && id == r.nodeID {
+	if id == r.effectiveNodeID() {
 		http.Error(w, "satellite id conflicts with primary node id", http.StatusConflict)
 		return
 	}
-	origin, err := relayhttp.RelayHTTPOrigin(body.URL)
+	origin, err := relayhttp.NodeOrigin(body.URL)
 	if err != nil {
 		http.Error(w, "invalid node url", http.StatusBadRequest)
+		return
+	}
+	if primaryOrigin := r.effectivePublicURL(req); primaryOrigin != "" && !relayhttp.AllowsNodeScheme(origin, primaryOrigin) {
+		http.Error(w, "satellite url must use https when primary is https", http.StatusBadRequest)
 		return
 	}
 	now := r.now()
@@ -341,7 +371,8 @@ func (r *Relay) adminNodesPresence(w http.ResponseWriter, req *http.Request) {
 	if !ev.Online {
 		removed := false
 		r.nodesMu.Lock()
-		if cur := r.satPresence[key]; cur != nil && cur.nodeID == ev.NodeID && (ev.Inst == "" || cur.inst == "" || cur.inst == ev.Inst) {
+		r.pruneExpiredSatellitePresenceLocked(now)
+		if cur := r.satPresence[key]; cur != nil && cur.nodeID == ev.NodeID && (cur.inst == "" || ev.Inst == cur.inst) {
 			delete(r.satPresence, key)
 			removed = true
 		}
@@ -352,9 +383,22 @@ func (r *Relay) adminNodesPresence(w http.ResponseWriter, req *http.Request) {
 				r.emitDeviceEvent(ev.Namespace, ev.DeviceID, offlineEvent(ev.DeviceID))
 			}
 		}
-		w.WriteHeader(http.StatusOK)
+		writeJSON(w, protocol.NodePresenceResponse{})
 		return
 	}
+
+	r.nodesMu.Lock()
+	r.pruneExpiredSatellitePresenceLocked(now)
+	cur := r.satPresence[key]
+	if ev.Heartbeat && cur != nil && !now.After(cur.expiresAt) {
+		sameOwner := cur.nodeID == ev.NodeID && (cur.inst == "" || ev.Inst == cur.inst)
+		if !sameOwner {
+			r.nodesMu.Unlock()
+			writeJSON(w, protocol.NodePresenceResponse{Replaced: true})
+			return
+		}
+	}
+	r.nodesMu.Unlock()
 
 	wasLive := r.deviceLive(ev.Namespace, ev.DeviceID)
 	r.nodesMu.Lock()
@@ -382,7 +426,7 @@ func (r *Relay) adminNodesPresence(w http.ResponseWriter, req *http.Request) {
 	if !wasLive {
 		r.emitDeviceEvent(ev.Namespace, ev.DeviceID, onlineEvent(ev.DeviceID))
 	}
-	w.WriteHeader(http.StatusOK)
+	writeJSON(w, protocol.NodePresenceResponse{})
 }
 
 func (r *Relay) adminNodesRegisterDevice(w http.ResponseWriter, req *http.Request) {
@@ -652,6 +696,14 @@ func (r *Relay) satelliteDeviceLive(ns, device string) bool {
 	return true
 }
 
+func (r *Relay) pruneExpiredSatellitePresenceLocked(now time.Time) {
+	for key, p := range r.satPresence {
+		if now.After(p.expiresAt) {
+			delete(r.satPresence, key)
+		}
+	}
+}
+
 func (r *Relay) clearSatellitePresence(ns, device string) {
 	key := ns + "/" + device
 	r.nodesMu.Lock()
@@ -659,10 +711,23 @@ func (r *Relay) clearSatellitePresence(ns, device string) {
 	r.nodesMu.Unlock()
 }
 
+func (r *Relay) clearNamespaceSatellitePresence(ns string) {
+	now := r.now()
+	r.nodesMu.Lock()
+	r.pruneExpiredSatellitePresenceLocked(now)
+	for key, p := range r.satPresence {
+		if p.namespace == ns {
+			delete(r.satPresence, key)
+		}
+	}
+	r.nodesMu.Unlock()
+}
+
 func (r *Relay) satelliteLiveDevices(ns string) []string {
 	now := r.now()
 	r.nodesMu.Lock()
 	defer r.nodesMu.Unlock()
+	r.pruneExpiredSatellitePresenceLocked(now)
 	var out []string
 	for _, p := range r.satPresence {
 		if p.namespace != ns || now.After(p.expiresAt) {
@@ -680,6 +745,7 @@ func (r *Relay) satelliteLiveLabels(ns string) map[string]string {
 	now := r.now()
 	r.nodesMu.Lock()
 	defer r.nodesMu.Unlock()
+	r.pruneExpiredSatellitePresenceLocked(now)
 	labels := map[string]string{}
 	for _, p := range r.satPresence {
 		if p.namespace != ns || now.After(p.expiresAt) {
@@ -783,7 +849,7 @@ func (r *Relay) StopSatellite() {
 	})
 }
 
-func (r *Relay) postUpstreamAdmin(path string, body any) error {
+func (r *Relay) postUpstreamAdminJSON(path string, body any, out any) error {
 	upURL, secret := r.upstreamTarget()
 	if upURL == "" || secret == "" {
 		return nil
@@ -804,12 +870,19 @@ func (r *Relay) postUpstreamAdmin(path string, body any) error {
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("upstream %s returned HTTP %d", path, resp.StatusCode)
 	}
+	if out != nil && len(bytes.TrimSpace(respBody)) > 0 {
+		_ = json.Unmarshal(respBody, out)
+	}
 	return nil
+}
+
+func (r *Relay) postUpstreamAdmin(path string, body any) error {
+	return r.postUpstreamAdminJSON(path, body, nil)
 }
 
 func (r *Relay) registerWithUpstream() error {
@@ -841,6 +914,9 @@ func (r *Relay) reportSatellitePresence(ev protocol.NodePresenceEvent) {
 		return
 	}
 	ev.NodeID = id
+	if ev.Inst == "" {
+		ev.Inst = r.effectiveNodeInst()
+	}
 	_ = r.postUpstreamAdmin("/admin/nodes/presence", ev)
 }
 
@@ -855,16 +931,22 @@ func (r *Relay) syncAllPresenceToUpstream() {
 	if id == "" {
 		return
 	}
+	nodeInst := r.effectiveNodeInst()
 	var events []protocol.NodePresenceEvent
 	r.mu.Lock()
 	for _, a := range r.agents {
+		inst := a.inst
+		if inst == "" {
+			inst = nodeInst
+		}
 		events = append(events, protocol.NodePresenceEvent{
 			NodeID:      id,
-			Inst:        a.inst,
+			Inst:        inst,
 			Namespace:   a.ns,
 			DeviceID:    a.device,
 			DisplayName: a.name,
 			Online:      true,
+			Heartbeat:   true,
 			Transport:   "ws",
 			Delegation:  a.delegation,
 			ScopedExec:  a.scopedExec,
@@ -875,13 +957,18 @@ func (r *Relay) syncAllPresenceToUpstream() {
 	r.hmu.Lock()
 	for _, a := range r.hagents {
 		if now.Sub(a.lastSeen) <= httpAgentTTL {
+			inst := a.inst
+			if inst == "" {
+				inst = nodeInst
+			}
 			events = append(events, protocol.NodePresenceEvent{
 				NodeID:      id,
-				Inst:        a.inst,
+				Inst:        inst,
 				Namespace:   a.ns,
 				DeviceID:    a.device,
 				DisplayName: a.name,
 				Online:      true,
+				Heartbeat:   true,
 				Transport:   "http",
 				Delegation:  a.delegation,
 				ScopedExec:  a.scopedExec,
@@ -890,8 +977,24 @@ func (r *Relay) syncAllPresenceToUpstream() {
 	}
 	r.hmu.Unlock()
 	for _, ev := range events {
-		_ = r.postUpstreamAdmin("/admin/nodes/presence", ev)
+		var resp protocol.NodePresenceResponse
+		if err := r.postUpstreamAdminJSON("/admin/nodes/presence", ev, &resp); err == nil && resp.Replaced {
+			r.evictReplacedHTTPPresence(ev.Namespace, ev.DeviceID, ev.Inst, nodeInst)
+		}
 	}
+}
+
+func (r *Relay) evictReplacedHTTPPresence(ns, device, evInst, nodeInst string) {
+	key := ns + "/" + device
+	r.hmu.Lock()
+	if a := r.hagents[key]; a != nil {
+		if a.inst == evInst || (a.inst == "" && evInst == nodeInst) {
+			delete(r.hagents, key)
+			close(a.changed)
+			a.changed = make(chan struct{})
+		}
+	}
+	r.hmu.Unlock()
 }
 
 func (r *Relay) notifySatellitesInvalidate(ns, tokenHash, reason string) {
@@ -1060,12 +1163,12 @@ func (r *Relay) handleSatelliteResolve(w http.ResponseWriter, req *http.Request,
 		http.Error(w, errMsg, status)
 		return true
 	}
-	// If target is locally live here and upstream hadn't recorded a node yet,
-	// point directly to this satellite.
-	if out.NodeURL == "" {
-		if owner, dev, ok := strings.Cut(out.Target, "/"); ok && r.deviceLiveLocal(owner, dev) {
-			out.NodeID = r.effectiveNodeID()
-			out.NodeURL = r.effectivePublicURL(req)
+	// If target is locally live on this satellite, prefer this satellite's own
+	// route even if upstream still had an older node_url.
+	if owner, dev, ok := strings.Cut(out.Target, "/"); ok && r.deviceLiveLocal(owner, dev) {
+		out.NodeID = r.effectiveNodeID()
+		if pub := r.effectivePublicURL(req); pub != "" {
+			out.NodeURL = pub
 		}
 	}
 	// Also verify delegated scope locally as defense-in-depth.

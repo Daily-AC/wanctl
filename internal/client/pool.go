@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"wanctl/internal/config"
 	"wanctl/internal/protocol"
 )
 
@@ -818,6 +819,16 @@ type connLease struct {
 	reused    bool
 	stopWatch func() bool
 	released  bool
+}
+
+func (l *connLease) proxyUsed(fallback *Client) bool {
+	if l != nil && l.key.relayURL != "" {
+		return config.ProxyActiveFor(l.key.relayURL)
+	}
+	if fallback != nil {
+		return fallback.relayProxyUsed()
+	}
+	return false
 }
 
 func watchNetConnCancel(ctx context.Context, nc net.Conn) func() bool {

@@ -345,6 +345,7 @@ func (r *Relay) adminDeviceRemove(w http.ResponseWriter, req *http.Request) {
 	r.hmu.Lock()
 	delete(r.hagents, key)
 	r.hmu.Unlock()
+	r.clearSatellitePresence(body.Namespace, body.Device)
 	r.pruneDeviceVersions(body.Namespace, body.Device)
 	// Clear in-process TOFU pins so a reinstall under the same name is not locked out (ADR 0002).
 	if r.forgetPin != nil {

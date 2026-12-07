@@ -103,6 +103,7 @@ type Relay struct {
 
 	nodesMu       sync.Mutex
 	nodeID        string
+	nodeInst      string
 	nodeRegion    string
 	nodePublicURL string
 	satellites    map[string]*satelliteNode
@@ -163,6 +164,7 @@ func New(ts TokenStore) *Relay {
 		notifySend:         notify.NewSender(notify.Options{}),
 		clock:              httpstream.RealClock{},
 		telemetrySweepStop: make(chan struct{}),
+		nodeInst:           newID(),
 		satellites:         map[string]*satelliteNode{},
 		satPresence:        map[string]*satellitePresence{},
 		satStop:            make(chan struct{}),

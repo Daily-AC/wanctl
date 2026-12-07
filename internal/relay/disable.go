@@ -198,6 +198,7 @@ func (r *Relay) disconnectNamespace(ns string) (sessions, devices int) {
 	}
 	r.hmu.Unlock()
 	r.registrationMu.Unlock()
+	r.clearNamespaceSatellitePresence(ns)
 	for _, a := range kick {
 		r.pruneDeviceVersions(a.ns, a.device)
 	}
