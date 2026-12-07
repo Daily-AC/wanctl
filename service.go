@@ -37,6 +37,7 @@ func cmdService(ctx context.Context, args []string) error {
 		mode := fs.String("mode", "", "policy mode to bake in; omit so the persisted mode (and portal switches) win")
 		relay := fs.String("relay", "", "relay URL to bake into the unit (default: the currently configured relay)")
 		tr := fs.String("transport", "", "transport to bake into the unit: ws or http (default: the currently configured transport)")
+		proxy := fs.String("proxy", "", "outbound proxy URL to bake into the unit (http://, https://, socks5://, socks5h://, or none)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -46,11 +47,20 @@ func cmdService(ctx context.Context, args []string) error {
 				return fmt.Errorf("the unit needs a relay URL baked in (service managers don't read your shell profile): %w", err)
 			}
 		}
+		proxyVal := *proxy
+		if proxyVal == "" {
+			proxyVal = os.Getenv("WANCTL_PROXY")
+		}
+		if proxyVal != "" {
+			if err := config.ValidateProxy(proxyVal); err != nil {
+				return err
+			}
+		}
 		extra, err := serviceAgentArgs(*name, *portalFPs, *mode, relayURL, orDefault(*tr, config.Transport()))
 		if err != nil {
 			return err
 		}
-		if err := serviceInstall(self, extra); err != nil {
+		if err := serviceInstallWithProxy(self, extra, proxyVal); err != nil {
 			return err
 		}
 		warnMissingPortalTrust(*portalFPs)
@@ -98,6 +108,25 @@ func serviceAgentArgs(name, portalFPs, mode, relay, transport string) ([]string,
 			return nil, fmt.Errorf("--transport: want ws or http, got %q", transport)
 		}
 		extra = append(extra, "--transport", transport)
+	}
+	return extra, nil
+}
+
+// serviceAgentArgsWithProxy builds agent args with an optional --proxy flag
+// without altering the 5-argument serviceAgentArgs signature.
+func serviceAgentArgsWithProxy(name, portalFPs, mode, relay, transport, proxy string) ([]string, error) {
+	extra, err := serviceAgentArgs(name, portalFPs, mode, relay, transport)
+	if err != nil {
+		return nil, err
+	}
+	if proxy != "" {
+		if hasControlChar(proxy) {
+			return nil, fmt.Errorf("--proxy: must not contain control characters")
+		}
+		if err := config.ValidateProxy(proxy); err != nil {
+			return nil, err
+		}
+		extra = append(extra, "--proxy", proxy)
 	}
 	return extra, nil
 }
@@ -157,7 +186,49 @@ func systemdArgs(extra []string) string {
 	return b.String()
 }
 
+func systemdEnvLine(key, val string) (string, error) {
+	if hasControlChar(key) || hasControlChar(val) || strings.ContainsAny(key+val, "\r\n") {
+		return "", fmt.Errorf("systemd environment %s must not contain control or newline characters", key)
+	}
+	esc := strings.NewReplacer("%", "%%", `\`, `\\`, `"`, `\"`)
+	return fmt.Sprintf("Environment=\"%s=%s\"\n", key, esc.Replace(val)), nil
+}
+
+func systemdUnitBody(self string, extra []string, proxyVal string) (string, error) {
+	if hasControlChar(self) {
+		return "", fmt.Errorf("executable path must not contain control characters")
+	}
+	var envLine string
+	if proxyVal != "" {
+		if err := config.ValidateProxy(proxyVal); err != nil {
+			return "", err
+		}
+		var err error
+		envLine, err = systemdEnvLine("WANCTL_PROXY", proxyVal)
+		if err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf(`[Unit]
+Description=wanctl agent (remote device control)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%s agent --managed%s
+%sRestart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`, self, systemdArgs(extra), envLine), nil
+}
+
 func linuxInstall(self string, extra []string) error {
+	return linuxInstallWithProxy(self, extra, "")
+}
+
+func linuxInstallWithProxy(self string, extra []string, proxyVal string) error {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return fmt.Errorf("systemctl not found; this auto-installer needs systemd. Run `%s agent` from your own init/supervisor instead", self)
 	}
@@ -168,19 +239,10 @@ func linuxInstall(self string, extra []string) error {
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		return err
 	}
-	body := fmt.Sprintf(`[Unit]
-Description=wanctl agent (remote device control)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=%s agent --managed%s
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-`, self, systemdArgs(extra))
+	body, err := systemdUnitBody(self, extra, proxyVal)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(unit, []byte(body), 0o644); err != nil {
 		return err
 	}
@@ -232,20 +294,30 @@ func macPlistPath() (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", macLabel+".plist"), nil
 }
 
-func macInstall(self string, extra []string) error {
-	plist, err := macPlistPath()
-	if err != nil {
-		return err
+func macPlistBody(self string, extra []string, logPath, proxyVal string) (string, error) {
+	if hasControlChar(self) || hasControlChar(logPath) {
+		return "", fmt.Errorf("plist paths must not contain control characters")
 	}
-	if err := os.MkdirAll(filepath.Dir(plist), 0o755); err != nil {
-		return err
-	}
-	logPath, _ := config.LogPath()
 	var extraXML strings.Builder
 	for _, a := range extra {
 		extraXML.WriteString("\n    <string>" + xmlEscape(a) + "</string>")
 	}
-	body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+	var envXML string
+	if proxyVal != "" {
+		if hasControlChar(proxyVal) {
+			return "", fmt.Errorf("--proxy: must not contain control characters")
+		}
+		if err := config.ValidateProxy(proxyVal); err != nil {
+			return "", err
+		}
+		envXML = fmt.Sprintf(`  <key>EnvironmentVariables</key>
+  <dict>
+    <key>WANCTL_PROXY</key>
+    <string>%s</string>
+  </dict>
+`, xmlEscape(proxyVal))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -256,13 +328,32 @@ func macInstall(self string, extra []string) error {
     <string>agent</string>
     <string>--managed</string>%s
   </array>
-  <key>RunAtLoad</key><true/>
+%s  <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>%s</string>
   <key>StandardErrorPath</key><string>%s</string>
 </dict>
 </plist>
-`, macLabel, self, extraXML.String(), logPath, logPath)
+`, macLabel, xmlEscape(self), extraXML.String(), envXML, xmlEscape(logPath), xmlEscape(logPath)), nil
+}
+
+func macInstall(self string, extra []string) error {
+	return macInstallWithProxy(self, extra, "")
+}
+
+func macInstallWithProxy(self string, extra []string, proxyVal string) error {
+	plist, err := macPlistPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(plist), 0o755); err != nil {
+		return err
+	}
+	logPath, _ := config.LogPath()
+	body, err := macPlistBody(self, extra, logPath, proxyVal)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(plist, []byte(body), 0o644); err != nil {
 		return err
 	}
@@ -362,6 +453,20 @@ func utf16File(s string) []byte {
 }
 
 func winInstall(self string, extra []string) error {
+	return winInstallWithProxy(self, extra, "")
+}
+
+func winInstallWithProxy(self string, extra []string, proxyVal string) error {
+	args := append([]string(nil), extra...)
+	if proxyVal != "" {
+		if hasControlChar(proxyVal) {
+			return fmt.Errorf("--proxy: must not contain control characters")
+		}
+		if err := config.ValidateProxy(proxyVal); err != nil {
+			return err
+		}
+		args = append(args, "--proxy", proxyVal)
+	}
 	u, err := user.Current()
 	if err != nil {
 		return fmt.Errorf("current user: %w", err)
@@ -372,7 +477,7 @@ func winInstall(self string, extra []string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(utf16File(winTaskXML(u.Username, conhost, self, extra)))
+	_, err = f.Write(utf16File(winTaskXML(u.Username, conhost, self, args)))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -409,13 +514,17 @@ func winStatus() error {
 // --- dispatch by OS ---
 
 func serviceInstall(self string, extra []string) error {
+	return serviceInstallWithProxy(self, extra, "")
+}
+
+func serviceInstallWithProxy(self string, extra []string, proxyVal string) error {
 	switch runtime.GOOS {
 	case "linux":
-		return linuxInstall(self, extra)
+		return linuxInstallWithProxy(self, extra, proxyVal)
 	case "darwin":
-		return macInstall(self, extra)
+		return macInstallWithProxy(self, extra, proxyVal)
 	case "windows":
-		return winInstall(self, extra)
+		return winInstallWithProxy(self, extra, proxyVal)
 	case "android":
 		return androidServiceUnsupported(self)
 	}
