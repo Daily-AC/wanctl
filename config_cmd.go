@@ -13,6 +13,7 @@ import (
 
 	"wanctl/internal/client"
 	"wanctl/internal/config"
+	"wanctl/internal/transport"
 )
 
 // cmdConfig shows or edits persisted settings (flag > env > config > build default).
@@ -24,7 +25,7 @@ func cmdConfig(args []string) error {
 }
 
 const configHelp = `wanctl config                      查看生效配置与来源
-wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update)
+wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry)
 wanctl config unset key ...        删除持久化设置
 
 例:
@@ -32,11 +33,12 @@ wanctl config unset key ...        删除持久化设置
   wanctl config set transport=ws
   wanctl config set release_base=https://your-relay.example.com/dl
   wanctl config set auto_update=off
+  wanctl config set telemetry=on
   wanctl config unset transport
 
 优先级: 命令行 flag > 环境变量 > 这里的配置 > 编译期默认值。`
 
-var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update"}
+var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry"}
 
 type kv struct{ k, v string }
 
@@ -76,13 +78,26 @@ func configSet(args []string) error {
 		pending = append(pending, kv{k, v})
 	}
 	// Validate every pair before writing so a bad entry never leaves partial state.
+	var telemetryChanged *bool
 	for _, p := range pending {
+		if p.k == "telemetry" {
+			enabled := p.v == "on"
+			if err := config.SaveTelemetryPref(enabled, time.Now().UTC()); err != nil {
+				return err
+			}
+			telemetryChanged = &enabled
+			fmt.Printf("✓ %s = %s\n", p.k, p.v)
+			continue
+		}
 		if err := config.SaveSetting(p.k, p.v); err != nil {
 			return err
 		}
 		fmt.Printf("✓ %s = %s\n", p.k, p.v)
 	}
 	warnEnvShadow(pending)
+	if telemetryChanged != nil {
+		syncTelemetryAfterConfigSet(*telemetryChanged)
+	}
 	return nil
 }
 
@@ -129,8 +144,52 @@ func validateSetting(key, value string) error {
 			return fmt.Errorf("auto_update: want on or off, got %q", value)
 		}
 		return nil
+	case "telemetry":
+		if value != "on" && value != "off" {
+			return fmt.Errorf("telemetry: want on or off, got %q", value)
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown setting %q (known: %s)", key, strings.Join(configKeys, ", "))
+	}
+}
+
+func syncTelemetryAfterConfigSet(enabled bool) {
+	env := os.Getenv("WANCTL_TELEMETRY")
+	if env == "off" {
+		return
+	}
+	relayURL, relayErr := config.Relay()
+	token := config.EnvOr("WANCTL_TOKEN", config.StoredToken())
+	if relayErr != nil || token == "" {
+		if enabled {
+			fmt.Fprintln(os.Stderr, "注意: 尚未登录或未配置 relay，历史遥测将在下次联机后上传。")
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if env == "" {
+		pref, ok := config.StoredTelemetryPref()
+		updatedAt := time.Now().UTC()
+		if ok && !pref.UpdatedAt.IsZero() {
+			updatedAt = pref.UpdatedAt
+		}
+		if err := client.PushTelemetryPref(ctx, nil, relayURL, token, enabled, updatedAt); err != nil {
+			fmt.Fprintf(os.Stderr, "注意: 同步遥测偏好到云端失败（已保存在本地）: %v\n", err)
+		}
+	}
+	if !enabled || !config.TelemetryEnabled() {
+		return
+	}
+	deviceID, _ := transport.LoadOrCreateDeviceID()
+	uploaded, err := client.FlushMetrics(ctx, nil, relayURL, token, deviceID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "注意: 历史遥测上传失败（已保留本地队列，将在下次联机时重试）: %v\n", err)
+		return
+	}
+	if uploaded > 0 {
+		fmt.Printf("✓ 已上传 %d 条历史遥测记录\n", uploaded)
 	}
 }
 
@@ -138,7 +197,7 @@ func warnEnvShadow(pending []kv) {
 	envKey := map[string]string{
 		"relay": "WANCTL_RELAY", "portal": "WANCTL_PORTAL",
 		"transport": "WANCTL_TRANSPORT", "release_base": "WANCTL_RELEASE_BASE",
-		"auto_update": "WANCTL_AUTO_UPDATE",
+		"auto_update": "WANCTL_AUTO_UPDATE", "telemetry": "WANCTL_TELEMETRY",
 	}
 	for _, p := range pending {
 		if ev := os.Getenv(envKey[p.k]); ev != "" && ev != p.v {

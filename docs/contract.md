@@ -88,7 +88,9 @@ REFUSALS — none of these mean retry as-is:
 | `share` | — | Grant another namespace the use of one of your devices |
 | `screenshot` | `wanctl_screenshot` | Capture a device's screen and desktop coordinates |
 | `act` | `wanctl_act` | Operate a Windows desktop or Android device |
-| `config` | — | Show or persist relay, portal and transport settings |
+| `config` | — | Show or persist relay, portal, transport and telemetry settings |
+| `doctor` | — | Probe relay DNS, TCP, TLS, proxy and transfer paths |
+| `stats` | — | Summarize local transfer, latency, hedge and reconnect telemetry |
 | `label` | — | Show or set this controller's self-description |
 | `admin` | — | Mint, list and revoke admission invites |
 | `portal-admins` | — | Manage the local portal root fingerprints |
@@ -1110,7 +1112,7 @@ wanctl_act{"target":"pc","screenshot_id":"ID",
 
 ## `wanctl config`
 
-*Show or persist relay, portal and transport settings*
+*Show or persist relay, portal, transport and telemetry settings*
 
 Show the effective settings and where each came from — a flag, an environment
 variable, the config file or a value baked into the build — then persist or
@@ -1119,7 +1121,50 @@ remove the file-backed ones.
 ```
 wanctl config
   wanctl config set relay=https://relay.example.com
+  wanctl config set telemetry=on
   wanctl config unset portal
+```
+
+## `wanctl doctor`
+
+*Probe relay DNS, TCP, TLS, proxy and transfer paths*
+
+Run staged diagnostics against the active or specified relay: DNS resolution,
+TCP connect, TLS handshake and ALPN, active proxy detection, authenticated
+upload speed, and single-stream vs 4-lane parallel download speed. Prints a
+structured table and diagnosis, and records sanitized timing locally.
+
+| Parameter | CLI | Type | Required | Meaning |
+|---|---|---|---|---|
+| — | `--json` | boolean | no | Output the diagnostic report as JSON. |
+| — | `--relay URL` | string | no | Relay URL to probe. Defaults to the configured relay. |
+
+```
+wanctl doctor
+  wanctl doctor --json
+  wanctl doctor --relay https://relay.example.com
+```
+
+## `wanctl stats`
+
+*Summarize local transfer, latency, hedge and reconnect telemetry*
+
+Read local telemetry from <config>/logs/metrics.jsonl (including rotated
+segments) and summarize transfer throughput, raw vs wire bytes, compression
+savings, P50/P95/Max latencies, hedged download win rate, errors, and
+reconnects. Use --compare to diff against an earlier time window or release
+version.
+
+| Parameter | CLI | Type | Required | Meaning |
+|---|---|---|---|---|
+| — | `--since DUR` | string | no | Time window to summarize (e.g. 1h, 24h, 7d, all). Default 24h. |
+| — | `--compare REF` | string | no | Baseline duration (e.g. 24h) or release version (e.g. v0.31.0) to compare against. |
+| — | `--json` | boolean | no | Output the summary or comparison as JSON. |
+
+```
+wanctl stats
+  wanctl stats --since 7d --compare v0.31.0
+  wanctl stats --since 24h --compare 24h --json
 ```
 
 ## `wanctl label`

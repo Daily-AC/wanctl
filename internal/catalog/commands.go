@@ -573,9 +573,30 @@ var Commands = []Command{
 	},
 	{
 		Name:       "config",
-		Summary:    "Show or persist relay, portal and transport settings",
+		Summary:    "Show or persist relay, portal, transport and telemetry settings",
 		Desc:       "Show the effective settings and where each came from — a flag, an environment variable, the config file or a value baked into the build — then persist or remove the file-backed ones.",
-		CLIExample: "wanctl config\n  wanctl config set relay=https://relay.example.com\n  wanctl config unset portal",
+		CLIExample: "wanctl config\n  wanctl config set relay=https://relay.example.com\n  wanctl config set telemetry=on\n  wanctl config unset portal",
+	},
+	{
+		Name:    "doctor",
+		Summary: "Probe relay DNS, TCP, TLS, proxy and transfer paths",
+		Desc:    "Run staged diagnostics against the active or specified relay: DNS resolution, TCP connect, TLS handshake and ALPN, active proxy detection, authenticated upload speed, and single-stream vs 4-lane parallel download speed. Prints a structured table and diagnosis, and records sanitized timing locally.",
+		Params: []Param{
+			{Name: "json", CLI: "--json", Type: TypeBool, CLIOnly: true, Desc: "Output the diagnostic report as JSON."},
+			{Name: "relay", CLI: "--relay URL", Type: TypeString, CLIOnly: true, Desc: "Relay URL to probe. Defaults to the configured relay."},
+		},
+		CLIExample: "wanctl doctor\n  wanctl doctor --json\n  wanctl doctor --relay https://relay.example.com",
+	},
+	{
+		Name:    "stats",
+		Summary: "Summarize local transfer, latency, hedge and reconnect telemetry",
+		Desc:    "Read local telemetry from <config>/logs/metrics.jsonl (including rotated segments) and summarize transfer throughput, raw vs wire bytes, compression savings, P50/P95/Max latencies, hedged download win rate, errors, and reconnects. Use --compare to diff against an earlier time window or release version.",
+		Params: []Param{
+			{Name: "since", CLI: "--since DUR", Type: TypeString, CLIOnly: true, Desc: "Time window to summarize (e.g. 1h, 24h, 7d, all). Default 24h."},
+			{Name: "compare", CLI: "--compare REF", Type: TypeString, CLIOnly: true, Desc: "Baseline duration (e.g. 24h) or release version (e.g. v0.31.0) to compare against."},
+			{Name: "json", CLI: "--json", Type: TypeBool, CLIOnly: true, Desc: "Output the summary or comparison as JSON."},
+		},
+		CLIExample: "wanctl stats\n  wanctl stats --since 7d --compare v0.31.0\n  wanctl stats --since 24h --compare 24h --json",
 	},
 	{
 		Name:       "label",

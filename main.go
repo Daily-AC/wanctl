@@ -64,6 +64,7 @@ func cmdHelp(args []string) error {
 }
 
 func main() {
+	client.SetDefaultVersion(buildVersion)
 	if len(os.Args) == 3 && os.Args[1] == "__desktop-pipe" {
 		os.Exit(desktop.PipeHelperMain(os.Args[2]))
 	}
@@ -119,6 +120,8 @@ func main() {
 		"label":             func() error { return cmdLabel(rest) },
 		"login":             func() error { return cmdLogin(ctx, rest) },
 		"config":            func() error { return cmdConfig(rest) },
+		"doctor":            func() error { return cmdDoctor(ctx, rest) },
+		"stats":             func() error { return cmdStats(rest) },
 		"docs":              func() error { return cmdDocs(ctx, rest) },
 		"friends":           func() error { return cmdFriends(ctx, rest) },
 		"share":             func() error { return cmdShare(ctx, rest) },
@@ -256,6 +259,7 @@ func cmdAgent(ctx context.Context, args []string) error {
 			path = updater.binaryPath()
 		}
 		over, err := restartAgentForUpdate(path, os.Args, lock)
+		ag.RecordUpdate(buildVersion, ag.InstalledVersion(), err == nil)
 		if err != nil {
 			return err
 		}

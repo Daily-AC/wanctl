@@ -24,6 +24,6 @@ USAGE: wanctl <command> [flags]   ·   wanctl help <command>  explains one
   push        copy a local file to a device
   pull        copy a file from a device to this machine
  MORE  id agent update version mcp docs friends scoped-token share act config
-       label admin portal-admins relay portal workspace
+       doctor stats label admin portal-admins relay portal workspace
 Defaults: relay=https://wanctl-relay.z10.dev
           portal=https://wanctl.z10.dev  ('wanctl config set' to change)
