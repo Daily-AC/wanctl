@@ -65,6 +65,11 @@ func (r *Relay) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/docs/groups/delete", r.docsAdminHandler(r.docsDeleteGroup, false))
 	mux.HandleFunc("/admin/docs/articles", r.docsAdminHandler(r.docsUpsertArticle, true))
 	mux.HandleFunc("/admin/docs/articles/delete", r.docsAdminHandler(r.docsDeleteArticle, false))
+	mux.HandleFunc("/admin/telemetry-pref", r.adminTelemetryPref)
+	mux.HandleFunc("/admin/metrics", r.adminMetrics)
+	mux.HandleFunc("/admin/metrics/summary", r.adminMetricsSummary)
+	mux.HandleFunc("/admin/metrics/ingest", r.adminMetricsIngest)
+	mux.HandleFunc("/admin/contact-emails/confirmed", r.adminContactEmailsConfirmed)
 }
 
 func (r *Relay) adminLogs(w http.ResponseWriter, req *http.Request) {
@@ -454,6 +459,41 @@ func (r *Relay) adminAudit(w http.ResponseWriter, req *http.Request) {
 	}
 	out, err := r.admin.ListAudit(req.URL.Query().Get("namespace"))
 	writeJSONOrError(w, map[string]any{"audit": out}, err)
+}
+
+// ConfirmedContactRecipient represents one active, email-confirmed user eligible
+// for operator notices via GET /admin/contact-emails/confirmed.
+type ConfirmedContactRecipient struct {
+	Namespace string `json:"namespace"`
+	Provider  string `json:"provider"`
+	Subject   string `json:"subject"`
+	Name      string `json:"name,omitempty"`
+	Address   string `json:"address"`
+}
+
+// ContactEmailAdminStore is an optional interface implemented by PGStore so
+// existing AdminStore mocks do not need to be altered.
+type ContactEmailAdminStore interface {
+	ListConfirmedContactEmails() ([]ConfirmedContactRecipient, error)
+}
+
+func (r *Relay) adminContactEmailsConfirmed(w http.ResponseWriter, req *http.Request) {
+	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodGet) {
+		return
+	}
+	store, ok := requireStore[ContactEmailAdminStore](w, r.admin, "confirmed contact emails are not supported by the admin store")
+	if !ok {
+		return
+	}
+	recipients, err := store.ListConfirmedContactEmails()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if recipients == nil {
+		recipients = []ConfirmedContactRecipient{}
+	}
+	writeJSON(w, map[string]any{"recipients": recipients})
 }
 
 // --- PGStore admin operations ---

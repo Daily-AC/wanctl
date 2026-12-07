@@ -200,6 +200,7 @@ func TestEmbeddedMigrationsApplyEveryVersion(t *testing.T) {
 		{15, "ADD COLUMN wanctl_version"},
 		{16, "CREATE TABLE scoped_tokens"},
 		{17, "docs_group_id_fkey"},
+		{18, "telemetry_events"},
 	}
 	if len(state.committedBodies) != len(want) {
 		t.Fatalf("applied %d migrations, want %d: %#v",

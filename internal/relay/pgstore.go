@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
+	"wanctl/internal/relay/contact"
 	"wanctl/internal/relay/pgutil"
 	"wanctl/internal/relay/upstream"
 
@@ -119,3 +121,46 @@ func execAffected(db sqlExecer, query string, args ...any) (int64, error) {
 func optionalRow(err error) (bool, error)   { return pgutil.OptionalRow(err) }
 func nullTimePtr(t sql.NullTime) *time.Time { return pgutil.NullTimePtr(t) }
 func nullTime(t sql.NullTime) any           { return pgutil.NullTime(t) }
+
+var _ ContactEmailAdminStore = (*PGStore)(nil)
+
+// ListConfirmedContactEmails returns confirmed, valid, non-noreply contact
+// addresses for enabled user accounts, deduplicated per (namespace, address).
+func (p *PGStore) ListConfirmedContactEmails() ([]ConfirmedContactRecipient, error) {
+	rows, err := scanRows(p.db, func(r rowScanner) (ConfirmedContactRecipient, error) {
+		var rec ConfirmedContactRecipient
+		err := r.Scan(&rec.Namespace, &rec.Provider, &rec.Subject, &rec.Name, &rec.Address)
+		return rec, err
+	}, `SELECT u.namespace, c.provider, c.subject, COALESCE(NULLIF(u.name, ''), u.namespace), c.address
+	      FROM contact_emails c
+	      JOIN users u
+	        ON u.provider = c.provider
+	       AND u.provider_subject = c.subject
+	     WHERE c.confirmed_at IS NOT NULL
+	       AND u.disabled_at IS NULL
+	     ORDER BY u.namespace, c.address`)
+	if err != nil {
+		return nil, err
+	}
+
+	type dedupeKey struct {
+		ns   string
+		addr string
+	}
+	seen := make(map[dedupeKey]struct{}, len(rows))
+	out := make([]ConfirmedContactRecipient, 0, len(rows))
+	for _, rec := range rows {
+		validAddr, err := contact.ValidateAddress(rec.Address)
+		if err != nil {
+			continue
+		}
+		rec.Address = validAddr
+		key := dedupeKey{ns: rec.Namespace, addr: strings.ToLower(validAddr)}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, rec)
+	}
+	return out, nil
+}
