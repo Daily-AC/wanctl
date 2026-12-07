@@ -24,6 +24,7 @@ func (r *Relay) registerUser(mux *http.ServeMux) {
 	mux.HandleFunc("/u/notify", r.userNotify)
 	mux.HandleFunc("/u/notify/test", r.userNotifyTest)
 	mux.HandleFunc("/u/devices/notify", r.userDeviceNotify)
+	mux.HandleFunc("/u/telemetry-pref", r.userTelemetryPref)
 }
 
 func (r *Relay) requireUserStore(w http.ResponseWriter, req *http.Request) (string, bool) {

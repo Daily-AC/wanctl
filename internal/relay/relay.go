@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -81,6 +82,8 @@ type Relay struct {
 	admin           AdminStore
 	aliases         DeviceAliasStore
 	notifyStore     NotifyStore
+	telemetryStore  TelemetryStore
+	contactAdmin    ContactEmailAdminStore
 	notifySend      webhookSender
 	docs            DocsStore
 	mcpHandler      http.Handler
@@ -90,6 +93,15 @@ type Relay struct {
 	latestStable    string
 	portalNS        string
 	logs            *serverlog.Buffer
+	upstreamSet     bool
+	upstreamURL     string
+	upstreamSecret  string
+	upstreamClient  *http.Client
+
+	telemetrySweepOnce sync.Once
+	telemetryStopOnce  sync.Once
+	telemetryLastSweep atomic.Int64
+	telemetrySweepStop chan struct{}
 
 	versionWriteInterval time.Duration
 	versionsMu           sync.Mutex
@@ -126,17 +138,18 @@ type Relay struct {
 // New constructs a Relay backed by the given TokenStore.
 func New(ts TokenStore) *Relay {
 	return &Relay{
-		ts:           ts,
-		agents:       map[string]*agentConn{},
-		pending:      map[string]*pendingSession{},
-		hagents:      map[string]*httpAgent{},
-		hsess:        map[string]*httpSession{},
-		resident:     newResidency(),
-		maxSessions:  httpSessionsTotal,
-		enrollCodes:  map[string]*enrollCode{},
-		notifyDedupe: map[notifyDedupeKey]time.Time{},
-		notifySend:   notify.NewSender(notify.Options{}),
-		clock:        httpstream.RealClock{},
+		ts:                 ts,
+		agents:             map[string]*agentConn{},
+		pending:            map[string]*pendingSession{},
+		hagents:            map[string]*httpAgent{},
+		hsess:              map[string]*httpSession{},
+		resident:           newResidency(),
+		maxSessions:        httpSessionsTotal,
+		enrollCodes:        map[string]*enrollCode{},
+		notifyDedupe:       map[notifyDedupeKey]time.Time{},
+		notifySend:         notify.NewSender(notify.Options{}),
+		clock:              httpstream.RealClock{},
+		telemetrySweepStop: make(chan struct{}),
 	}
 }
 
@@ -190,6 +203,8 @@ func (r *Relay) Handler() http.Handler {
 	mux.HandleFunc("/h/close", r.handleHClose)
 	mux.HandleFunc("/h/deregister", r.handleHDeregister)
 	mux.HandleFunc("/enroll/exchange", r.handleEnrollExchange)
+	mux.HandleFunc("/metrics/ingest", r.handleMetricsIngest)
+	r.registerDiag(mux)
 	r.registerDocs(mux)
 	r.registerAdmin(mux)
 	r.registerAccess(mux)
@@ -197,6 +212,9 @@ func (r *Relay) Handler() http.Handler {
 	r.registerUser(mux)
 	r.registerDist(mux)
 	r.registerOAuth(mux)
+	if r.telemetryStore != nil {
+		r.startTelemetrySweeper()
+	}
 	if r.mcpHandler != nil {
 		// /wanctl-mcp aliases /mcp for deployments whose edge proxy claims /mcp.
 		mux.Handle("/mcp", r.mcpHandler)
@@ -293,6 +311,10 @@ func bodyCapFor(path string) int64 {
 	switch {
 	case path == "/h/up", path == "/h/close":
 		return 0
+	case path == "/metrics/ingest", path == "/admin/metrics/ingest":
+		return limits.RelayMetricsBodyBytes
+	case path == "/diag/up":
+		return diagMaxBytes + 4096
 	case strings.HasPrefix(path, "/mcp"), strings.HasPrefix(path, "/wanctl-mcp"):
 		return limits.RelayMCPBodyBytes
 	case strings.HasPrefix(path, "/docs/"), strings.HasPrefix(path, "/admin/docs/"):
@@ -316,6 +338,8 @@ func (r *Relay) SetAdmin(a AdminStore) {
 	r.admin = a
 	r.aliases, _ = a.(DeviceAliasStore)
 	r.notifyStore, _ = a.(NotifyStore)
+	r.telemetryStore, _ = a.(TelemetryStore)
+	r.contactAdmin, _ = a.(ContactEmailAdminStore)
 }
 
 // SetNotifySender replaces outbound delivery, primarily for deterministic tests.
