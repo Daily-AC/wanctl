@@ -41,6 +41,7 @@ var archPackageLayers = map[string]int{
 	"internal/catalog":        0,
 	"internal/clientip":       0,
 	"internal/delegation":     0,
+	"internal/filecodec":      0,
 	"internal/httpstream":     0,
 	"internal/limits":         0,
 	"internal/mcpauth":        0,

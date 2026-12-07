@@ -129,6 +129,18 @@ func (c *Client) RecordTransfer(ev metrics.TransferEvent) {
 	})
 }
 
+func (c *Client) recordTransfer(ctx context.Context, dir string, bytesRaw, bytesWire int64, compressed bool, duration time.Duration) {
+	c.RecordTransfer(metrics.TransferEvent{
+		Dir:        dir,
+		Path:       c.telemetryPath(),
+		BytesRaw:   bytesRaw,
+		BytesWire:  bytesWire,
+		Compressed: compressed,
+		DurationMS: duration.Milliseconds(),
+	})
+	c.FlushTelemetryBestEffort(ctx)
+}
+
 // RecordRouting appends a sanitized routing event to <config>/logs/metrics.jsonl.
 func (c *Client) RecordRouting(ev metrics.RoutingEvent) {
 	c.recordMetricEvent(metrics.Event{
