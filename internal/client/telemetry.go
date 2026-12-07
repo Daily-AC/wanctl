@@ -124,9 +124,9 @@ type netConnUnwrapper interface {
 	NetConn() net.Conn
 }
 
-func applyConnTransferStats(conn any, dir string, ev *metrics.TransferEvent) {
-	if conn == nil || ev == nil {
-		return
+func unwrapHTTPConn(conn any) net.Conn {
+	if conn == nil {
+		return nil
 	}
 	var nc net.Conn
 	if u, ok := conn.(netConnUnwrapper); ok {
@@ -135,10 +135,24 @@ func applyConnTransferStats(conn any, dir string, ev *metrics.TransferEvent) {
 		nc = c
 	}
 	if nc == nil {
+		return nil
+	}
+	return unwrapTimedConn(nc)
+}
+
+func resetConnTransferStats(conn any) {
+	if nc := unwrapHTTPConn(conn); nc != nil {
+		httpconn.ResetTransferStats(nc)
+	}
+}
+
+func applyConnTransferStats(conn any, dir string, ev *metrics.TransferEvent) {
+	if ev == nil {
 		return
 	}
-	nc = unwrapTimedConn(nc)
-	httpconn.TakeTransferStatsForDir(nc, dir).ApplyTo(ev)
+	if nc := unwrapHTTPConn(conn); nc != nil {
+		httpconn.TakeTransferStatsForDir(nc, dir).ApplyTo(ev)
+	}
 }
 
 func (c *Client) recordTransfer(ctx context.Context, conn any, dir string, bytesRaw, bytesWire int64, compressed bool, duration time.Duration) {

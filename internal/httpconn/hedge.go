@@ -365,8 +365,10 @@ func (c *conn) hedgeMedian() time.Duration {
 }
 
 // tryAcquireLane takes a free bulk lane (1..laneCount-1) without blocking.
-// It never uses lane 0.
-func (c *conn) tryAcquireLane(direction, start int) (int, bool) {
+// When all bulk lanes are busy, it returns a wake channel captured under
+// c.laneMu so callers never miss a concurrent releaseLane wakeup. It never uses
+// lane 0.
+func (c *conn) tryAcquireLane(direction, start int) (int, bool, <-chan struct{}) {
 	if start < 1 || start >= laneCount {
 		start = 1
 	}
@@ -375,17 +377,10 @@ func (c *conn) tryAcquireLane(direction, start int) (int, bool) {
 	for i, j := start, 0; j < laneCount-1; i, j = nextBulkLane(i), j+1 {
 		if c.laneBusy[direction][i] == 0 {
 			c.laneBusy[direction][i] = 1
-			return i, true
+			return i, true, nil
 		}
 	}
-	return 0, false
-}
-
-func (c *conn) laneWakeChan() <-chan struct{} {
-	c.laneMu.Lock()
-	ch := c.laneWake
-	c.laneMu.Unlock()
-	return ch
+	return 0, false, c.laneWake
 }
 
 type batchSyncState struct {
@@ -458,14 +453,14 @@ func (c *conn) runPollCoordinator(b *downBatch, ack, want uint64, limit int) {
 		winner       *downResult
 	)
 
-	tryStartHedge := func() {
+	tryStartHedge := func() <-chan struct{} {
 		if hedgeStarted || b.ctx.Err() != nil {
-			return
+			return nil
 		}
 		start := nextBulkLane(max(1, int(origLane.Load())))
-		lane, ok := c.tryAcquireLane(1, start)
+		lane, ok, wake := c.tryAcquireLane(1, start)
 		if !ok {
-			return
+			return wake
 		}
 		hedgeStarted = true
 		inFlight++
@@ -474,6 +469,7 @@ func (c *conn) runPollCoordinator(b *downBatch, ack, want uint64, limit int) {
 			res := c.downPollHedge(hedgeCtx, ack, want, limit, lane, &hedgeLane)
 			ch <- indexedPollResult{res: res, fromHedge: true}
 		}()
+		return nil
 	}
 
 	for winner == nil && b.ctx.Err() == nil {
@@ -498,10 +494,7 @@ func (c *conn) runPollCoordinator(b *downBatch, ack, want uint64, limit int) {
 			fastReady := laterArrived && (fastFired || elapsed >= fastDelay)
 			slowReady := slowFired || elapsed >= slowDelay
 			if fastReady || slowReady {
-				tryStartHedge()
-				if !hedgeStarted {
-					laneWakeCh = c.laneWakeChan()
-				}
+				laneWakeCh = tryStartHedge()
 			}
 		}
 
@@ -588,7 +581,7 @@ func (c *conn) downPollHedge(ctx context.Context, ack, want uint64, limit int, i
 				return downResult{want: want, err: ctx.Err()}
 			}
 			var ok bool
-			lane, ok = c.tryAcquireLane(1, nextBulkLane(lane))
+			lane, ok, _ = c.tryAcquireLane(1, nextBulkLane(lane))
 			if !ok {
 				return downResult{want: want, err: context.Canceled}
 			}

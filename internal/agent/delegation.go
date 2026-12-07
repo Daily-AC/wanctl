@@ -11,6 +11,7 @@ import (
 	"wanctl/internal/desktop"
 	"wanctl/internal/eventlog"
 	"wanctl/internal/protocol"
+	"wanctl/internal/relayhttp"
 	"wanctl/internal/sessionauth"
 )
 
@@ -45,7 +46,7 @@ func (a *Agent) relayCheckNoContent(ctx context.Context, path string, query url.
 		return false
 	}
 	admission.SetBearer(req, a.opts.Token)
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := (&http.Client{Transport: relayhttp.Shared(), Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
 		return false
 	}

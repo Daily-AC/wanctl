@@ -60,6 +60,7 @@ func (c *Client) pushReader(ctx context.Context, target, remotePath string, r io
 		if err != nil {
 			return err
 		}
+		resetConnTransferStats(lease.conn)
 		lease.armCancel(ctx)
 		start := time.Now()
 		bytesWire, compressed, err := pushOver(lease.conn, remotePath, r, size, mode)
@@ -323,6 +324,7 @@ func (c *Client) Pull(ctx context.Context, target, remotePath, local string) err
 		if err != nil {
 			return err
 		}
+		resetConnTransferStats(lease.conn)
 		lease.armCancel(ctx)
 		if err := protocol.WriteMessage(lease.conn, protocol.Message{
 			Kind:   protocol.KindFileGet,

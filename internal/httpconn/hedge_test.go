@@ -694,3 +694,47 @@ func TestMetricsObserverAndTransferStats(t *testing.T) {
 		t.Fatalf("ApplyTo mismatch: ev=%+v taken=%+v", ev, taken)
 	}
 }
+
+func TestTryAcquireLaneWakeChanNoLostWakeup(t *testing.T) {
+	c := &conn{
+		laneWake: make(chan struct{}),
+	}
+
+	// Saturate all bulk lanes (1..laneCount-1).
+	for lane := 1; lane < laneCount; lane++ {
+		got, ok, wake := c.tryAcquireLane(1, lane)
+		if !ok || got != lane || wake != nil {
+			t.Fatalf("initial tryAcquireLane(%d) = (%d, %v, %v), want (%d, true, nil)", lane, got, ok, wake, lane)
+		}
+	}
+
+	// When saturated, tryAcquireLane must return a non-nil wake channel.
+	if lane, ok, wake := c.tryAcquireLane(1, 1); ok || lane != 0 || wake == nil {
+		t.Fatalf("saturated tryAcquireLane = (%d, %v, %v), want (0, false, non-nil)", lane, ok, wake)
+	}
+
+	// Hammer concurrent releaseLane + tryAcquireLane/wake under -race: waiting on
+	// the wake channel returned atomically by tryAcquireLane must never miss a wakeup.
+	const iterations = 200
+	for i := 0; i < iterations; i++ {
+		_, ok, wake := c.tryAcquireLane(1, 1)
+		if ok {
+			t.Fatalf("iter %d: unexpected free lane", i)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.releaseLane(1, 1)
+		}()
+		select {
+		case <-wake:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: lost wakeup waiting on wake channel", i)
+		}
+		<-done
+		got, ok2, wake2 := c.tryAcquireLane(1, 1)
+		if !ok2 || got != 1 || wake2 != nil {
+			t.Fatalf("iter %d: re-acquire after wake = (%d, %v, %v), want (1, true, nil)", i, got, ok2, wake2)
+		}
+	}
+}

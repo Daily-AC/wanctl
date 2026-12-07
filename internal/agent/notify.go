@@ -18,6 +18,7 @@ import (
 	"wanctl/internal/admission"
 	"wanctl/internal/console"
 	"wanctl/internal/eventlog"
+	"wanctl/internal/relayhttp"
 )
 
 const (
@@ -89,7 +90,7 @@ func (a *Agent) notifyHTTPClient() *http.Client {
 	if a.notifyClient != nil {
 		return a.notifyClient
 	}
-	return &http.Client{Timeout: 5 * time.Second}
+	return &http.Client{Transport: relayhttp.Shared(), Timeout: 5 * time.Second}
 }
 
 func (a *Agent) reportNotify(report agentEventReport) {
