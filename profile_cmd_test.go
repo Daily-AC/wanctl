@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"wanctl/internal/apppaths"
 	"wanctl/internal/config"
 	"wanctl/internal/policy"
+	"wanctl/internal/relayhttp"
 	"wanctl/internal/transport"
 )
 
@@ -363,9 +367,22 @@ func TestPeersAndStatusAllProfiles(t *testing.T) {
 }
 
 func TestAgentStartCommandForwardsNonDefaultProfile(t *testing.T) {
+	t.Setenv(apppaths.EnvProfile, "work")
 	defCmd := agentStartCommand("/usr/local/bin/wanctl", apppaths.DefaultProfile)
-	if slices.Contains(defCmd.Args, "--profile") {
-		t.Fatalf("default profile agentStartCommand included --profile: %v", defCmd.Args)
+	if !slices.Equal(defCmd.Args[1:], []string{"agent", "--profile", "default"}) {
+		t.Fatalf("default profile agentStartCommand args = %v", defCmd.Args[1:])
+	}
+	defEnvCount := 0
+	for _, kv := range defCmd.Env {
+		if strings.HasPrefix(kv, apppaths.EnvProfile+"=") {
+			defEnvCount++
+			if kv != apppaths.EnvProfile+"=default" {
+				t.Fatalf("unexpected %s in default env: %q", apppaths.EnvProfile, kv)
+			}
+		}
+	}
+	if defEnvCount != 1 {
+		t.Fatalf("expected exactly 1 %s entry in default env, got %d", apppaths.EnvProfile, defEnvCount)
 	}
 
 	t.Setenv(apppaths.EnvProfile, "stale-env")
@@ -384,6 +401,198 @@ func TestAgentStartCommandForwardsNonDefaultProfile(t *testing.T) {
 	}
 	if foundProfileEnv != 1 {
 		t.Fatalf("expected exactly 1 %s entry in env, got %d", apppaths.EnvProfile, foundProfileEnv)
+	}
+}
+
+func TestServiceInstallPinsProfileAcrossPlatforms(t *testing.T) {
+	extra, err := serviceAgentArgs("box", "", "", "https://relay.example.org", "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("systemd", func(t *testing.T) {
+		body, err := systemdUnitBodyWithProfile("/usr/local/bin/wanctl", extra, "", "work")
+		if err != nil {
+			t.Fatalf("systemdUnitBodyWithProfile: %v", err)
+		}
+		if !strings.Contains(body, "--profile work") {
+			t.Fatalf("systemd unit missing --profile work:\n%s", body)
+		}
+		if !strings.Contains(body, `Environment="WANCTL_PROFILE=work"`) {
+			t.Fatalf("systemd unit missing WANCTL_PROFILE=work:\n%s", body)
+		}
+	})
+
+	t.Run("launchd", func(t *testing.T) {
+		plist, err := macPlistBodyWithProfile("/usr/local/bin/wanctl", extra, "/tmp/work/agent.log", "http://127.0.0.1:7890", "work")
+		if err != nil {
+			t.Fatalf("macPlistBodyWithProfile: %v", err)
+		}
+		for _, want := range []string{
+			"<string>--profile</string>",
+			"<string>work</string>",
+			"<key>WANCTL_PROXY</key>",
+			"<key>WANCTL_PROFILE</key>",
+		} {
+			if !strings.Contains(plist, want) {
+				t.Fatalf("launchd plist missing %q:\n%s", want, plist)
+			}
+		}
+		var doc any
+		if err := xml.NewDecoder(strings.NewReader(plist)).Decode(&doc); err != nil {
+			t.Fatalf("launchd plist XML invalid: %v\n%s", err, plist)
+		}
+	})
+
+	t.Run("windows_task", func(t *testing.T) {
+		doc, err := winTaskXMLWithProfile(`LAB\alice`, `C:\Windows\System32\conhost.exe`, `C:\wanctl\wanctl.exe`, extra, "work")
+		if err != nil {
+			t.Fatalf("winTaskXMLWithProfile: %v", err)
+		}
+		dec := xml.NewDecoder(strings.NewReader(doc))
+		dec.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
+		var parsed struct {
+			Arguments string `xml:"Actions>Exec>Arguments"`
+		}
+		if err := dec.Decode(&parsed); err != nil {
+			t.Fatalf("winTaskXML decode: %v", err)
+		}
+		if !strings.Contains(parsed.Arguments, `"--profile" "work"`) {
+			t.Fatalf("windows task arguments missing --profile work: %q", parsed.Arguments)
+		}
+	})
+
+	t.Run("rejects_invalid_profile", func(t *testing.T) {
+		if _, err := serviceAgentArgsWithProfile(extra, "../bad"); err == nil {
+			t.Fatal("accepted invalid profile")
+		}
+	})
+}
+
+func TestPeersAllProfilesIsolatesPerProfileProxy(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("WANCTL_CONFIG_DIR", base)
+	t.Setenv(apppaths.EnvProfile, "")
+	t.Setenv("WANCTL_TOKEN", "")
+	t.Setenv("WANCTL_RELAY", "")
+	t.Setenv("WANCTL_PROXY", "")
+	t.Cleanup(func() {
+		_ = apppaths.SetActiveProfile("")
+		relayhttp.SetDefaultProxyFunc(nil)
+	})
+	_ = apppaths.SetActiveProfile("")
+
+	// Obtain a guaranteed-closed port for default profile's dead proxy.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadProxyAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	p1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-p1" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"namespace": "p1-ns",
+			"devices":   []string{"p1-box"},
+		})
+	}))
+	defer p1Srv.Close()
+
+	defSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"namespace": "def-ns",
+			"devices":   []string{"def-box"},
+		})
+	}))
+	defer defSrv.Close()
+
+	if err := config.SaveSetting("relay", defSrv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveSetting("proxy", "http://"+deadProxyAddr); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveToken("tok-def"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate active profile's proxy wired into relayhttp.Shared().
+	relayhttp.SetDefaultProxyFunc(config.ProxyFunc())
+
+	if _, err := config.CreateProfile("p1", p1Srv.URL, "", "http"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "profiles", "p1", "token"), []byte("tok-p1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "profiles", "p1", "proxy"), []byte("none\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, _, err := captureStdio(t, func() error {
+		return cmdPeers(context.Background(), []string{"--all-profiles"})
+	})
+	if err != nil {
+		t.Fatalf("cmdPeers --all-profiles: %v", err)
+	}
+	if !strings.Contains(out, "[profile: default]\n  error:") {
+		t.Fatalf("expected default profile to fail via dead proxy, got:\n%s", out)
+	}
+	if !strings.Contains(out, "[profile: p1]\n  p1-box") {
+		t.Fatalf("expected p1 (proxy=none) to succeed independently of default's dead proxy, got:\n%s", out)
+	}
+}
+
+func TestUpdateAndSuccessorPreserveProfileContext(t *testing.T) {
+	t.Setenv(apppaths.EnvProfile, "stale")
+	cmd := managedRestartCommand("/usr/local/bin/wanctl", 4321, "work")
+	if !slices.Equal(cmd.Args[1:], []string{"__restart-managed", "--profile", "work", "4321"}) {
+		t.Fatalf("managedRestartCommand args = %v", cmd.Args[1:])
+	}
+	foundEnv := false
+	for _, kv := range cmd.Env {
+		if kv == apppaths.EnvProfile+"=work" {
+			foundEnv = true
+		}
+	}
+	if !foundEnv {
+		t.Fatalf("managedRestartCommand env missing %s=work: %v", apppaths.EnvProfile, cmd.Env)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		osArgs []string
+		want   []string
+	}{
+		{
+			name:   "profile before agent with space",
+			osArgs: []string{"wanctl", "--profile", "work", "agent", "--relay", "https://r.example"},
+			want:   []string{"--profile", "work", "--relay", "https://r.example"},
+		},
+		{
+			name:   "profile before agent with equals",
+			osArgs: []string{"wanctl", "--profile=work", "agent", "--managed"},
+			want:   []string{"--profile=work", "--managed"},
+		},
+		{
+			name:   "profile named agent",
+			osArgs: []string{"wanctl", "--profile", "agent", "agent", "--relay", "https://r.example"},
+			want:   []string{"--profile", "agent", "--relay", "https://r.example"},
+		},
+		{
+			name:   "profile after agent",
+			osArgs: []string{"wanctl", "agent", "--profile", "work", "--relay", "https://r.example"},
+			want:   []string{"--profile", "work", "--relay", "https://r.example"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := successorArgs(tc.osArgs); !slices.Equal(got, tc.want) {
+				t.Fatalf("successorArgs(%q) = %q, want %q", tc.osArgs, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -22,6 +22,13 @@ func cmdSupervise(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	prof, _, err := apppaths.ActiveProfile()
+	if err != nil {
+		return err
+	}
+	if prof != "" {
+		_ = os.Setenv(apppaths.EnvProfile, prof)
+	}
 	logf, _, err := openAgentLog()
 	if err != nil {
 		return err
@@ -30,7 +37,11 @@ func cmdSupervise(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	exitWithParent(cancel)
-	return superviseLoop(ctx, self, append([]string{"agent", "--managed"}, args...), logf)
+	agentArgs := []string{"agent", "--managed"}
+	if prof != "" {
+		agentArgs = append(agentArgs, "--profile", prof)
+	}
+	return superviseLoop(ctx, self, append(agentArgs, args...), logf)
 }
 
 func superviseLoop(ctx context.Context, self string, agentArgs []string, out io.Writer) error {
@@ -117,11 +128,11 @@ func cmdStart(ctx context.Context) error {
 
 func agentStartCommand(self, prof string) *exec.Cmd {
 	agentArgs := []string{"agent"}
-	if prof != "" && prof != apppaths.DefaultProfile {
+	if prof != "" {
 		agentArgs = append(agentArgs, "--profile", prof)
 	}
 	cmd := selfCommand(self, agentArgs...)
-	if prof != "" && prof != apppaths.DefaultProfile {
+	if prof != "" {
 		cmd.Env = withEnvVar(os.Environ(), apppaths.EnvProfile, prof)
 	}
 	return cmd

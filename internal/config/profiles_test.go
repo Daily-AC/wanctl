@@ -75,6 +75,19 @@ func TestCreateUseInspectRemoveProfileIsolation(t *testing.T) {
 	if !workInfo.Active || workInfo.Relay != "https://work-relay.example" || workInfo.Portal != "https://work-portal.example" || workInfo.Transport != "ws" || workInfo.Token != "tok-work-secret" {
 		t.Fatalf("InspectProfile(work) = %+v", workInfo)
 	}
+	if workInfo.RelayNode != "auto" {
+		t.Fatalf("default RelayNode = %q, want auto", workInfo.RelayNode)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "relay-node"), []byte("ls\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workInfo2, err := InspectProfile("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workInfo2.RelayNode != "ls" {
+		t.Fatalf("workInfo2.RelayNode = %q, want ls", workInfo2.RelayNode)
+	}
 	personalInfo, err := InspectProfile("personal")
 	if err != nil {
 		t.Fatal(err)

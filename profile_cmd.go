@@ -13,6 +13,7 @@ import (
 	"wanctl/internal/apppaths"
 	"wanctl/internal/client"
 	"wanctl/internal/config"
+	"wanctl/internal/relayhttp"
 )
 
 const profileHelp = `wanctl profile list                                  列出所有档案
@@ -213,6 +214,7 @@ func profileShow(args []string) error {
 	fmt.Printf("transport: %s\n", orDefault(info.Transport, "(default)"))
 	fmt.Printf("proxy:     %s\n", orDefault(info.Proxy, "(unset)"))
 	fmt.Printf("telemetry: %s\n", orDefault(info.Telemetry, "off"))
+	fmt.Printf("relay_node:%s\n", " "+orDefault(info.RelayNode, "auto"))
 	fmt.Printf("login:     %s\n", loginLine)
 	fmt.Printf("agent:     %s\n", agentLine)
 	if info.DeviceID != "" {
@@ -253,7 +255,11 @@ func cmdPeersAllProfiles(ctx context.Context) error {
 				qctx, cancel = context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
 			}
+			tr := relayhttp.New(nil)
+			tr.SetProxyFunc(config.ProfileProxyFunc(p.Proxy))
+			defer tr.CloseIdleConnections()
 			c := client.NewWith(nil, nil, p.Relay, p.Token, p.Transport)
+			c.SetHTTPTransport(tr)
 			view, err := c.PeersAndShared(qctx)
 			results[idx] = profilePeersResult{info: p, view: view, err: err}
 		}(i, info)

@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +25,7 @@ type ProfileInfo struct {
 	AutoUpdate   string `json:"auto_update,omitempty"`
 	Proxy        string `json:"proxy,omitempty"`
 	Telemetry    string `json:"telemetry,omitempty"`
+	RelayNode    string `json:"relay_node,omitempty"`
 	DeviceID     string `json:"device_id,omitempty"`
 	LoggedIn     bool   `json:"logged_in"`
 	Token        string `json:"-"` // internal only; never serialize
@@ -162,6 +165,10 @@ func InspectProfile(name string) (ProfileInfo, error) {
 	if tel == "" {
 		tel = DefaultTelemetry
 	}
+	relayNode := readTrimmedAt(dir, "relay-node")
+	if relayNode == "" {
+		relayNode = "auto"
+	}
 	pid, running := AgentRunningInDir(dir)
 	info := ProfileInfo{
 		Name:         name,
@@ -173,6 +180,7 @@ func InspectProfile(name string) (ProfileInfo, error) {
 		AutoUpdate:   autoUp,
 		Proxy:        readTrimmedAt(dir, "proxy"),
 		Telemetry:    tel,
+		RelayNode:    relayNode,
 		DeviceID:     readTrimmedAt(dir, "device_id"),
 		LoggedIn:     tok != "",
 		Token:        tok,
@@ -215,4 +223,26 @@ func writeTrimmedAt(dir, name, value string) error {
 func readIntAt(dir, name string) int {
 	n, _ := strconv.Atoi(readTrimmedAt(dir, name))
 	return n
+}
+
+// ProfileProxyFunc returns an http.Transport Proxy resolver scoped to rawProxy
+// (overridden by WANCTL_PROXY env when set, or falling back to
+// http.ProxyFromEnvironment when both are unset).
+func ProfileProxyFunc(rawProxy string) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		v := os.Getenv(envProxy)
+		if v == "" {
+			v = strings.TrimSpace(rawProxy)
+		}
+		if v == "" {
+			return http.ProxyFromEnvironment(req)
+		}
+		if v == ProxyNone {
+			return nil, nil
+		}
+		if err := ValidateProxy(v); err != nil {
+			return nil, err
+		}
+		return url.Parse(v)
+	}
 }
