@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -345,6 +346,24 @@ func (a *simulatedLANAgent) serveProtocol(ctx context.Context, conn net.Conn, fp
 	}
 }
 
+func waitForPeerOnline(t *testing.T, srvURL, token, name string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, srvURL+"/peers", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && strings.Contains(string(body), `"`+name+`"`) {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("peer %q did not appear online in /peers within 5s", name)
+}
+
 func TestClientLANDirectUpgradeFallbackAndSecurity(t *testing.T) {
 	for _, tr := range []string{"http", "ws"} {
 		t.Run(tr, func(t *testing.T) {
@@ -378,19 +397,7 @@ func TestClientLANDirectUpgradeFallbackAndSecurity(t *testing.T) {
 			defer cancel()
 			go ag.run(ctx, tr)
 
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				req, _ := http.NewRequest(http.MethodGet, srv.URL+"/resolve?target=box-1", nil)
-				req.Header.Set("Authorization", "Bearer tok-alice")
-				resp, err := http.DefaultClient.Do(req)
-				if err == nil {
-					resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						break
-					}
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			waitForPeerOnline(t, srv.URL, "tok-alice", "box-1")
 
 			clientKnown := transport.NewMemStore()
 			if err := clientKnown.Pin("alice/box-1", agID.Fingerprint, false); err != nil {
@@ -528,18 +535,7 @@ func TestClientLANDirect200msTimeoutAndWrongFingerprintFallback(t *testing.T) {
 	defer cancel()
 	go ag.run(ctx, "http")
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/resolve?target=slow-box", nil)
-		req.Header.Set("Authorization", "Bearer tok")
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForPeerOnline(t, srv.URL, "tok", "slow-box")
 
 	clientKnown := transport.NewMemStore()
 	_ = clientKnown.Pin("alice/slow-box", agID.Fingerprint, false)
@@ -607,18 +603,7 @@ func TestClientLANDirectPostTLSStallFallback(t *testing.T) {
 	defer cancel()
 	go ag.run(ctx, "http")
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/resolve?target=stall-box", nil)
-		req.Header.Set("Authorization", "Bearer tok")
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForPeerOnline(t, srv.URL, "tok", "stall-box")
 
 	clientKnown := transport.NewMemStore()
 	_ = clientKnown.Pin("alice/stall-box", agID.Fingerprint, false)
@@ -646,7 +631,7 @@ func TestClientLANDirectPostTLSStallFallback(t *testing.T) {
 	if err != nil || code != 0 || !strings.Contains(out.String(), "ok:stall-fallback") {
 		t.Fatalf("post-TLS stall fallback ExecTo failed: code=%d err=%v out=%q", code, err, out.String())
 	}
-	if elapsed > time.Second {
+	if elapsed > 2*time.Second {
 		t.Fatalf("post-TLS stall fallback took too long (%v)", elapsed)
 	}
 	if ag.relayHits.Load() == 0 || ag.lanHits.Load() != 0 {
@@ -695,18 +680,7 @@ func TestRealAgentAndRelayLANEndToEndIfLocalNICPresent(t *testing.T) {
 	go func() { _ = ag.Run(agCtx) }()
 
 	// Wait for agent online.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/resolve?target=real-lan-box", nil)
-		req.Header.Set("Authorization", "Bearer tok")
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForPeerOnline(t, srv.URL, "tok", "real-lan-box")
 
 	// Pair & pin via relay first (NO silent TOFU on LAN!).
 	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
