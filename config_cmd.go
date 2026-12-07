@@ -25,7 +25,7 @@ func cmdConfig(args []string) error {
 }
 
 const configHelp = `wanctl config                      查看生效配置与来源
-wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry / proxy / relay_node)
+wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry / proxy / relay_node / lan_direct)
 wanctl config unset key ...        删除持久化设置
 
 例:
@@ -36,11 +36,12 @@ wanctl config unset key ...        删除持久化设置
   wanctl config set telemetry=on
   wanctl config set proxy=socks5h://127.0.0.1:1080
   wanctl config set relay_node=ls
+  wanctl config set lan_direct=off
   wanctl config unset transport
 
 优先级: 命令行 flag > 环境变量 > 这里的配置 > 编译期默认值。`
 
-var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry", "proxy", "relay_node"}
+var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry", "proxy", "relay_node", "lan_direct"}
 
 type kv struct{ k, v string }
 
@@ -160,6 +161,8 @@ func validateSetting(key, value string) error {
 		return config.ValidateProxy(value)
 	case "relay_node":
 		return config.ValidateRelayNode(value)
+	case "lan_direct":
+		return config.ValidateLANDirect(value)
 	default:
 		return fmt.Errorf("unknown setting %q (known: %s)", key, strings.Join(configKeys, ", "))
 	}
@@ -209,7 +212,7 @@ func warnEnvShadow(pending []kv) {
 		"relay": "WANCTL_RELAY", "portal": "WANCTL_PORTAL",
 		"transport": "WANCTL_TRANSPORT", "release_base": "WANCTL_RELEASE_BASE",
 		"auto_update": "WANCTL_AUTO_UPDATE", "telemetry": "WANCTL_TELEMETRY",
-		"proxy": "WANCTL_PROXY", "relay_node": "WANCTL_RELAY_NODE",
+		"proxy": "WANCTL_PROXY", "relay_node": "WANCTL_RELAY_NODE", "lan_direct": "WANCTL_LAN_DIRECT",
 	}
 	for _, p := range pending {
 		if ev := os.Getenv(envKey[p.k]); ev != "" && ev != p.v {

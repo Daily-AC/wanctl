@@ -42,10 +42,13 @@ const (
 	DefaultPortalFP = ""
 	// DefaultRelayNode selects the lowest-RTT healthy relay node automatically.
 	DefaultRelayNode = "auto"
+	// DefaultLANDirect enables own-device same-LAN on-demand direct upgrade.
+	DefaultLANDirect = "auto"
 )
 
 func init() {
 	settingFiles["relay_node"] = "relay-node"
+	settingFiles["lan_direct"] = "lan-direct"
 }
 
 // Setting resolves one endpoint setting and reports where the value came from
@@ -69,6 +72,8 @@ func Setting(key string) (value, source string) {
 		envKey, def = "WANCTL_TELEMETRY", DefaultTelemetry
 	case "relay_node":
 		envKey, def = "WANCTL_RELAY_NODE", DefaultRelayNode
+	case "lan_direct":
+		envKey, def = "WANCTL_LAN_DIRECT", DefaultLANDirect
 	case "proxy":
 		return ProxySetting()
 	default:
@@ -154,6 +159,21 @@ func RelayNode() string {
 		return DefaultRelayNode
 	}
 	return v
+}
+
+// ValidateLANDirect validates a lan_direct setting ("auto" or "off").
+func ValidateLANDirect(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v != "auto" && v != "off" {
+		return fmt.Errorf("lan_direct: want auto or off, got %q", raw)
+	}
+	return nil
+}
+
+// LANDirectEnabled reports whether on-demand own-device LAN direct upgrade is enabled.
+func LANDirectEnabled() bool {
+	v, _ := Setting("lan_direct")
+	return !strings.EqualFold(strings.TrimSpace(v), "off")
 }
 
 // TelemetryEffective resolves the active telemetry upload state, its source

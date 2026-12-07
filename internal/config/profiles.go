@@ -26,6 +26,7 @@ type ProfileInfo struct {
 	Proxy        string `json:"proxy,omitempty"`
 	Telemetry    string `json:"telemetry,omitempty"`
 	RelayNode    string `json:"relay_node,omitempty"`
+	LANDirect    string `json:"lan_direct,omitempty"`
 	DeviceID     string `json:"device_id,omitempty"`
 	LoggedIn     bool   `json:"logged_in"`
 	Token        string `json:"-"` // internal only; never serialize
@@ -169,6 +170,10 @@ func InspectProfile(name string) (ProfileInfo, error) {
 	if relayNode == "" {
 		relayNode = "auto"
 	}
+	lanDirect := readTrimmedAt(dir, "lan-direct")
+	if lanDirect == "" {
+		lanDirect = DefaultLANDirect
+	}
 	pid, running := AgentRunningInDir(dir)
 	info := ProfileInfo{
 		Name:         name,
@@ -181,6 +186,7 @@ func InspectProfile(name string) (ProfileInfo, error) {
 		Proxy:        readTrimmedAt(dir, "proxy"),
 		Telemetry:    tel,
 		RelayNode:    relayNode,
+		LANDirect:    lanDirect,
 		DeviceID:     readTrimmedAt(dir, "device_id"),
 		LoggedIn:     tok != "",
 		Token:        tok,

@@ -147,6 +147,11 @@ type Relay struct {
 	notifyDedupeMu sync.Mutex
 	notifyDedupe   map[notifyDedupeKey]time.Time
 	clock          httpstream.Clock
+
+	lanMu         sync.Mutex
+	lanTickets    map[string]*lanTicketEntry
+	lanRateDevice map[string]time.Time
+	lanRateNS     map[string][]time.Time
 }
 
 // New constructs a Relay backed by the given TokenStore.
@@ -228,6 +233,8 @@ func (r *Relay) Handler() http.Handler {
 	mux.HandleFunc("/h/deregister", r.handleHDeregister)
 	mux.HandleFunc("/enroll/exchange", r.handleEnrollExchange)
 	mux.HandleFunc("/metrics/ingest", r.handleMetricsIngest)
+	mux.HandleFunc("/lan/ticket", r.handleLANTicket)
+	mux.HandleFunc("/lan/ready", r.handleLANReady)
 	r.registerDiag(mux)
 	r.registerDocs(mux)
 	r.registerAdmin(mux)
@@ -566,6 +573,7 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 		r.mu.Unlock()
 		if removed {
 			r.pruneDeviceVersions(ns, reg.Device)
+			r.clearLANTicketsForDevice(ns, reg.Device)
 		}
 		if removed && !r.deviceLiveLocal(ns, reg.Device) {
 			r.reportSatellitePresence(protocol.NodePresenceEvent{

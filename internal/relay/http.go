@@ -28,6 +28,8 @@ type httpAgent struct {
 	changed          chan struct{}
 	delegation       bool
 	scopedExec       bool
+	pendingLANRevoke bool
+	pendingLANReason string
 	// polls counts this device's /h/poll requests in flight. A live agent
 	// always has one parked or is about to send the next, so none in flight
 	// and no poll for deviceGoneAfter means the process is gone.
@@ -1059,6 +1061,27 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		r.emitAccountEvent(ns, enrollEvent(device))
 	}
 
+	r.hmu.Lock()
+	if a.pendingLANRevoke {
+		reason := a.pendingLANReason
+		a.pendingLANRevoke = false
+		a.pendingLANReason = ""
+		r.hmu.Unlock()
+		w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
+		w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
+		writeJSON(w, sessionauth.Open{
+			Op:              "lan_revoke",
+			CallerNamespace: ns,
+			OwnerNamespace:  ns,
+			Device:          device,
+			Capabilities:    sessionauth.FullCapabilities,
+			LANRequestID:    "*",
+			LANReason:       reason,
+		})
+		return
+	}
+	r.hmu.Unlock()
+
 	select {
 	case open := <-a.open:
 		if inst != "" && r.httpAgentObsolete(key, inst) {
@@ -1188,6 +1211,7 @@ func (r *Relay) handleHDeregister(w http.ResponseWriter, req *http.Request) {
 	r.hmu.Unlock()
 	if removed {
 		r.pruneDeviceVersions(ns, device)
+		r.clearLANTicketsForDevice(ns, device)
 	}
 	if removed && !r.deviceLiveLocal(ns, device) {
 		r.reportSatellitePresence(protocol.NodePresenceEvent{
@@ -1755,6 +1779,7 @@ func (r *Relay) reapHTTP(now time.Time) {
 	r.hmu.Unlock()
 	for _, a := range offline {
 		r.pruneDeviceVersions(a.ns, a.device)
+		r.clearLANTicketsForDevice(a.ns, a.device)
 		if !r.wsDeviceLive(a.ns + "/" + a.device) {
 			r.reportSatellitePresence(protocol.NodePresenceEvent{
 				Inst:      a.inst,

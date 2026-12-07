@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -93,6 +94,10 @@ type Client struct {
 	selectedNodeID   string
 	selectedRelayURL string
 	lastNetSig       string
+
+	lanDirect    bool
+	lanDialFn    func(context.Context, string) (net.Conn, error)
+	lanSubnetsFn func() []netip.Prefix
 }
 
 // SetLabel overrides the controller's self-description (who/why), shown to the
@@ -133,6 +138,7 @@ func New() (*Client, error) {
 	c := NewWith(id, known, relayURL, token, tr)
 	c.label = config.EnvOr("WANCTL_LABEL", config.StoredLabel())
 	c.recordLocalMetrics = true
+	c.lanDirect = config.LANDirectEnabled()
 	c.EnableNodeRouting(config.RelayNode())
 	return c, nil
 }
@@ -529,7 +535,8 @@ type dialTiming struct {
 
 type timedConn struct {
 	net.Conn
-	timing dialTiming
+	timing       dialTiming
+	preAuthedTLS *tls.Conn
 }
 
 func (c *Client) relayProxyUsed() bool {
@@ -593,17 +600,12 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 			}
 			dialURL := entry.dialRelay(baseRelay)
 			dialStart := time.Now()
-			nc, derr := c.dialAt(ctx, dialURL, entry.target)
+			tc, derr := c.raceRelayAndLAN(ctx, dialURL, entry.target, 0, func() (net.Conn, int64, error) {
+				nc, err := c.dialAt(ctx, dialURL, entry.target)
+				return nc, time.Since(dialStart).Milliseconds(), err
+			})
 			if derr == nil {
-				return &timedConn{
-					Conn: nc,
-					timing: dialTiming{
-						dialMS:       time.Since(dialStart).Milliseconds(),
-						proxyUsed:    config.ProxyActiveFor(dialURL),
-						path:         path,
-						dialRelayURL: dialURL,
-					},
-				}, entry.target, dialURL, nil
+				return tc, entry.target, dialURL, nil
 			}
 			c.invalidateOnDialError(ctx, raw, entry.target, derr)
 			if ctx.Err() != nil || isAuthDialError(derr) || (raw == entry.target && entry.nodeURL == "") {
@@ -613,7 +615,6 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 		}
 	}
 	var (
-		nc        net.Conn
 		resolveMS int64
 		res       resolvedTarget
 		dialURL   = baseRelay
@@ -628,58 +629,78 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 		}
 		resolveMS = time.Since(resStart).Milliseconds()
 		dialURL = res.dialRelay(baseRelay)
-		nc, err = c.dialAt(ctx, dialURL, res.target)
-	} else {
-		// Dial and /resolve in parallel to save a round trip; handshake still enforces the resolved pin.
-		type resolved struct {
-			res       resolvedTarget
-			resolveMS int64
-			err       error
+		tc, err := c.raceRelayAndLAN(ctx, dialURL, res.target, resolveMS, func() (net.Conn, int64, error) {
+			dStart := time.Now()
+			nc, derr := c.dialAt(ctx, dialURL, res.target)
+			return nc, time.Since(dStart).Milliseconds(), derr
+		})
+		if err != nil {
+			c.invalidateOnDialError(ctx, raw, res.target, err)
+			recordDialFail(dialStart, resolveMS, err)
+			return nil, "", "", err
 		}
-		rc := make(chan resolved, 1)
-		go func() {
-			resStart := time.Now()
-			r, err := c.resolveInfo(ctx, target)
-			rc <- resolved{r, time.Since(resStart).Milliseconds(), err}
-		}()
-		nc, err = c.dialAt(ctx, baseRelay, raw)
-		r := <-rc
-		resolveMS = r.resolveMS
-		if r.err != nil {
-			if nc != nil {
-				nc.Close()
-			}
-			recordDialFail(dialStart, resolveMS, r.err)
-			return nil, "", "", r.err
-		}
-		res = r.res
-		dialURL = res.dialRelay(baseRelay)
-		crossNode := res.nodeURL != "" && !sameRelayOrigin(res.nodeURL, baseRelay)
-		if crossNode {
-			if nc != nil {
-				nc.Close()
-			}
-			nc, err = c.dialAt(ctx, dialURL, res.target)
-		} else if err != nil && res.target != raw {
-			nc, err = c.dialAt(ctx, dialURL, res.target)
-		}
+		return tc, res.target, dialURL, nil
 	}
-	target = res.target
+
+	// Dial and /resolve in parallel to save a round trip; handshake still enforces the resolved pin.
+	type resolved struct {
+		res       resolvedTarget
+		resolveMS int64
+		err       error
+	}
+	type dialed struct {
+		nc  net.Conn
+		err error
+	}
+	rc := make(chan resolved, 1)
+	dc := make(chan dialed, 1)
+	go func() {
+		resStart := time.Now()
+		r, err := c.resolveInfo(ctx, target)
+		rc <- resolved{r, time.Since(resStart).Milliseconds(), err}
+	}()
+	go func() {
+		nc, err := c.dialAt(ctx, baseRelay, raw)
+		dc <- dialed{nc, err}
+	}()
+	r := <-rc
+	resolveMS = r.resolveMS
+	if r.err != nil {
+		go func() {
+			if d := <-dc; d.nc != nil {
+				_ = d.nc.Close()
+			}
+		}()
+		recordDialFail(dialStart, resolveMS, r.err)
+		return nil, "", "", r.err
+	}
+	res = r.res
+	dialURL = res.dialRelay(baseRelay)
+	crossNode := res.nodeURL != "" && !sameRelayOrigin(res.nodeURL, baseRelay)
+	tc, err := c.raceRelayAndLAN(ctx, dialURL, res.target, resolveMS, func() (net.Conn, int64, error) {
+		if crossNode {
+			go func() {
+				if d := <-dc; d.nc != nil {
+					_ = d.nc.Close()
+				}
+			}()
+			dStart := time.Now()
+			nc, derr := c.dialAt(ctx, dialURL, res.target)
+			return nc, time.Since(dStart).Milliseconds(), derr
+		}
+		d := <-dc
+		if d.err != nil && res.target != raw {
+			nc, derr := c.dialAt(ctx, dialURL, res.target)
+			return nc, time.Since(dialStart).Milliseconds(), derr
+		}
+		return d.nc, time.Since(dialStart).Milliseconds(), d.err
+	})
 	if err != nil {
-		c.invalidateOnDialError(ctx, raw, target, err)
+		c.invalidateOnDialError(ctx, raw, res.target, err)
 		recordDialFail(dialStart, resolveMS, err)
 		return nil, "", "", err
 	}
-	return &timedConn{
-		Conn: nc,
-		timing: dialTiming{
-			dialMS:       time.Since(dialStart).Milliseconds(),
-			resolveMS:    resolveMS,
-			proxyUsed:    config.ProxyActiveFor(dialURL),
-			path:         path,
-			dialRelayURL: dialURL,
-		},
-	}, target, dialURL, nil
+	return tc, res.target, dialURL, nil
 }
 
 func (c *Client) dial(ctx context.Context, target string) (net.Conn, error) {
@@ -748,7 +769,10 @@ func (c *Client) finishHandshake(ctx context.Context, nc net.Conn, target, hello
 	if err != nil {
 		return nil, err
 	}
-	tlsMS := time.Since(tlsStart).Milliseconds()
+	tlsMS := timing.tlsMS
+	if tc, ok := nc.(*timedConn); !ok || tc.preAuthedTLS == nil {
+		tlsMS = time.Since(tlsStart).Milliseconds()
+	}
 	fbStart := time.Now()
 	if err := checkHelloReply(conn, helloKind); err != nil {
 		conn.Close()
@@ -782,6 +806,29 @@ var deviceHandshakeTimeout = 60 * time.Second
 
 func (c *Client) sendHello(ctx context.Context, nc net.Conn, target, helloKind string) (*tls.Conn, error) {
 	timing := extractDialTiming(nc, c)
+	if tc, ok := nc.(*timedConn); ok && tc.preAuthedTLS != nil {
+		tlsConn := tc.preAuthedTLS
+		host := c.name
+		if host == "" {
+			host, _ = os.Hostname()
+		}
+		if err := protocol.WriteMessage(tlsConn, protocol.Message{Kind: helloKind, Role: "client", Name: host, Label: c.label, Version: "1"}); err != nil {
+			tlsConn.Close()
+			stage, code := classifySessionError(metrics.ErrStageHello, err)
+			c.RecordSession(metrics.SessionEvent{
+				Path:      timing.path,
+				ProxyUsed: timing.proxyUsed,
+				PoolHit:   false,
+				ResolveMS: timing.resolveMS,
+				DialMS:    timing.dialMS,
+				TLSMS:     timing.tlsMS,
+				ErrStage:  stage,
+				ErrCode:   code,
+			})
+			return nil, err
+		}
+		return tlsConn, nil
+	}
 	hctx, cancel := context.WithTimeout(ctx, deviceHandshakeTimeout)
 	defer cancel()
 	tlsStart := time.Now()
@@ -900,7 +947,10 @@ func (c *Client) connectPipelined(ctx context.Context, target string) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
-	tlsMS := time.Since(tlsStart).Milliseconds()
+	tlsMS := timing.tlsMS
+	if tc, ok := nc.(*timedConn); !ok || tc.preAuthedTLS == nil {
+		tlsMS = time.Since(tlsStart).Milliseconds()
+	}
 	return &helloConn{
 		Conn:    conn,
 		startAt: time.Now(),
@@ -957,7 +1007,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 			if lease.reused {
 				stage, code := classifySessionError(metrics.ErrStageRPC, err)
 				c.RecordSession(metrics.SessionEvent{
-					Path:        c.telemetryPath(),
+					Path:        lease.effectivePath(c),
 					ProxyUsed:   proxyUsed,
 					PoolHit:     true,
 					FirstByteMS: time.Since(rpcStart).Milliseconds(),
@@ -978,7 +1028,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 			if lease.reused {
 				stage, code := classifySessionError(metrics.ErrStageRPC, err)
 				c.RecordSession(metrics.SessionEvent{
-					Path:        c.telemetryPath(),
+					Path:        lease.effectivePath(c),
 					ProxyUsed:   proxyUsed,
 					PoolHit:     true,
 					FirstByteMS: time.Since(rpcStart).Milliseconds(),
@@ -994,7 +1044,7 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		}
 		if lease.reused {
 			c.RecordSession(metrics.SessionEvent{
-				Path:        c.telemetryPath(),
+				Path:        lease.effectivePath(c),
 				ProxyUsed:   lease.proxyUsed(c),
 				PoolHit:     true,
 				FirstByteMS: time.Since(rpcStart).Milliseconds(),
@@ -1041,7 +1091,7 @@ func (c *Client) OpenConsole(ctx context.Context, target string) (*tls.Conn, err
 func (c *Client) Pair(ctx context.Context, target string) (trusted bool, pairingURL string, err error) {
 	// Always dial fresh so Pair genuinely re-verifies current device trust;
 	// on success the authenticated session enters the pool for subsequent RPCs.
-	lease, err := c.acquire(ctx, target, false, true)
+	lease, err := c.acquire(withSkipLANDirect(ctx), target, false, true)
 	if err != nil {
 		var rej *RejectError
 		if errors.As(err, &rej) && rej.PairingURL != "" {
@@ -1102,18 +1152,23 @@ func (c *Client) recordLeaseSession(lease *connLease, rpcStart time.Time, err er
 		return
 	}
 	ev := metrics.SessionEvent{
-		Path:        c.telemetryPath(),
+		Path:        lease.effectivePath(c),
 		ProxyUsed:   lease.proxyUsed(c),
 		PoolHit:     lease.reused,
 		FirstByteMS: time.Since(rpcStart).Milliseconds(),
 	}
-	if !lease.reused && lease.tlsConn != nil {
-		timing := extractDialTiming(lease.tlsConn.NetConn(), c)
-		ev.Path = timing.path
-		ev.ProxyUsed = timing.proxyUsed
-		ev.ResolveMS = timing.resolveMS
-		ev.DialMS = timing.dialMS
-		ev.TLSMS = timing.tlsMS
+	if !lease.reused {
+		timing := lease.timing
+		if timing.path == "" && lease.tlsConn != nil {
+			timing = extractDialTiming(lease.tlsConn.NetConn(), c)
+		}
+		if timing.path != "" {
+			ev.Path = timing.path
+			ev.ProxyUsed = timing.proxyUsed
+			ev.ResolveMS = timing.resolveMS
+			ev.DialMS = timing.dialMS
+			ev.TLSMS = timing.tlsMS
+		}
 	}
 	if err != nil {
 		ev.ErrStage, ev.ErrCode = classifySessionError(metrics.ErrStageRPC, err)

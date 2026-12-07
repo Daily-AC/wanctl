@@ -156,9 +156,16 @@ func applyConnTransferStats(conn any, dir string, ev *metrics.TransferEvent) {
 }
 
 func (c *Client) recordTransfer(ctx context.Context, conn any, dir string, bytesRaw, bytesWire int64, compressed bool, duration time.Duration) {
+	c.recordTransferWithPath(ctx, conn, c.telemetryPath(), dir, bytesRaw, bytesWire, compressed, duration)
+}
+
+func (c *Client) recordTransferWithPath(ctx context.Context, conn any, path, dir string, bytesRaw, bytesWire int64, compressed bool, duration time.Duration) {
+	if path == "" {
+		path = c.telemetryPath()
+	}
 	ev := metrics.TransferEvent{
 		Dir:        dir,
-		Path:       c.telemetryPath(),
+		Path:       path,
 		BytesRaw:   bytesRaw,
 		BytesWire:  bytesWire,
 		Compressed: compressed,

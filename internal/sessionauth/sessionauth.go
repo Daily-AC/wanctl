@@ -120,6 +120,13 @@ type Open struct {
 	// stamps it here, on the authenticated agent control channel, and the agent
 	// refuses every request that is not exactly that command.
 	ExecOnly string `json:"exec_only,omitempty"`
+
+	// LAN direct signaling fields (used when Op == "lan_open" or "lan_revoke").
+	// Session remains empty so pre-M3.1 agents reject it via ValidFor rather
+	// than attempting to dial a relay data session.
+	LANRequestID string `json:"lan_request_id,omitempty"`
+	LANTicket    string `json:"lan_ticket,omitempty"`
+	LANReason    string `json:"lan_reason,omitempty"`
 }
 
 // ControllerOK reports whether the controller that completed the handshake
