@@ -332,6 +332,8 @@ func (a *Agent) handleLANOpen(ctx context.Context, relayURL string, open session
 
 	// Strict known_clients gate (NO TOFU, NO AutoYes, NO KindReject) and
 	// single-use ticket verification; any failure closes immediately and silently.
+	stopClose := context.AfterFunc(lanCtx, func() { _ = tlsConn.Close() })
+	defer stopClose()
 	_ = tlsConn.SetReadDeadline(time.Now().Add(protocol.LANAcceptTimeout))
 	first, err := protocol.ReadMessage(tlsConn)
 	if err != nil || first.Kind != protocol.KindLANTicket || first.LANTicket == "" {
@@ -364,6 +366,9 @@ func (a *Agent) handleLANOpen(ctx context.Context, relayURL string, open session
 
 	_ = tlsConn.SetReadDeadline(time.Time{})
 	if err := protocol.WriteMessage(tlsConn, protocol.Message{Kind: protocol.KindOK}); err != nil {
+		return
+	}
+	if !stopClose() {
 		return
 	}
 	a.known.Touch(fp)

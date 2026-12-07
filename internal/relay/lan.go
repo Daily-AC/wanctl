@@ -67,6 +67,7 @@ func (r *Relay) pruneLANStateLocked(now time.Time) {
 func (r *Relay) deleteLANTicket(reqID string) {
 	r.lanMu.Lock()
 	if e := r.lanTickets[reqID]; e != nil {
+		e.cancelled = true
 		e.readyOnce.Do(func() { close(e.readyCh) })
 		delete(r.lanTickets, reqID)
 	}
@@ -140,6 +141,7 @@ func (r *Relay) revokeLANTicketsForNamespace(ns, reason string) {
 		case a.open <- msg:
 		default:
 			a.pendingLANRevoke = true
+			a.pendingLANReason = reason
 			close(a.changed)
 			a.changed = make(chan struct{})
 		}
@@ -178,6 +180,7 @@ func (r *Relay) revokeLANTicketsForDevice(ns, device, reason string) {
 		case ha.open <- msg:
 		default:
 			ha.pendingLANRevoke = true
+			ha.pendingLANReason = reason
 			close(ha.changed)
 			ha.changed = make(chan struct{})
 		}
@@ -425,7 +428,7 @@ func (r *Relay) handleLANReady(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if entry.ownerNS != ns ||
-		(body.DeviceID != "" && body.DeviceID != entry.deviceID) ||
+		body.DeviceID != entry.deviceID ||
 		(entry.inst != "" && body.Inst != entry.inst) {
 		r.lanMu.Unlock()
 		http.Error(w, "forbidden", http.StatusForbidden)

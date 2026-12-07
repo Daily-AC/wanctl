@@ -607,10 +607,12 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 	if !decodeJSON(w, req, &body) {
 		return
 	}
-	if r.upstreamStore != nil {
+	if r.upstreamStore != nil && body.Device == "" {
 		r.upstreamStore.Invalidate(body.Namespace, body.TokenHash)
 	}
-	if body.Namespace != "" {
+	if body.Namespace != "" && body.Device != "" {
+		r.revokeLANTicketsForDevice(body.Namespace, body.Device, body.Reason)
+	} else if body.Namespace != "" {
 		r.revokeLANTicketsForNamespace(body.Namespace, body.Reason)
 	}
 	if body.Namespace != "" && body.Reason == "account_disabled" {
@@ -1006,6 +1008,22 @@ func (r *Relay) evictReplacedHTTPPresence(ns, device, evInst, nodeInst string) {
 }
 
 func (r *Relay) notifySatellitesInvalidate(ns, tokenHash, reason string) {
+	r.notifySatellitesInvalidateReq(protocol.NodeInvalidateRequest{
+		Namespace: ns,
+		TokenHash: tokenHash,
+		Reason:    reason,
+	})
+}
+
+func (r *Relay) notifySatellitesInvalidateDevice(ns, device, reason string) {
+	r.notifySatellitesInvalidateReq(protocol.NodeInvalidateRequest{
+		Namespace: ns,
+		Device:    device,
+		Reason:    reason,
+	})
+}
+
+func (r *Relay) notifySatellitesInvalidateReq(reqBody protocol.NodeInvalidateRequest) {
 	if r.adminSecret == "" {
 		return
 	}
@@ -1021,11 +1039,7 @@ func (r *Relay) notifySatellitesInvalidate(ns, tokenHash, reason string) {
 	if len(urls) == 0 {
 		return
 	}
-	payload, err := json.Marshal(protocol.NodeInvalidateRequest{
-		Namespace: ns,
-		TokenHash: tokenHash,
-		Reason:    reason,
-	})
+	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return
 	}

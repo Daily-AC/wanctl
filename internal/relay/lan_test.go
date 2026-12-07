@@ -226,8 +226,19 @@ func TestRelayLANSignalingHTTPAndWSAndCandidateValidation(t *testing.T) {
 		openMsg = <-pollDone
 	}
 
-	// Wrong inst / wrong namespace must fail with 403.
-	resp := postJSONReq(t, srv.URL+"/lan/ready", "tok-bob", protocol.LANReadyRequest{
+	// Wrong inst / empty device_id / wrong namespace must fail with 403.
+	resp := postJSONReq(t, srv.URL+"/lan/ready", "tok-alice", protocol.LANReadyRequest{
+		RequestID: openMsg.LANRequestID,
+		DeviceID:  "",
+		Inst:      "inst-h",
+		Addrs:     []string{"192.168.1.50:4444"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("empty device_id /lan/ready = %d, want 403", resp.StatusCode)
+	}
+
+	resp = postJSONReq(t, srv.URL+"/lan/ready", "tok-bob", protocol.LANReadyRequest{
 		RequestID: openMsg.LANRequestID,
 		DeviceID:  "dev-http",
 		Inst:      "inst-h",
@@ -378,5 +389,80 @@ func TestRelayLANRevokeOnTokenRevokeAndAccountDisable(t *testing.T) {
 	hRevoke := <-httpOpen
 	if hRevoke.Op != "lan_revoke" {
 		t.Fatalf("HTTP msg = %+v, want lan_revoke", hRevoke)
+	}
+}
+
+func TestRelayLANDeviceRemovePropagatesToSatellite(t *testing.T) {
+	const adminSecret = "test-admin-secret-0123456789abcdef"
+	store := &lanTestStore{tokens: map[string]string{"tok-alice": "alice"}}
+	adm := newFakeNodeAdmin()
+
+	primary := New(store)
+	primary.SetAdmin(adm)
+	primary.SetAdminSecret(adminSecret)
+	primary.SetNodeInfo("primary", "us-east", "")
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+
+	sat := New(store)
+	sat.SetAdminSecret(adminSecret)
+	sat.SetNodeInfo("sat-1", "eu-west", "")
+	satSrv := httptest.NewServer(sat.Handler())
+	defer satSrv.Close()
+
+	regReq, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/register",
+		bytes.NewReader([]byte(`{"id":"sat-1","url":"`+satSrv.URL+`","region":"eu-west"}`)))
+	regReq.Header.Set("X-Admin-Secret", adminSecret)
+	regReq.Header.Set("Content-Type", "application/json")
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regResp.Body.Close()
+	if regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register satellite = %d, want 200", regResp.StatusCode)
+	}
+
+	// Connect agent to the satellite relay.
+	wsURL := "ws" + strings.TrimPrefix(satSrv.URL, "http") + "/agent"
+	wsConn, _, err := wsconn.Dial(context.Background(), wsURL, http.Header{"Authorization": {"Bearer tok-alice"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+	_ = json.NewEncoder(wsConn).Encode(map[string]string{"op": "register", "device": "dev-sat", "inst": "i-sat"})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sat.deviceLiveLocal("alice", "dev-sat") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sat.deviceLiveLocal("alice", "dev-sat") {
+		t.Fatal("satellite agent did not register in time")
+	}
+
+	// Trigger adminDeviceRemove on primary -> satellite-connected agent must receive lan_revoke!
+	rmReq, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/devices/remove",
+		bytes.NewReader([]byte(`{"namespace":"alice","device":"dev-sat"}`)))
+	rmReq.Header.Set("X-Admin-Secret", adminSecret)
+	rmReq.Header.Set("Content-Type", "application/json")
+	rmResp, err := http.DefaultClient.Do(rmReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmResp.Body.Close()
+	if rmResp.StatusCode != http.StatusOK {
+		t.Fatalf("/admin/devices/remove = %d, want 200", rmResp.StatusCode)
+	}
+
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var satRevoke sessionauth.Open
+	if err := json.NewDecoder(wsConn).Decode(&satRevoke); err != nil {
+		t.Fatalf("read satellite WS lan_revoke: %v", err)
+	}
+	if satRevoke.Op != "lan_revoke" || satRevoke.Device != "dev-sat" || satRevoke.LANReason != "device_removed" {
+		t.Fatalf("unexpected satellite revoke msg: %+v", satRevoke)
 	}
 }

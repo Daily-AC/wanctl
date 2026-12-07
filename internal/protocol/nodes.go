@@ -86,10 +86,11 @@ type NodePresenceResponse struct {
 }
 
 // NodeInvalidateRequest is pushed by the primary hub to POST /admin/nodes/invalidate
-// on registered satellites when a token is revoked or an account is disabled.
+// on registered satellites when a token is revoked, an account is disabled, or a device is removed.
 type NodeInvalidateRequest struct {
 	Namespace string `json:"namespace,omitempty"`
 	TokenHash string `json:"token_hash,omitempty"`
+	Device    string `json:"device,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 }
 

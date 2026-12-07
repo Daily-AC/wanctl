@@ -775,6 +775,7 @@ func (r *Relay) revokeOAuthGrant(row OAuthRefresh) {
 	if claim, err := mcpauth.OpenGrant(r.mcpSeed, row.Grant, time.Now()); err == nil {
 		_ = r.oauthStore.RevokeRelayTokenHash(claim.Namespace, HashToken(claim.Token))
 		r.revokeLANTicketsForNamespace(claim.Namespace, "token_revoked")
+		r.notifySatellitesInvalidate(claim.Namespace, HashToken(claim.Token), "token_revoked")
 	}
 }
 
@@ -786,6 +787,7 @@ func (r *Relay) RevokeOAuthRelayToken(namespace, token string) error {
 	err := r.oauthStore.RevokeRelayTokenHash(namespace, HashToken(token))
 	if err == nil {
 		r.revokeLANTicketsForNamespace(namespace, "token_revoked")
+		r.notifySatellitesInvalidate(namespace, HashToken(token), "token_revoked")
 	}
 	return err
 }

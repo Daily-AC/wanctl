@@ -199,20 +199,42 @@ func (c *Client) tryLANDirect(ctx context.Context, dialURL, canonical string, pi
 				ch <- candOutcome{reason: metrics.LANFallbackHandshakeErr}
 				return
 			}
+			stopClose := context.AfterFunc(dialCtx, func() { _ = dr.Conn.Close() })
+			if dl, ok := dialCtx.Deadline(); ok {
+				_ = dr.Conn.SetDeadline(dl)
+			} else {
+				_ = dr.Conn.SetDeadline(time.Now().Add(protocol.LANRaceTimeout))
+			}
 			if err := protocol.WriteMessage(dr.Conn, protocol.Message{
 				Kind:      protocol.KindLANTicket,
 				LANTicket: ticketResp.Ticket,
 			}); err != nil {
+				stopClose()
 				_ = dr.Conn.Close()
-				ch <- candOutcome{reason: metrics.LANFallbackTicketRejected}
+				why := metrics.LANFallbackTicketRejected
+				if errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+					why = metrics.LANFallbackTimeout200ms
+				}
+				ch <- candOutcome{reason: why}
 				return
 			}
 			reply, err := protocol.ReadMessage(dr.Conn)
 			if err != nil || reply.Kind != protocol.KindOK {
+				stopClose()
 				_ = dr.Conn.Close()
-				ch <- candOutcome{reason: metrics.LANFallbackTicketRejected}
+				why := metrics.LANFallbackTicketRejected
+				if errors.Is(dialCtx.Err(), context.DeadlineExceeded) {
+					why = metrics.LANFallbackTimeout200ms
+				}
+				ch <- candOutcome{reason: why}
 				return
 			}
+			if !stopClose() {
+				_ = dr.Conn.Close()
+				ch <- candOutcome{reason: metrics.LANFallbackTimeout200ms}
+				return
+			}
+			_ = dr.Conn.SetDeadline(time.Time{})
 			ch <- candOutcome{conn: dr.Conn, tlsMS: tlsMS}
 		}(addr)
 	}

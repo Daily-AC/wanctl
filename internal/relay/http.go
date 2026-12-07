@@ -29,6 +29,7 @@ type httpAgent struct {
 	delegation       bool
 	scopedExec       bool
 	pendingLANRevoke bool
+	pendingLANReason string
 	// polls counts this device's /h/poll requests in flight. A live agent
 	// always has one parked or is about to send the next, so none in flight
 	// and no poll for deviceGoneAfter means the process is gone.
@@ -1062,7 +1063,9 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 
 	r.hmu.Lock()
 	if a.pendingLANRevoke {
+		reason := a.pendingLANReason
 		a.pendingLANRevoke = false
+		a.pendingLANReason = ""
 		r.hmu.Unlock()
 		w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
 		w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
@@ -1073,6 +1076,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 			Device:          device,
 			Capabilities:    sessionauth.FullCapabilities,
 			LANRequestID:    "*",
+			LANReason:       reason,
 		})
 		return
 	}

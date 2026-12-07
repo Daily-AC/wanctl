@@ -237,6 +237,28 @@ func TestAgentLANSecuritySilentRejectsAndSingleAccept(t *testing.T) {
 	}
 	_ = c5.Close()
 
+	// 6. Client that completes TLS and stalls before sending KindLANTicket MUST be closed
+	// immediately on lan_revoke rather than waiting 2s LANAcceptTimeout.
+	a.lanMu.Lock()
+	a.lanRateLast = time.Time{}
+	a.lanRateMin = nil
+	a.lanMu.Unlock()
+	addr = runOpen("req-6", "ticket-6", time.Now().Add(10*time.Second))
+	c6 := dialTLS(t, addr, trustedID)
+	defer c6.Close()
+	// Give agent goroutine a brief moment to enter ReadMessage(tlsConn).
+	time.Sleep(15 * time.Millisecond)
+	revokeStart := time.Now()
+	a.revokeLANDirect(sessionauth.Open{Op: "lan_revoke", LANRequestID: "req-6"})
+	_ = c6.SetReadDeadline(time.Now().Add(time.Second))
+	var probe [1]byte
+	if _, rerr := c6.Read(probe[:]); rerr == nil || os.IsTimeout(rerr) {
+		t.Fatalf("expected stalled pre-ticket conn to close immediately on lan_revoke, err=%v", rerr)
+	}
+	if time.Since(revokeStart) >= 500*time.Millisecond {
+		t.Fatalf("pre-ticket conn revoke took %v, expected immediate close", time.Since(revokeStart))
+	}
+
 	// Verify telemetry privacy: PathLAN recorded with zero plaintext IP addresses.
 	var rawMetrics []byte
 	deadline := time.Now().Add(time.Second)

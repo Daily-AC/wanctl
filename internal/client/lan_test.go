@@ -140,16 +140,17 @@ func (m *lanMockRelayAdmin) SetAccountDisabled(ns string, dis bool) (*time.Time,
 // simulatedLANAgent drives a real Relay control channel (HTTP or WS) and
 // serves both relay sessions and on-demand LAN direct connections.
 type simulatedLANAgent struct {
-	t              *testing.T
-	relayURL       string
-	token          string
-	device         string
-	inst           string
-	id             *transport.Identity
-	known          *transport.Store
-	lanAcceptDelay time.Duration
-	lanAdvertiseIP string
-	wrongLANID     *transport.Identity
+	t                *testing.T
+	relayURL         string
+	token            string
+	device           string
+	inst             string
+	id               *transport.Identity
+	known            *transport.Store
+	lanAcceptDelay   time.Duration
+	lanAdvertiseIP   string
+	wrongLANID       *transport.Identity
+	stallAfterTicket bool
 
 	lanHits   atomic.Int32
 	relayHits atomic.Int32
@@ -271,6 +272,10 @@ func (a *simulatedLANAgent) serveLANOpen(ctx context.Context, msg sessionauth.Op
 	defer tlsConn.Close()
 	ticketMsg, err := protocol.ReadMessage(tlsConn)
 	if err != nil || ticketMsg.Kind != protocol.KindLANTicket || ticketMsg.LANTicket != msg.LANTicket || !a.known.Has(fp) {
+		return
+	}
+	if a.stallAfterTicket {
+		<-ctx.Done()
 		return
 	}
 	if err := protocol.WriteMessage(tlsConn, protocol.Message{Kind: protocol.KindOK}); err != nil {
@@ -567,6 +572,85 @@ func TestClientLANDirect200msTimeoutAndWrongFingerprintFallback(t *testing.T) {
 	}
 	if ag.relayHits.Load() == 0 {
 		t.Fatal("expected fallback to relay leg")
+	}
+
+	rawMetrics, _ := os.ReadFile(ms.Path())
+	if !strings.Contains(string(rawMetrics), metrics.LANFallbackTimeout200ms) {
+		t.Fatalf("expected timeout_200ms fallback reason in metrics.jsonl, got:\n%s", string(rawMetrics))
+	}
+}
+
+func TestClientLANDirectPostTLSStallFallback(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	t.Setenv("WANCTL_LAN_DIRECT", "auto")
+
+	r := relay.New(relay.EnvTokenStore("tok:alice"))
+	srv := httptest.NewServer(r.Handler())
+	defer srv.Close()
+
+	agID := seededTestID(t, "agent-stall")
+	ctrlID := seededTestID(t, "ctrl-stall")
+	agKnown := transport.NewMemStore()
+	_ = agKnown.Add(ctrlID.Fingerprint, "ctrl")
+
+	ag := &simulatedLANAgent{
+		t:                t,
+		relayURL:         srv.URL,
+		token:            "tok",
+		device:           "stall-box",
+		inst:             "inst-stall",
+		id:               agID,
+		known:            agKnown,
+		stallAfterTicket: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ag.run(ctx, "http")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/resolve?target=stall-box", nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	clientKnown := transport.NewMemStore()
+	_ = clientKnown.Pin("alice/stall-box", agID.Fingerprint, false)
+	ms, err := eventlog.OpenMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewWith(ctrlID, clientKnown, srv.URL, "tok", "http")
+	c.SetLANDirect(true)
+	c.EnableTelemetry()
+	c.metricsStore = ms
+	c.lanSubnetsFn = func() []netip.Prefix {
+		return []netip.Prefix{netip.MustParsePrefix("192.168.250.0/24")}
+	}
+	c.lanDialFn = func(dctx context.Context, addr string) (net.Conn, error) {
+		_, port, _ := net.SplitHostPort(addr)
+		return (&net.Dialer{Timeout: protocol.LANRaceTimeout}).DialContext(dctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+	}
+
+	start := time.Now()
+	var out bytes.Buffer
+	code, err := c.ExecTo(ctx, ExecRequest{Target: "stall-box", Command: "stall-fallback"}, &out, &bytes.Buffer{})
+	elapsed := time.Since(start)
+	if err != nil || code != 0 || !strings.Contains(out.String(), "ok:stall-fallback") {
+		t.Fatalf("post-TLS stall fallback ExecTo failed: code=%d err=%v out=%q", code, err, out.String())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("post-TLS stall fallback took too long (%v)", elapsed)
+	}
+	if ag.relayHits.Load() == 0 || ag.lanHits.Load() != 0 {
+		t.Fatalf("expected relay fallback only, got lanHits=%d relayHits=%d", ag.lanHits.Load(), ag.relayHits.Load())
 	}
 
 	rawMetrics, _ := os.ReadFile(ms.Path())
