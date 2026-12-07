@@ -7,6 +7,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"wanctl/internal/relayhttp"
 )
@@ -31,6 +32,9 @@ const (
 	// alternative default — every device waiting for a human to run `wanctl
 	// update` — is what this setting exists to stop.
 	DefaultAutoUpdate = "on"
+	// DefaultTelemetry keeps cloud telemetry upload disabled until the user
+	// explicitly opts in (`wanctl config set telemetry=on` or Web Portal toggle).
+	DefaultTelemetry = "off"
 	// Portal trust is deployment data injected by the installer, never a
 	// compile-time fleet root. Kept as an empty compatibility constant.
 	DefaultPortalFP = ""
@@ -53,6 +57,8 @@ func Setting(key string) (value, source string) {
 		envKey, def = "WANCTL_RELEASE_BASE", DefaultReleaseBase
 	case "auto_update":
 		envKey, def = "WANCTL_AUTO_UPDATE", DefaultAutoUpdate
+	case "telemetry":
+		envKey, def = "WANCTL_TELEMETRY", DefaultTelemetry
 	default:
 		return "", ""
 	}
@@ -104,6 +110,26 @@ func ReleaseBase() string {
 func AutoUpdateEnabled() bool {
 	v, _ := Setting("auto_update")
 	return v != "off"
+}
+
+// TelemetryEnabled reports whether cloud telemetry upload is enabled.
+// Telemetry is opt-in (default "off"): only an effective value of "on" enables it.
+func TelemetryEnabled() bool {
+	enabled, _, _ := TelemetryEffective()
+	return enabled
+}
+
+// TelemetryEffective resolves the active telemetry upload state, its source
+// ("env WANCTL_TELEMETRY", "config file", or "build default"), and its last
+// persisted update timestamp (zero when driven by env or build default).
+func TelemetryEffective() (enabled bool, source string, updatedAt time.Time) {
+	if v := os.Getenv("WANCTL_TELEMETRY"); v != "" {
+		return v == "on", "env WANCTL_TELEMETRY", time.Time{}
+	}
+	if pref, ok := StoredTelemetryPref(); ok {
+		return pref.Enabled, "config file", pref.UpdatedAt
+	}
+	return DefaultTelemetry == "on", "build default", time.Time{}
 }
 
 // RelayHTTPOrigin converts a relay's dial URL to the HTTP(S) base used by

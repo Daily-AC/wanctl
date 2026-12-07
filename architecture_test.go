@@ -44,6 +44,7 @@ var archPackageLayers = map[string]int{
 	"internal/httpstream":     0,
 	"internal/limits":         0,
 	"internal/mcpauth":        0,
+	"internal/metrics":        0,
 	"internal/protocol":       0,
 	"internal/relay/httpkit":  0,
 	"internal/relay/pgutil":   0,

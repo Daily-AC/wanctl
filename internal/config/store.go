@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"wanctl/internal/apppaths"
 )
@@ -86,6 +89,7 @@ var settingFiles = map[string]string{
 	"transport":    "transport",
 	"release_base": "release-base",
 	"auto_update":  "auto-update",
+	"telemetry":    "telemetry",
 }
 
 // KnownSetting reports whether key is a persistable endpoint setting.
@@ -97,6 +101,23 @@ func StoredSetting(key string) string {
 	if !ok {
 		return ""
 	}
+	if key == "telemetry" {
+		telemetryMu.Lock()
+		defer telemetryMu.Unlock()
+		if raw := readTrimmed(name); raw != "" {
+			if strings.HasPrefix(raw, "{") {
+				var pref TelemetryPref
+				if json.Unmarshal([]byte(raw), &pref) == nil {
+					if pref.Enabled {
+						return "on"
+					}
+					return "off"
+				}
+			}
+			return raw
+		}
+		return ""
+	}
 	return readTrimmed(name)
 }
 
@@ -106,6 +127,11 @@ func SaveSetting(key, value string) error {
 	if !ok {
 		return fmt.Errorf("unknown setting %q", key)
 	}
+	if key == "telemetry" {
+		telemetryMu.Lock()
+		defer telemetryMu.Unlock()
+		return saveTelemetryRawLocked(strings.TrimSpace(value), time.Now().UTC())
+	}
 	return writeTrimmed(name, value)
 }
 
@@ -114,6 +140,14 @@ func RemoveSetting(key string) error {
 	name, ok := settingFiles[key]
 	if !ok {
 		return fmt.Errorf("unknown setting %q", key)
+	}
+	if key == "telemetry" {
+		telemetryMu.Lock()
+		defer telemetryMu.Unlock()
+		if err := removeFile(name); err != nil {
+			return err
+		}
+		return removeFile(telemetryUpdatedAtFile)
 	}
 	return removeFile(name)
 }
@@ -152,4 +186,151 @@ func RemoveManagedPID(pid int) error {
 		return nil
 	}
 	return removeFile("agent.managed")
+}
+
+const telemetryUpdatedAtFile = "telemetry.updated_at"
+
+var telemetryMu sync.Mutex
+
+// TelemetryPref represents the persisted telemetry opt-in state and timestamp.
+type TelemetryPref struct {
+	Enabled   bool      `json:"enabled"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+func writeAtomicInConfig(name, value string) error {
+	p, err := fileIn(name)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), name+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(strings.TrimSpace(value) + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func readTelemetryPrefLocked() (TelemetryPref, bool) {
+	raw := readTrimmed("telemetry")
+	if raw == "" {
+		return TelemetryPref{}, false
+	}
+	if strings.HasPrefix(raw, "{") {
+		var pref TelemetryPref
+		if json.Unmarshal([]byte(raw), &pref) == nil {
+			if !pref.UpdatedAt.IsZero() {
+				pref.UpdatedAt = pref.UpdatedAt.UTC()
+			}
+			return pref, true
+		}
+	}
+	pref := TelemetryPref{Enabled: raw == "on"}
+	if tsRaw := readTrimmed(telemetryUpdatedAtFile); tsRaw != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, tsRaw); err == nil {
+			pref.UpdatedAt = ts.UTC()
+		}
+	}
+	return pref, true
+}
+
+func saveTelemetryRawLocked(rawVal string, updatedAt time.Time) error {
+	if err := writeAtomicInConfig("telemetry", rawVal); err != nil {
+		return err
+	}
+	if updatedAt.IsZero() {
+		return removeFile(telemetryUpdatedAtFile)
+	}
+	return writeAtomicInConfig(telemetryUpdatedAtFile, updatedAt.UTC().Format(time.RFC3339Nano))
+}
+
+// StoredTelemetryPref returns the persisted local telemetry preference and
+// timestamp (if present). Legacy plain "on"/"off" files without a timestamp
+// report a zero UpdatedAt.
+func StoredTelemetryPref() (TelemetryPref, bool) {
+	telemetryMu.Lock()
+	defer telemetryMu.Unlock()
+	return readTelemetryPrefLocked()
+}
+
+// SaveTelemetryPref persists the telemetry preference and timestamp atomically.
+// If updatedAt is zero, time.Now().UTC() is stamped.
+func SaveTelemetryPref(enabled bool, updatedAt time.Time) error {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+	val := "off"
+	if enabled {
+		val = "on"
+	}
+	telemetryMu.Lock()
+	defer telemetryMu.Unlock()
+	return saveTelemetryRawLocked(val, updatedAt)
+}
+
+// ReconcileTelemetryPref reconciles the local telemetry preference with the
+// cloud preference by newest updated_at timestamp. When WANCTL_TELEMETRY is
+// set in the environment, it always wins locally and never mutates local state
+// or requests a remote push. Otherwise, if remoteUpdatedAt is strictly newer
+// than local (or local is unset/unstamped), local state is updated to match
+// remote. If local is strictly newer, pushRemote is true so the caller can
+// push the local state to POST /u/telemetry-pref.
+func ReconcileTelemetryPref(remoteEnabled bool, remoteUpdatedAt time.Time) (pref TelemetryPref, pushRemote bool, err error) {
+	if env := os.Getenv("WANCTL_TELEMETRY"); env != "" {
+		return TelemetryPref{Enabled: env == "on"}, false, nil
+	}
+	telemetryMu.Lock()
+	defer telemetryMu.Unlock()
+
+	local, localSet := readTelemetryPrefLocked()
+	var remoteTS time.Time
+	if !remoteUpdatedAt.IsZero() {
+		remoteTS = remoteUpdatedAt.UTC()
+	}
+
+	if !remoteTS.IsZero() && (!localSet || remoteTS.After(local.UpdatedAt)) {
+		val := "off"
+		if remoteEnabled {
+			val = "on"
+		}
+		if err := saveTelemetryRawLocked(val, remoteTS); err != nil {
+			return TelemetryPref{}, false, err
+		}
+		return TelemetryPref{Enabled: remoteEnabled, UpdatedAt: remoteTS}, false, nil
+	}
+
+	if localSet && local.UpdatedAt.After(remoteTS) {
+		return local, true, nil
+	}
+
+	if !localSet {
+		return TelemetryPref{Enabled: false}, false, nil
+	}
+	if local.Enabled != remoteEnabled && remoteTS.IsZero() && local.Enabled {
+		return local, true, nil
+	}
+	return local, false, nil
 }
