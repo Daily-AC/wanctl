@@ -125,14 +125,16 @@ type Relay struct {
 	agents               map[string]*agentConn      // key "ns/device" (WebSocket transport)
 	pending              map[string]*pendingSession // key session id (WebSocket transport)
 
-	hmu         sync.Mutex
-	hagents     map[string]*httpAgent   // key "ns/device" (HTTP transport)
-	hsess       map[string]*httpSession // key session id (HTTP transport)
-	resident    *residency
-	maxSessions int
-	reaperOnce  sync.Once
-	leaseMu     sync.Mutex
-	leases      map[string]*accessLease
+	hmu                    sync.Mutex
+	hagents                map[string]*httpAgent   // key "ns/device" (HTTP transport)
+	pendingDeviceLANRevoke map[string]string       // key "ns/device" -> reason, survives eviction until HTTP agent consumes it
+	hsess                  map[string]*httpSession // key session id (HTTP transport)
+	resident               *residency
+	maxSessions            int
+	reaperOnce             sync.Once
+	leaseRecheckInterval   time.Duration
+	leaseMu                sync.Mutex
+	leases                 map[string]*accessLease
 
 	enrollMu    sync.Mutex
 	enrollCodes map[string]*enrollCode
@@ -157,22 +159,23 @@ type Relay struct {
 // New constructs a Relay backed by the given TokenStore.
 func New(ts TokenStore) *Relay {
 	r := &Relay{
-		ts:                 ts,
-		agents:             map[string]*agentConn{},
-		pending:            map[string]*pendingSession{},
-		hagents:            map[string]*httpAgent{},
-		hsess:              map[string]*httpSession{},
-		resident:           newResidency(),
-		maxSessions:        httpSessionsTotal,
-		enrollCodes:        map[string]*enrollCode{},
-		notifyDedupe:       map[notifyDedupeKey]time.Time{},
-		notifySend:         notify.NewSender(notify.Options{}),
-		clock:              httpstream.RealClock{},
-		telemetrySweepStop: make(chan struct{}),
-		nodeInst:           newID(),
-		satellites:         map[string]*satelliteNode{},
-		satPresence:        map[string]*satellitePresence{},
-		satStop:            make(chan struct{}),
+		ts:                     ts,
+		agents:                 map[string]*agentConn{},
+		pending:                map[string]*pendingSession{},
+		hagents:                map[string]*httpAgent{},
+		pendingDeviceLANRevoke: map[string]string{},
+		hsess:                  map[string]*httpSession{},
+		resident:               newResidency(),
+		maxSessions:            httpSessionsTotal,
+		enrollCodes:            map[string]*enrollCode{},
+		notifyDedupe:           map[notifyDedupeKey]time.Time{},
+		notifySend:             notify.NewSender(notify.Options{}),
+		clock:                  httpstream.RealClock{},
+		telemetrySweepStop:     make(chan struct{}),
+		nodeInst:               newID(),
+		satellites:             map[string]*satelliteNode{},
+		satPresence:            map[string]*satellitePresence{},
+		satStop:                make(chan struct{}),
 	}
 	if us := extractUpstreamStore(ts); us != nil {
 		r.SetUpstreamStore(us)

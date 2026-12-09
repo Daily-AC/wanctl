@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"sort"
@@ -614,7 +615,8 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 	if body.Namespace != "" && (body.Reason == "share_revoked" || body.Reason == "acl_changed" || body.Reason == "device_removed") {
 		r.closeRevokedShares(body.Namespace)
 	}
-	if body.Namespace != "" && body.Device != "" && body.Reason == "device_removed" {
+	switch {
+	case body.Namespace != "" && body.Device != "" && body.Reason == "device_removed":
 		r.clearLANTicketsForDevice(body.Namespace, body.Device)
 		msg := sessionauth.Open{
 			Op:              "lan_revoke",
@@ -640,19 +642,7 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 				}
 			}(wsAgent)
 		}
-		r.hmu.Lock()
-		if ha := r.hagents[key]; ha != nil {
-			select {
-			case ha.open <- msg:
-			default:
-				ha.pendingLANRevoke = true
-				ha.pendingLANReason = body.Reason
-			}
-			delete(r.hagents, key)
-			close(ha.changed)
-			ha.changed = make(chan struct{})
-		}
-		r.hmu.Unlock()
+		r.evictHTTPAgentWithLANRevoke(body.Namespace, body.Device, body.Reason)
 		r.pruneDeviceVersions(body.Namespace, body.Device)
 		var held []*accessLease
 		r.leaseMu.Lock()
@@ -665,26 +655,18 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 		for _, l := range held {
 			l.close()
 		}
-	} else if body.Namespace != "" && body.Device != "" {
+	case body.Reason == "share_revoked" || body.Reason == "acl_changed":
+		// Share/ACL updates never affect owner-only LAN-direct sessions.
+	case body.Namespace != "" && body.Device != "":
 		r.revokeLANTicketsForDevice(body.Namespace, body.Device, body.Reason)
-	} else if body.Namespace != "" {
+	case body.Namespace != "":
 		r.revokeLANTicketsForNamespace(body.Namespace, body.Reason)
 	}
 	if body.Namespace != "" && body.Reason == "account_disabled" {
 		r.disconnectNamespace(body.Namespace)
 	}
 	if body.TokenHash != "" {
-		var held []*accessLease
-		r.leaseMu.Lock()
-		for _, l := range r.leases {
-			if l.access.CredentialID == body.TokenHash {
-				held = append(held, l)
-			}
-		}
-		r.leaseMu.Unlock()
-		for _, l := range held {
-			l.close()
-		}
+		r.closeLeasesByTokenHash(body.TokenHash)
 	} else if body.Namespace != "" && body.Reason == "token_revoked" {
 		var held []*accessLease
 		r.leaseMu.Lock()
@@ -701,6 +683,26 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// evictHTTPAgentWithLANRevoke removes an HTTP agent registration while ensuring
+// lan_revoke is delivered whether a poll is parked (even with a full queue),
+// no poll is parked yet, or the agent reconnects concurrently.
+func (r *Relay) evictHTTPAgentWithLANRevoke(ns, device, reason string) {
+	key := ns + "/" + device
+	r.hmu.Lock()
+	if r.pendingDeviceLANRevoke == nil {
+		r.pendingDeviceLANRevoke = map[string]string{}
+	}
+	r.pendingDeviceLANRevoke[key] = reason
+	if ha := r.hagents[key]; ha != nil {
+		ha.pendingLANRevoke = true
+		ha.pendingLANReason = reason
+		delete(r.hagents, key)
+		close(ha.changed)
+		ha.changed = make(chan struct{})
+	}
+	r.hmu.Unlock()
 }
 
 func (r *Relay) resolveForAccess(access delegation.Access, target string, req *http.Request) (protocol.NodeResolveResponse, int, string) {
@@ -1132,21 +1134,42 @@ func (r *Relay) notifySatellitesInvalidateReq(reqBody protocol.NodeInvalidateReq
 	}
 	secret := r.adminSecret
 	hc := r.upstreamHTTPClient()
-	go func() {
-		for _, base := range urls {
-			ctx, cancel := context.WithTimeout(context.Background(), satelliteRPCWait)
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/admin/nodes/invalidate", bytes.NewReader(payload))
-			if err == nil {
+	backoffs := []time.Duration{0, 250 * time.Millisecond, 1 * time.Second}
+	for _, base := range urls {
+		go func(targetBase string) {
+			var lastErr error
+			var lastStatus int
+			for _, wait := range backoffs {
+				if wait > 0 {
+					time.Sleep(wait)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), satelliteRPCWait)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetBase+"/admin/nodes/invalidate", bytes.NewReader(payload))
+				if err != nil {
+					cancel()
+					lastErr = err
+					continue
+				}
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("X-Admin-Secret", secret)
-				if resp, err := hc.Do(req); err == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-					resp.Body.Close()
+				resp, err := hc.Do(req)
+				cancel()
+				if err != nil {
+					lastErr = err
+					lastStatus = 0
+					continue
 				}
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+				resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					return
+				}
+				lastStatus = resp.StatusCode
+				lastErr = nil
 			}
-			cancel()
-		}
-	}()
+			log.Printf("relay: satellite invalidate %s reason=%s failed after retries (status=%d err=%v)", targetBase, reqBody.Reason, lastStatus, lastErr)
+		}(base)
+	}
 }
 
 func (r *Relay) resolveUpstreamShared(callerNS, target string) (SharedPeer, string, bool) {

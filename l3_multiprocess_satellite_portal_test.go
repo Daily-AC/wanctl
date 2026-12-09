@@ -215,6 +215,7 @@ func TestL3_SatellitePrimaryPortalMultiProcess(t *testing.T) {
 
 	// Wait until primary /resolve routes agentDevID to satellite `ls`.
 	deadline := time.Now().Add(8 * time.Second)
+	probeClient := &http.Client{Timeout: time.Second}
 	routedToLS := false
 	for time.Now().Before(deadline) {
 		if dead, err := agProc.exited(); dead {
@@ -222,7 +223,7 @@ func TestL3_SatellitePrimaryPortalMultiProcess(t *testing.T) {
 		}
 		req, _ := http.NewRequest(http.MethodGet, primaryURL+"/resolve?target=alice/"+agentDevID, nil)
 		req.Header.Set("Authorization", "Bearer "+aliceTok)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := probeClient.Do(req)
 		if err == nil {
 			var res protocol.NodeResolveResponse
 			_ = json.NewDecoder(resp.Body).Decode(&res)

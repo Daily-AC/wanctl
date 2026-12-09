@@ -2,19 +2,23 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"wanctl/internal/delegation"
+	"wanctl/internal/httpconn"
 	"wanctl/internal/httpstream"
 	"wanctl/internal/notify"
 	"wanctl/internal/protocol"
 	"wanctl/internal/relay/upstream"
 	"wanctl/internal/sessionauth"
+	"wanctl/internal/wsconn"
 )
 
 // TestSatellitePortalDialWithAccountDisabler reproduces the production outage
@@ -415,5 +419,410 @@ func TestSatelliteInvalidationRevokesSharesAndRemovedDevices(t *testing.T) {
 	}
 	if sat.deviceLiveLocal("alice", "box") {
 		t.Fatal("satellite kept removed device live locally after primary adminDeviceRemove")
+	}
+}
+
+// TestSatellitePeriodicLeaseRevalidationAndRetry covers Finding 1:
+// (a) notifySatellitesInvalidate retries transient non-2xx satellite failures,
+// (b) even if a push is completely lost, periodic lease revalidation closes
+// ordinary non-delegated leases once the share or token is revoked.
+func TestSatellitePeriodicLeaseRevalidationAndRetry(t *testing.T) {
+	const secret = "secret-secret-secret-secret-32bytes"
+	admin := newFakeNodeAdmin()
+	ts := &fakeNodeTokenStore{
+		tokens: map[string]string{
+			"alice-tok": "alice",
+			"bob-tok":   "bob",
+		},
+		admin: admin,
+	}
+	_ = admin.AddACL("alice", "box", "bob", false)
+
+	primary := New(ts)
+	primary.SetAdmin(admin)
+	primary.SetACL(admin)
+	primary.SetAdminSecret(secret)
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+
+	// (a) Flaky satellite returns 503 on first attempt, 200 on retry.
+	var attempts atomic.Int32
+	delivered := make(chan struct{})
+	flakySat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/admin/nodes/invalidate" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if attempts.Add(1) == 1 {
+			http.Error(w, "transient overload", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		select {
+		case <-delivered:
+		default:
+			close(delivered)
+		}
+	}))
+	defer flakySat.Close()
+
+	regBody, _ := json.Marshal(protocol.NodeRegisterRequest{ID: "flaky", URL: flakySat.URL})
+	regReq, _ := http.NewRequest(http.MethodPost, primarySrv.URL+"/admin/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("X-Admin-Secret", secret)
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil || regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register flaky sat = %v %v", regResp, err)
+	}
+	regResp.Body.Close()
+
+	primary.notifySatellitesInvalidate("alice", "", "share_revoked")
+	select {
+	case <-delivered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("invalidation did not retry after transient 503 (attempts=%d)", attempts.Load())
+	}
+	if attempts.Load() < 2 {
+		t.Fatalf("expected retry attempt >= 2, got %d", attempts.Load())
+	}
+
+	// (b) Even with zero invalidation push delivered, periodic revalidation closes
+	// a non-delegated lease after the underlying share is revoked.
+	r := New(ts)
+	r.SetAdmin(admin)
+	r.SetACL(admin)
+	r.leaseRecheckInterval = 25 * time.Millisecond
+	lease := r.beginAccessLease("periodic-1", "alice/box",
+		delegation.Access{Namespace: "bob", CredentialID: HashToken("bob-tok")},
+		"bob-tok", sessionauth.UseCapabilities)
+	defer lease.close()
+	if lease.closed() {
+		t.Fatal("lease should start live while share is active")
+	}
+
+	admin.mu.Lock()
+	delete(admin.acl, "bob->alice/box")
+	admin.mu.Unlock()
+
+	select {
+	case <-lease.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("periodic lease revalidation did not close lease after share revocation")
+	}
+}
+
+// TestBeginAccessLeaseRevalidatesConcurrentShareRevocation covers Finding 2:
+// publishing a lease after a concurrent share revocation or Manage downgrade
+// must immediately close the lease before any session open is sent to the agent.
+func TestBeginAccessLeaseRevalidatesConcurrentShareRevocation(t *testing.T) {
+	admin := newFakeNodeAdmin()
+	ts := &fakeNodeTokenStore{
+		tokens: map[string]string{
+			"alice-tok": "alice",
+			"bob-tok":   "bob",
+		},
+		admin: admin,
+	}
+	// Bob only has Use (Manage=false), not Console.
+	_ = admin.AddACL("alice", "box", "bob", false)
+
+	r := New(ts)
+	r.SetAdmin(admin)
+	r.SetACL(admin)
+
+	// Attempting to publish a Console lease after Manage was downgraded must close immediately.
+	consoleLease := r.beginAccessLease("downgraded-console", "alice/box",
+		delegation.Access{Namespace: "bob", CredentialID: HashToken("bob-tok")},
+		"bob-tok", sessionauth.FullCapabilities)
+	defer consoleLease.close()
+	if !consoleLease.closed() {
+		t.Fatal("beginAccessLease must close Console lease when Manage was revoked concurrently")
+	}
+
+	// Revoking the share completely must cause Use lease publication to close immediately.
+	admin.mu.Lock()
+	delete(admin.acl, "bob->alice/box")
+	admin.mu.Unlock()
+	useLease := r.beginAccessLease("revoked-use", "alice/box",
+		delegation.Access{Namespace: "bob", CredentialID: HashToken("bob-tok")},
+		"bob-tok", sessionauth.UseCapabilities)
+	defer useLease.close()
+	if !useLease.closed() {
+		t.Fatal("beginAccessLease must close Use lease when share was revoked concurrently")
+	}
+}
+
+// TestSatelliteDeviceRemovedHTTPDeliverLANRevokeAllModes covers Finding 3:
+// HTTP agent removal delivers lan_revoke reliably when:
+// (1) a parked poll has a full open queue,
+// (2) no poll is parked when device_removed arrives,
+// (3) a new poll concurrently re-registers after removal.
+func TestSatelliteDeviceRemovedHTTPDeliverLANRevokeAllModes(t *testing.T) {
+	const secret = "secret-secret-secret-secret-32bytes"
+	ts := &fakeNodeTokenStore{tokens: map[string]string{"alice-tok": "alice"}, admin: newFakeNodeAdmin()}
+	r := New(ts)
+	r.SetAdminSecret(secret)
+	srv := httptest.NewServer(r.Handler())
+	defer srv.Close()
+
+	sendRemove := func(device string) {
+		t.Helper()
+		body, _ := json.Marshal(protocol.NodeInvalidateRequest{
+			Namespace: "alice",
+			Device:    device,
+			Reason:    "device_removed",
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/admin/nodes/invalidate", bytes.NewReader(body))
+		req.Header.Set("X-Admin-Secret", secret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("invalidate %s = %v %v", device, resp, err)
+		}
+		resp.Body.Close()
+	}
+
+	doPollErr := func(device, inst string) (sessionauth.Open, error) {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/h/poll?device="+device+"&inst="+inst, nil)
+		req.Header.Set("Authorization", "Bearer alice-tok")
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+		if err != nil {
+			return sessionauth.Open{}, err
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return sessionauth.Open{}, context.Canceled
+		}
+		var open sessionauth.Open
+		if err := json.Unmarshal(buf.Bytes(), &open); err != nil {
+			t.Logf("poll %s status=%d body=%q", device, resp.StatusCode, buf.String())
+			return sessionauth.Open{}, err
+		}
+		return open, nil
+	}
+	doPoll := func(device, inst string) sessionauth.Open {
+		t.Helper()
+		open, err := doPollErr(device, inst)
+		if err != nil {
+			t.Fatalf("poll %s: %v", device, err)
+		}
+		return open
+	}
+
+	// Mode 1: parked poll + FULL a.open queue.
+	r.hmu.Lock()
+	fullAgent := &httpAgent{ns: "alice", device: "dev-full", open: make(chan sessionauth.Open, 8), changed: make(chan struct{})}
+	for range 8 {
+		fullAgent.open <- sessionauth.Open{Op: "open", Session: "stale"}
+	}
+	r.hagents["alice/dev-full"] = fullAgent
+	r.hmu.Unlock()
+	r.evictHTTPAgentWithLANRevoke("alice", "dev-full", "device_removed")
+	gotFull := doPoll("dev-full", "i1")
+	if gotFull.Op != "lan_revoke" || gotFull.LANReason != "device_removed" {
+		t.Fatalf("mode 1 (full queue): got %+v, want lan_revoke/device_removed", gotFull)
+	}
+
+	// Mode 2: no parked poll when device_removed arrives; next poll receives lan_revoke.
+	sendRemove("dev-idle")
+	gotIdle := doPoll("dev-idle", "i2")
+	if gotIdle.Op != "lan_revoke" || gotIdle.LANReason != "device_removed" {
+		t.Fatalf("mode 2 (no parked poll): got %+v, want lan_revoke/device_removed", gotIdle)
+	}
+
+	// Mode 3: parked poll wakes immediately when POST /admin/nodes/invalidate arrives.
+	type pollRes struct {
+		open sessionauth.Open
+		err  error
+	}
+	pollCh := make(chan pollRes, 1)
+	go func() {
+		o, e := doPollErr("dev-parked", "i3")
+		pollCh <- pollRes{open: o, err: e}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.hmu.Lock()
+		a := r.hagents["alice/dev-parked"]
+		parked := a != nil && a.polls > 0
+		r.hmu.Unlock()
+		if parked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sendRemove("dev-parked")
+	select {
+	case res := <-pollCh:
+		if res.err != nil || res.open.Op != "lan_revoke" || res.open.LANReason != "device_removed" {
+			t.Fatalf("mode 3 (parked poll): got %+v err=%v, want lan_revoke/device_removed", res.open, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("mode 3: parked poll did not receive lan_revoke")
+	}
+
+	// Mode 4: parked poll wakes with BOTH full a.open queue AND pendingLANRevoke
+	// set atomically -> lan_revoke MUST win over any queued open job.
+	r.hmu.Lock()
+	bothAgent := &httpAgent{
+		ns:               "alice",
+		device:           "dev-both",
+		open:             make(chan sessionauth.Open, 8),
+		changed:          make(chan struct{}),
+		pendingLANRevoke: true,
+		pendingLANReason: "device_removed",
+	}
+	for range 8 {
+		bothAgent.open <- sessionauth.Open{
+			Op:              "open",
+			Session:         "stale-queued",
+			CallerNamespace: "alice",
+			OwnerNamespace:  "alice",
+			Device:          "dev-both",
+			Capabilities:    sessionauth.UseCapabilities,
+		}
+	}
+	r.hagents["alice/dev-both"] = bothAgent
+	r.hmu.Unlock()
+	gotBoth := doPoll("dev-both", "i4")
+	if gotBoth.Op != "lan_revoke" || gotBoth.LANReason != "device_removed" {
+		t.Fatalf("mode 4 (full queue + pendingLANRevoke): got %+v, want lan_revoke/device_removed", gotBoth)
+	}
+
+	// Mode 5: concurrent re-registration after removal receives lan_revoke first,
+	// then a subsequent poll re-registers cleanly.
+	sendRemove("dev-rereg")
+	gotRereg := doPoll("dev-rereg", "i5-new")
+	if gotRereg.Op != "lan_revoke" || gotRereg.LANReason != "device_removed" {
+		t.Fatalf("mode 5 (re-register after remove): got %+v, want lan_revoke/device_removed", gotRereg)
+	}
+	if r.deviceLiveLocal("alice", "dev-rereg") {
+		t.Fatal("mode 5: lan_revoke delivery poll must not leave removed device registered")
+	}
+}
+
+// TestSatelliteShareEventsDoNotRevokeOwnerLAN covers Finding 4:
+// acl_changed and share_revoked invalidations must NOT send lan_revoke to the
+// owner's own devices (LAN direct is strictly owner-only).
+func TestSatelliteShareEventsDoNotRevokeOwnerLAN(t *testing.T) {
+	const secret = "secret-secret-secret-secret-32bytes"
+	ts := &fakeNodeTokenStore{tokens: map[string]string{"alice-tok": "alice"}, admin: newFakeNodeAdmin()}
+	sat := New(ts)
+	sat.SetAdminSecret(secret)
+	satSrv := httptest.NewServer(sat.Handler())
+	defer satSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(satSrv.URL, "http") + "/agent"
+	wsConn, _, err := wsconn.Dial(context.Background(), wsURL, http.Header{"Authorization": {"Bearer alice-tok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+	_ = json.NewEncoder(wsConn).Encode(map[string]string{"op": "register", "device": "own-box", "inst": "i1"})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sat.deviceLiveLocal("alice", "own-box") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sat.deviceLiveLocal("alice", "own-box") {
+		t.Fatal("owner WS agent did not register")
+	}
+
+	for _, reason := range []string{"acl_changed", "share_revoked"} {
+		body, _ := json.Marshal(protocol.NodeInvalidateRequest{Namespace: "alice", Reason: reason})
+		req, _ := http.NewRequest(http.MethodPost, satSrv.URL+"/admin/nodes/invalidate", bytes.NewReader(body))
+		req.Header.Set("X-Admin-Secret", secret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("invalidate %s = %v %v", reason, resp, err)
+		}
+		resp.Body.Close()
+	}
+
+	_ = wsConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	var msg sessionauth.Open
+	if err := json.NewDecoder(wsConn).Decode(&msg); err == nil {
+		t.Fatalf("owner WS agent unexpectedly received message on share event: %+v", msg)
+	}
+}
+
+// TestSatelliteTokenRevokeMatchesNumericPGCredentialID covers Finding 5:
+// leases whose CredentialID is a PostgreSQL numeric row ID (from /admin/tokens/inspect)
+// must still close when /admin/nodes/invalidate arrives with TokenHash = HashToken(rawToken).
+func TestSatelliteTokenRevokeMatchesNumericPGCredentialID(t *testing.T) {
+	const secret = "secret-secret-secret-secret-32bytes"
+	ts := &fakeNodeTokenStore{tokens: map[string]string{"oauth-raw-tok": "alice"}, admin: newFakeNodeAdmin()}
+	sat := New(ts)
+	sat.SetAdminSecret(secret)
+	satSrv := httptest.NewServer(sat.Handler())
+	defer satSrv.Close()
+
+	lease := sat.beginAccessLease("oauth-pg-id", "alice/box",
+		delegation.Access{Namespace: "alice", CredentialID: "42"}, // numeric PG row ID
+		"oauth-raw-tok", sessionauth.UseCapabilities)
+	defer lease.close()
+	if lease.closed() {
+		t.Fatal("lease should start live")
+	}
+
+	body, _ := json.Marshal(protocol.NodeInvalidateRequest{
+		Namespace: "alice",
+		TokenHash: HashToken("oauth-raw-tok"),
+		Reason:    "token_revoked",
+	})
+	req, _ := http.NewRequest(http.MethodPost, satSrv.URL+"/admin/nodes/invalidate", bytes.NewReader(body))
+	req.Header.Set("X-Admin-Secret", secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("invalidate token_revoked = %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-lease.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("token_revoked with TokenHash did not close lease holding numeric PG CredentialID")
+	}
+}
+
+// TestHTTPUploadDoesNotConsumeDeviceGoneReasonBeforeDownPoll covers Finding 6:
+// when a session is marked device-gone with empty queues, an /h/up request from
+// the controller must NOT mark endTold or delete the session before the
+// controller's /h/down poll receives X-Wanctl-Session-End: device-gone.
+func TestHTTPUploadDoesNotConsumeDeviceGoneReasonBeforeDownPoll(t *testing.T) {
+	r, s, sid := tunnelSession(t)
+	s.agentKey = "alice/box"
+
+	// Mark session closed with device-gone while both queues are empty.
+	s.toAgent.close()
+	s.toClient.close()
+	r.hmu.Lock()
+	s.closedAt = r.now()
+	s.endReason = sessionEndDeviceGone
+	r.hmu.Unlock()
+
+	// Controller upload arrives BEFORE controller down-poll.
+	upRec := upPost(t, r, sid, "client", []byte("late-write"))
+	if upRec.Code != http.StatusGone {
+		t.Fatalf("/h/up = %d, want 410", upRec.Code)
+	}
+	if r.session(sid) == nil {
+		t.Fatal("/h/up prematurely retired device-gone session before /h/down read endReason")
+	}
+
+	// Controller /h/down must still see 410 with X-Wanctl-Session-End: device-gone
+	// and retire the session immediately upon delivering it.
+	downRec := downPoll(t, r, sid, "client", 0)
+	if downRec.Code != http.StatusGone {
+		t.Fatalf("/h/down = %d, want 410", downRec.Code)
+	}
+	if got := downRec.Header().Get(httpconn.SessionEndHeader); got != sessionEndDeviceGone {
+		t.Fatalf("X-Wanctl-Session-End = %q, want %q", got, sessionEndDeviceGone)
+	}
+	if r.session(sid) != nil {
+		t.Fatal("session was not retired after controller /h/down observed device-gone")
 	}
 }

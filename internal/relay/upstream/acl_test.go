@@ -115,10 +115,18 @@ func TestStoreInvalidateAccountDisabledAndACL(t *testing.T) {
 }
 
 func TestAccountDisabledFailsClosedOnGeneric503(t *testing.T) {
+	var code atomic.Int32
+	code.Store(http.StatusServiceUnavailable)
 	var body atomic.Value
 	body.Store("<html>503 Service Temporarily Unavailable</html>")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, body.Load().(string), http.StatusServiceUnavailable)
+		st := int(code.Load())
+		if st == http.StatusOK {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body.Load().(string)))
+			return
+		}
+		http.Error(w, body.Load().(string), st)
 	}))
 	defer srv.Close()
 
@@ -127,9 +135,59 @@ func TestAccountDisabledFailsClosedOnGeneric503(t *testing.T) {
 		t.Fatal("AccountDisabled must fail closed on generic HTTP 503")
 	}
 
+	// Substring-wrapped 503 from a proxy must also fail closed (exact match required).
+	body.Store("proxy wrapper: this admin store cannot disable accounts")
+	if _, _, err := s.AccountDisabled("alice"); err == nil {
+		t.Fatal("AccountDisabled must fail closed on non-exact 503 body")
+	}
+
+	// Empty 200 or JSON missing `disabled` must fail closed.
+	code.Store(http.StatusOK)
+	for _, payload := range []string{"", "{}"} {
+		body.Store(payload)
+		if _, _, err := s.AccountDisabled("alice"); err == nil {
+			t.Fatalf("AccountDisabled(%q) must fail closed when disabled field is absent", payload)
+		}
+	}
+
+	code.Store(http.StatusServiceUnavailable)
 	body.Store("this admin store cannot disable accounts")
 	at, found, err := s.AccountDisabled("alice")
 	if err != nil || found || at != nil {
 		t.Fatalf("explicit unsupported 503 = (%v, %v, %v), want (nil, false, nil)", at, found, err)
+	}
+}
+
+func TestStoreInvalidatePreventsStaleCacheWriteback(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(entered)
+			<-release
+			_ = json.NewEncoder(w).Encode(protocol.NodeACLCheckResponse{Allowed: true, Manage: true})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.NodeACLCheckResponse{Allowed: false, Manage: false})
+	}))
+	defer srv.Close()
+
+	s := New(srv.URL, "sec")
+	done := make(chan struct{})
+	go func() {
+		_, _ = s.ACLGrant("bob", "alice", "box")
+		close(done)
+	}()
+	<-entered
+	// Invalidate arrives while the first upstream ACL query is in flight.
+	s.Invalidate("alice", "")
+	close(release)
+	<-done
+
+	// The stale pre-invalidation Allowed=true response must NOT have been cached.
+	if manage, ok := s.ACLGrant("bob", "alice", "box"); ok || manage {
+		t.Fatalf("stale pre-invalidation ACL cached: manage=%v ok=%v, want false/false", manage, ok)
 	}
 }

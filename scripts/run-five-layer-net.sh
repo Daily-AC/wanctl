@@ -2,18 +2,21 @@
 # Strict five-layer acceptance net runner for CI and local verification.
 #
 # Reads .acceptance/layers.json (the single source of truth shared with `proof net`)
-# and enforces:
-#   1. Manifest integrity: L0, L1, L2, L3.golden, L4.pbt, L4.dst must all be real
-#      runnable commands (zero "na" or "debt" shortcuts), and protect must guard
-#      tests, workflows, manifest, and this runner itself.
-#   2. 100% Go test-package coverage: every Go package containing *_test.go files
-#      must appear in an unfiltered (no -run) L1 or L2 command in .acceptance/layers.json.
-#   3. Strict sequential execution L0 -> L1 -> L2 -> L3.golden -> L4.pbt -> L4.dst,
-#      parsing `go test -json` streams so zero-pass runs, crashes, build errors, or
-#      failed subtests can never pass silently.
-#   4. Zero-skip PostgreSQL guard when WANCTL_REQUIRE_POSTGRES=1: fails hard if
-#      WANCTL_TEST_POSTGRES is unset, if any skipped test mentions Postgres, or if
-#      key production-topology regression tests did not actually PASS.
+# and enforces unbypassable invariants:
+#   1. Fixed step contract: L0:vet-fmt, L0:arch-matrix, L1, L2:contracts,
+#      L2:integration, L3.golden, L4.pbt, L4.dst must all be declared without
+#      "na"/"debt". All 7 test steps must declare count="go-json", contain no
+#      shell metacharacters, start with `go test -json -count=1`, and execute
+#      directly via argv (no `sh -c`). L1 and L2:integration forbid `-run`/`-skip`.
+#   2. Dynamic 100% Go test-package coverage: every Go package containing
+#      *_test.go files must appear with an actual `pass` result in the
+#      `go test -json` event stream of L1 or L2:integration (static + runtime).
+#   3. Exact `(step_id, package, test_name)` verification for mandatory
+#      architecture, regression, and multi-process guardrail tests.
+#   4. Explicit + auto-discovered PostgreSQL zero-skip guard when
+#      WANCTL_REQUIRE_POSTGRES=1: fails hard if WANCTL_TEST_POSTGRES is unset,
+#      if any explicit PG test or any `*_pg_test.go` test did not PASS in its
+#      expected layer, or if any skipped test references Postgres.
 set -euo pipefail
 
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
@@ -41,25 +44,54 @@ REQUIRED_PROTECT = {
     "scripts/run-five-layer-net.sh",
 }
 
-REQUIRED_ALWAYS_PASS = {
-    "TestArchitectureMatrix",
-    "TestPortalConsoleFollowsSatelliteNode",
-    "TestPortalAuthLoginPreservesHashFragment",
-    "TestSatellitePortalDialWithAccountDisabler",
-    "TestPrimaryAgentEventsAcceptSatelliteLiveInstance",
-    "TestSatelliteInvalidationRevokesSharesAndRemovedDevices",
-    "TestAccountDisabledFailsClosedOnGeneric503",
-    "TestAgentOnSatelliteChecksWorkspaceAndDelegationAgainstSatellite",
-    "TestL3_MultiProcessBinarySmoke",
+EXPECTED_STEP_ORDER = [
+    "L0:vet-fmt",
+    "L0:arch-matrix",
+    "L1",
+    "L2:contracts",
+    "L2:integration",
+    "L3.golden",
+    "L4.pbt",
+    "L4.dst",
+]
+
+UNFILTERED_COVERAGE_STEPS = {"L1", "L2:integration"}
+SHELL_OP_TOKENS = {";", "&", "&&", "|", "||", ">", ">>", "<", "<<", "(", ")"}
+
+# Mandatory tests pinned to exact (step_id, full_import_path, test_name).
+REQUIRED_ALWAYS_PASS: set[tuple[str, str, str]] = {
+    ("L0:arch-matrix", "wanctl", "TestArchitectureMatrix"),
+    ("L1", "wanctl/internal/portal", "TestPortalConsoleFollowsSatelliteNode"),
+    ("L1", "wanctl/internal/portal", "TestPortalAuthLoginPreservesHashFragment"),
+    ("L1", "wanctl/internal/relay/upstream", "TestAccountDisabledFailsClosedOnGeneric503"),
+    ("L1", "wanctl/internal/relay/upstream", "TestStoreInvalidatePreventsStaleCacheWriteback"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatellitePortalDialWithAccountDisabler"),
+    ("L2:integration", "wanctl/internal/relay", "TestPrimaryAgentEventsAcceptSatelliteLiveInstance"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatelliteInvalidationRevokesSharesAndRemovedDevices"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatellitePeriodicLeaseRevalidationAndRetry"),
+    ("L2:integration", "wanctl/internal/relay", "TestBeginAccessLeaseRevalidatesConcurrentShareRevocation"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatelliteDeviceRemovedHTTPDeliverLANRevokeAllModes"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatelliteShareEventsDoNotRevokeOwnerLAN"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatelliteTokenRevokeMatchesNumericPGCredentialID"),
+    ("L2:integration", "wanctl/internal/relay", "TestHTTPUploadDoesNotConsumeDeviceGoneReasonBeforeDownPoll"),
+    ("L2:integration", "wanctl/internal/agent", "TestAgentOnSatelliteChecksWorkspaceAndDelegationAgainstSatellite"),
+    ("L3.golden", "wanctl", "TestL3_MultiProcessBinarySmoke"),
 }
 
-REQUIRED_PG_PASS = {
-    "TestPortalSatellitePostgresEndToEnd",
-    "TestL3_SatellitePrimaryPortalMultiProcess",
+# Explicit PostgreSQL tests across all 5 PG-using packages (plus all *_pg_test.go
+# tests discovered dynamically below).
+REQUIRED_PG_PASS: set[tuple[str, str, str]] = {
+    ("L1", "wanctl/internal/portal", "TestPortalSatellitePostgresEndToEnd"),
+    ("L1", "wanctl/internal/webfetch", "TestWebFetchRealFileExecPolicyAndRevocation"),
+    ("L2:integration", "wanctl/internal/agent", "TestScopedTokenEndToEndThroughPostgresRelay"),
+    ("L2:integration", "wanctl/internal/relay", "TestDisabledAccountResolvesNothingUntilEnabled"),
+    ("L2:integration", "wanctl/internal/relay", "TestAdminDisableEndsTheAccountsSessions"),
+    ("L2:integration", "wanctl/internal/relay", "TestDeviceIDPostgresMigrationAndDuplicateNames"),
+    ("L3.golden", "wanctl", "TestL3_SatellitePrimaryPortalMultiProcess"),
 }
 
 PG_SKIP_PAT = re.compile(r"(wanctl_test_postgres|postgres)", re.IGNORECASE)
-PG_NAME_PAT = re.compile(r"(Postgres|PG$|_PG_)", re.IGNORECASE)
+TEST_FUNC_RE = re.compile(r"^func\s+(Test[A-Za-z0-9_]+)\s*\(", re.MULTILINE)
 
 
 def fail(msg: str) -> None:
@@ -120,54 +152,91 @@ def collect_steps(m: dict) -> list[tuple[str, dict]]:
         fail("L4 must be an object containing 'pbt' and 'dst'")
     steps.extend(extract("L4.pbt", l4.get("pbt")))
     steps.extend(extract("L4.dst", l4.get("dst")))
+
+    got_ids = [sid for sid, _ in steps]
+    if got_ids != EXPECTED_STEP_ORDER:
+        fail(f"manifest step layout changed: got {got_ids}, expected {EXPECTED_STEP_ORDER}")
     return steps
 
 
-def check_package_coverage(steps: list[tuple[str, dict]]) -> int:
+def parse_go_test_argv(step_id: str, step: dict) -> list[str]:
+    if step.get("count") != "go-json":
+        fail(f"{step_id} must declare count='go-json' (got {step.get('count')!r})")
+    cmd = step["cmd"]
+    if "\n" in cmd or "\r" in cmd or "`" in cmd or "$(" in cmd:
+        fail(f"{step_id} cmd must not contain newlines or command substitution: {cmd!r}")
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = False
+    argv = list(lex)
+    for tok in argv:
+        if tok in SHELL_OP_TOKENS:
+            fail(f"{step_id} cmd must not contain shell operator {tok!r}: {cmd!r}")
+    if len(argv) < 3 or argv[0] != "go" or argv[1] != "test":
+        fail(f"{step_id} must directly invoke 'go test ...' (got {argv[:3]!r})")
+    if "-json" not in argv:
+        fail(f"{step_id} must include '-json' flag")
+    if "-count=1" not in argv:
+        fail(f"{step_id} must include '-count=1' flag (no cached test results)")
+    if step_id in UNFILTERED_COVERAGE_STEPS:
+        for tok in argv[2:]:
+            if tok in ("-run", "-skip", "-short") or tok.startswith(("-run=", "-skip=", "-short=")):
+                fail(f"{step_id} must run full packages unfiltered (forbidden flag {tok!r})")
+    return argv
+
+
+def list_tested_packages() -> tuple[str, set[str]]:
     mod = subprocess.check_output(["go", "list", "-m"], cwd=ROOT, text=True).strip()
     raw = subprocess.check_output(
         ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
         cwd=ROOT,
         text=True,
     )
-    tested_pkgs: set[str] = set()
-    for line in raw.splitlines():
-        pkg = line.strip()
-        if not pkg:
-            continue
-        if pkg == mod:
-            tested_pkgs.add(".")
-        elif pkg.startswith(mod + "/"):
-            tested_pkgs.add("./" + pkg[len(mod) + 1 :])
-        else:
-            tested_pkgs.add(pkg)
-
-    covered: set[str] = set()
-    for step_id, step in steps:
-        if not (step_id == "L1" or step_id.startswith("L1:") or step_id == "L2" or step_id.startswith("L2:")):
-            continue
-        tokens = shlex.split(step["cmd"])
-        # Filtered steps (using -run) do not guarantee full-package execution.
-        if any(tok == "-run" or tok.startswith("-run=") for tok in tokens):
-            continue
-        for tok in tokens:
-            if tok == "." or tok.startswith("./"):
-                covered.add(tok)
-
-    if "./..." not in covered:
-        missing = sorted(tested_pkgs - covered)
-        if missing:
-            fail(
-                "packages with *_test.go are missing from unfiltered L1/L2 in .acceptance/layers.json:\n  "
-                + "\n  ".join(missing)
-            )
-    return len(tested_pkgs)
+    pkgs = {line.strip() for line in raw.splitlines() if line.strip()}
+    return mod, pkgs
 
 
-def run_go_json_step(step_id: str, cmd: str) -> dict:
+def discover_pg_file_tests(mod: str) -> set[tuple[str, str]]:
+    """Return (full_import_path, test_name) for every Test* in *_pg_test.go."""
+    found: set[tuple[str, str]] = set()
+    for p in ROOT.rglob("*_pg_test.go"):
+        rel_dir = p.parent.relative_to(ROOT).as_posix()
+        pkg = mod if rel_dir == "." else f"{mod}/{rel_dir}"
+        text = p.read_text(encoding="utf-8")
+        for m in TEST_FUNC_RE.finditer(text):
+            found.add((pkg, m.group(1)))
+    return found
+
+
+def run_vet_fmt(step_id: str, step: dict) -> dict:
+    cmd = step["cmd"]
+    if "go vet ./..." not in cmd or "gofmt -l" not in cmd:
+        fail(f"{step_id} manifest cmd must declare both 'go vet ./...' and 'gofmt -l': {cmd!r}")
+    started = time.monotonic()
+    vet = subprocess.run(["go", "vet", "./..."], cwd=ROOT, text=True)
+    if vet.returncode != 0:
+        fail(f"{step_id}: 'go vet ./...' exited {vet.returncode}")
+    fmt = subprocess.run(["gofmt", "-l", "."], cwd=ROOT, capture_output=True, text=True)
+    if fmt.returncode != 0:
+        fail(f"{step_id}: 'gofmt -l .' exited {fmt.returncode}: {fmt.stderr}")
+    unformatted = [line for line in fmt.stdout.splitlines() if line.strip()]
+    if unformatted:
+        fail(f"{step_id}: unformatted Go files:\n  " + "\n  ".join(unformatted))
+    elapsed = time.monotonic() - started
+    return {
+        "step": step_id,
+        "pass": None,
+        "skip": None,
+        "fail": 0,
+        "elapsed": elapsed,
+        "passed_tests": set(),
+        "passed_pkgs": set(),
+    }
+
+
+def run_go_json_step(step_id: str, argv: list[str]) -> dict:
     started = time.monotonic()
     proc = subprocess.Popen(
-        ["sh", "-c", cmd],
+        argv,
         cwd=ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -177,6 +246,7 @@ def run_go_json_step(step_id: str, cmd: str) -> dict:
 
     test_status: dict[tuple[str, str], str] = {}
     test_output: dict[tuple[str, str], list[str]] = {}
+    pkg_pass: set[str] = set()
     pkg_fail: set[str] = set()
     pkg_output: dict[str, list[str]] = {}
     non_json_lines: list[str] = []
@@ -205,7 +275,9 @@ def run_go_json_step(step_id: str, cmd: str) -> dict:
         else:
             if action == "output" and out:
                 pkg_output.setdefault(pkg, []).append(out)
-            elif action == "fail":
+            elif action == "pass" and pkg:
+                pkg_pass.add(pkg)
+            elif action == "fail" and pkg:
                 pkg_fail.add(pkg)
 
     rc = proc.wait()
@@ -217,7 +289,8 @@ def run_go_json_step(step_id: str, cmd: str) -> dict:
     unfinished = [k for k, st in test_status.items() if st == "run"]
     all_fail = [k for k, st in test_status.items() if st == "fail"]
     all_skip = [k for k, st in test_status.items() if st == "skip"]
-    all_pass_names = {k[1] for k, st in test_status.items() if st == "pass" and "/" not in k[1]}
+    passed_tests = {(step_id, k[0], k[1]) for k, st in test_status.items() if st == "pass" and "/" not in k[1]}
+    passed_pkgs_with_tests = {k[0] for k, st in test_status.items() if st == "pass" and "/" not in k[1]}
 
     if all_fail or pkg_fail or unfinished or rc != 0:
         print(f"\n=== FAILURE OUTPUT FOR {step_id} (exit={rc}) ===", file=sys.stderr)
@@ -237,13 +310,13 @@ def run_go_json_step(step_id: str, cmd: str) -> dict:
         )
 
     if len(top_pass) == 0:
-        fail(f"{step_id} passed 0 tests (cmd={cmd!r}) — empty or mismatched test filter is forbidden")
+        fail(f"{step_id} passed 0 tests (argv={argv!r}) — empty or mismatched test filter is forbidden")
 
-    pg_skips: list[str] = []
     if REQUIRE_PG:
+        pg_skips: list[str] = []
         for key in sorted(all_skip):
             joined = "".join(test_output.get(key, []))
-            if PG_SKIP_PAT.search(joined) or PG_NAME_PAT.search(key[1]):
+            if PG_SKIP_PAT.search(joined):
                 pg_skips.append(f"{key[0]}::{key[1]} ({joined.strip()[:160]})")
         if pg_skips:
             fail(
@@ -257,23 +330,8 @@ def run_go_json_step(step_id: str, cmd: str) -> dict:
         "skip": len(top_skip),
         "fail": len(top_fail),
         "elapsed": elapsed,
-        "passed_names": all_pass_names,
-    }
-
-
-def run_plain_step(step_id: str, cmd: str) -> dict:
-    started = time.monotonic()
-    res = subprocess.run(["sh", "-c", cmd], cwd=ROOT, text=True)
-    elapsed = time.monotonic() - started
-    if res.returncode != 0:
-        fail(f"{step_id} exited {res.returncode}")
-    return {
-        "step": step_id,
-        "pass": None,
-        "skip": None,
-        "fail": 0,
-        "elapsed": elapsed,
-        "passed_names": set(),
+        "passed_tests": passed_tests,
+        "passed_pkgs": pkg_pass & passed_pkgs_with_tests,
     }
 
 
@@ -283,47 +341,82 @@ def main() -> None:
 
     m = load_manifest()
     steps = collect_steps(m)
-    pkg_count = check_package_coverage(steps)
+    mod, tested_pkgs = list_tested_packages()
+    pg_file_tests = discover_pg_file_tests(mod)
+
+    # Validate every go-test step's argv upfront before running anything.
+    parsed_argvs: dict[str, list[str]] = {}
+    for step_id, step in steps:
+        if step_id != "L0:vet-fmt":
+            parsed_argvs[step_id] = parse_go_test_argv(step_id, step)
 
     print(
-        f"[five-layer-net] manifest OK | covered Go test packages: {pkg_count}/{pkg_count} | "
+        f"[five-layer-net] manifest OK | Go packages with tests: {len(tested_pkgs)} | "
+        f"*_pg_test.go tests: {len(pg_file_tests)} | "
         f"WANCTL_REQUIRE_POSTGRES={'1' if REQUIRE_PG else '0'}"
     )
 
     results = []
-    all_passed_names: set[str] = set()
+    passed_step_pkg_test: set[tuple[str, str, str]] = set()
+    passed_pkg_test_any_coverage_step: set[tuple[str, str]] = set()
+    observed_coverage_pkgs: set[str] = set()
     total_start = time.monotonic()
 
     for step_id, step in steps:
-        cmd = step["cmd"]
-        count_kind = step.get("count")
-        print(f"\n==> [{step_id}] {cmd}", flush=True)
-        if count_kind == "go-json":
-            r = run_go_json_step(step_id, cmd)
+        print(f"\n==> [{step_id}] {step['cmd']}", flush=True)
+        if step_id == "L0:vet-fmt":
+            r = run_vet_fmt(step_id, step)
+            print(f"<== [{step_id}] OK ({r['elapsed']:.1f}s)", flush=True)
+        else:
+            r = run_go_json_step(step_id, parsed_argvs[step_id])
             print(
                 f"<== [{step_id}] PASS={r['pass']} SKIP={r['skip']} FAIL={r['fail']} ({r['elapsed']:.1f}s)",
                 flush=True,
             )
-        else:
-            r = run_plain_step(step_id, cmd)
-            print(f"<== [{step_id}] OK ({r['elapsed']:.1f}s)", flush=True)
+            if step_id in UNFILTERED_COVERAGE_STEPS:
+                observed_coverage_pkgs.update(r["passed_pkgs"])
+                for _, pkg, tname in r["passed_tests"]:
+                    passed_pkg_test_any_coverage_step.add((pkg, tname))
         results.append(r)
-        all_passed_names.update(r["passed_names"])
+        passed_step_pkg_test.update(r["passed_tests"])
 
+    # Dynamic package coverage check: every package with *_test.go MUST have
+    # genuinely executed and passed inside L1 or L2:integration.
+    missing_pkgs = sorted(tested_pkgs - observed_coverage_pkgs)
+    if missing_pkgs:
+        fail(
+            "packages with *_test.go did not execute & pass in unfiltered L1/L2:integration:\n  "
+            + "\n  ".join(missing_pkgs)
+        )
+
+    # Exact (step_id, package, test_name) guardrail verification.
     required = set(REQUIRED_ALWAYS_PASS)
     if REQUIRE_PG:
         required.update(REQUIRED_PG_PASS)
-    missing_required = sorted(required - all_passed_names)
+    missing_required = sorted(required - passed_step_pkg_test)
     if missing_required:
-        fail(f"mandatory guardrail tests did not PASS: {missing_required}")
+        fail(
+            "mandatory guardrail tests did not PASS in their required layer/package:\n  "
+            + "\n  ".join(f"{s} :: {p} :: {t}" for s, p, t in missing_required)
+        )
+
+    # Every Test* in every *_pg_test.go must have genuinely PASSED in L1/L2 when PG is required.
+    if REQUIRE_PG:
+        missing_pg_tests = sorted(pg_file_tests - passed_pkg_test_any_coverage_step)
+        if missing_pg_tests:
+            fail(
+                "PostgreSQL tests in *_pg_test.go did not PASS while WANCTL_REQUIRE_POSTGRES=1:\n  "
+                + "\n  ".join(f"{p} :: {t}" for p, t in missing_pg_tests)
+            )
 
     total_elapsed = time.monotonic() - total_start
     lines = [
         "### Five-Layer Acceptance Net (L0–L4) Scorecard",
         "",
-        f"- Tested Go packages covered by L1+L2: **{pkg_count}/{pkg_count}**",
-        f"- PostgreSQL zero-skip guard (`WANCTL_REQUIRE_POSTGRES`): **{'ENFORCED (0 PG skips)' if REQUIRE_PG else 'local mode (unset)'}**",
-        f"- Mandatory topology guardrails verified: **{len(required)}/{len(required)} passed**",
+        f"- Tested Go packages dynamically verified in L1+L2: **{len(tested_pkgs)}/{len(tested_pkgs)}**",
+        f"- PostgreSQL zero-skip guard (`WANCTL_REQUIRE_POSTGRES`): "
+        f"**{'ENFORCED (' + str(len(pg_file_tests)) + ' *_pg_test.go + ' + str(len(REQUIRED_PG_PASS)) + ' explicit PG suites passed, 0 PG skips)' if REQUIRE_PG else 'local mode (unset)'}**",
+        f"- Mandatory layer/package/test guardrails verified: **{len(required)}/{len(required)} passed**",
         f"- Total elapsed: **{total_elapsed:.1f}s**",
         "",
         "| Layer / Step | Pass | Skip | Fail | Duration |",

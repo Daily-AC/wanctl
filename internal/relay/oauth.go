@@ -773,9 +773,11 @@ func (r *Relay) oauthRevoke(w http.ResponseWriter, req *http.Request) {
 func (r *Relay) revokeOAuthGrant(row OAuthRefresh) {
 	_, _ = r.oauthStore.RevokeOAuthRefresh(row.Hash)
 	if claim, err := mcpauth.OpenGrant(r.mcpSeed, row.Grant, time.Now()); err == nil {
-		_ = r.oauthStore.RevokeRelayTokenHash(claim.Namespace, HashToken(claim.Token))
+		tokenHash := HashToken(claim.Token)
+		_ = r.oauthStore.RevokeRelayTokenHash(claim.Namespace, tokenHash)
+		r.closeLeasesByTokenHash(tokenHash)
 		r.revokeLANTicketsForNamespace(claim.Namespace, "token_revoked")
-		r.notifySatellitesInvalidate(claim.Namespace, HashToken(claim.Token), "token_revoked")
+		r.notifySatellitesInvalidate(claim.Namespace, tokenHash, "token_revoked")
 	}
 }
 
@@ -784,10 +786,12 @@ func (r *Relay) RevokeOAuthRelayToken(namespace, token string) error {
 	if r.oauthStore == nil {
 		return fmt.Errorf("oauth is not configured")
 	}
-	err := r.oauthStore.RevokeRelayTokenHash(namespace, HashToken(token))
+	tokenHash := HashToken(token)
+	err := r.oauthStore.RevokeRelayTokenHash(namespace, tokenHash)
 	if err == nil {
+		r.closeLeasesByTokenHash(tokenHash)
 		r.revokeLANTicketsForNamespace(namespace, "token_revoked")
-		r.notifySatellitesInvalidate(namespace, HashToken(token), "token_revoked")
+		r.notifySatellitesInvalidate(namespace, tokenHash, "token_revoked")
 	}
 	return err
 }

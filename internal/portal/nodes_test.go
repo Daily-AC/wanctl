@@ -465,19 +465,25 @@ func TestPortalSatellitePostgresEndToEnd(t *testing.T) {
 	go ag.Run(agCtx)
 
 	deadline := time.Now().Add(5 * time.Second)
+	probeClient := &http.Client{Timeout: time.Second}
+	routedToSat := false
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, primarySrv.URL+"/resolve?target=alice/"+ag.DeviceID(), nil)
 		req.Header.Set("Authorization", "Bearer "+aliceTok)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := probeClient.Do(req)
 		if err == nil {
 			var res protocol.NodeResolveResponse
 			_ = json.NewDecoder(resp.Body).Decode(&res)
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK && res.NodeURL == satSrv.URL {
+				routedToSat = true
 				break
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if !routedToSat {
+		t.Fatalf("real-PG agent did not route to satellite %s within 5s", satSrv.URL)
 	}
 
 	s := New(Config{

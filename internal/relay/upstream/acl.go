@@ -58,6 +58,7 @@ func (u *Store) doAdminJSON(method, path string, in any, out any) (int, string, 
 func (u *Store) Invalidate(namespace, tokenHash string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.gen++
 	if namespace == "" && tokenHash == "" {
 		clear(u.cache)
 		clear(u.disabledCache)
@@ -91,11 +92,12 @@ func (u *Store) AccountDisabled(namespace string) (*time.Time, bool, error) {
 		u.mu.Unlock()
 		return e.at, e.found, nil
 	}
+	gen := u.gen
 	u.mu.Unlock()
 
 	path := "/admin/users/disable?namespace=" + url.QueryEscape(namespace)
 	var out struct {
-		Disabled   bool       `json:"disabled"`
+		Disabled   *bool      `json:"disabled"`
 		DisabledAt *time.Time `json:"disabled_at"`
 	}
 	status, msg, err := u.doAdminJSON(http.MethodGet, path, nil, &out)
@@ -104,18 +106,23 @@ func (u *Store) AccountDisabled(namespace string) (*time.Time, bool, error) {
 	}
 	if status == http.StatusNotFound ||
 		(status == http.StatusServiceUnavailable &&
-			(strings.Contains(msg, "Postgres admin store is not configured") ||
-				strings.Contains(msg, "this admin store cannot disable accounts"))) {
+			(msg == "Postgres admin store is not configured" ||
+				msg == "this admin store cannot disable accounts")) {
 		u.mu.Lock()
-		u.disabledCache[namespace] = disabledEntry{at: nil, found: false, expiry: time.Now().Add(disabledCacheTTL)}
+		if u.gen == gen {
+			u.disabledCache[namespace] = disabledEntry{at: nil, found: false, expiry: time.Now().Add(disabledCacheTTL)}
+		}
 		u.mu.Unlock()
 		return nil, false, nil
 	}
 	if status != http.StatusOK {
 		return nil, false, fmt.Errorf("upstream account-disabled (%d): %s", status, msg)
 	}
+	if out.Disabled == nil {
+		return nil, false, fmt.Errorf("upstream account-disabled: missing disabled boolean in 200 response")
+	}
 	var at *time.Time
-	if out.Disabled {
+	if *out.Disabled {
 		if out.DisabledAt != nil {
 			t := *out.DisabledAt
 			at = &t
@@ -125,7 +132,9 @@ func (u *Store) AccountDisabled(namespace string) (*time.Time, bool, error) {
 		}
 	}
 	u.mu.Lock()
-	u.disabledCache[namespace] = disabledEntry{at: at, found: true, expiry: time.Now().Add(disabledCacheTTL)}
+	if u.gen == gen {
+		u.disabledCache[namespace] = disabledEntry{at: at, found: true, expiry: time.Now().Add(disabledCacheTTL)}
+	}
 	u.mu.Unlock()
 	return at, true, nil
 }
@@ -183,6 +192,7 @@ func (u *Store) ACLGrant(callerNS, targetNS, device string) (manage bool, ok boo
 		u.mu.Unlock()
 		return e.manage, e.allowed
 	}
+	gen := u.gen
 	u.mu.Unlock()
 
 	var out protocol.NodeACLCheckResponse
@@ -195,7 +205,9 @@ func (u *Store) ACLGrant(callerNS, targetNS, device string) (manage bool, ok boo
 		return false, false
 	}
 	u.mu.Lock()
-	u.aclCache[key] = aclEntry{allowed: out.Allowed, manage: out.Manage, expiry: time.Now().Add(aclCacheTTL)}
+	if u.gen == gen {
+		u.aclCache[key] = aclEntry{allowed: out.Allowed, manage: out.Manage, expiry: time.Now().Add(aclCacheTTL)}
+	}
 	u.mu.Unlock()
 	return out.Manage, out.Allowed
 }
