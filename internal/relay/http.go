@@ -952,8 +952,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	r.startHTTPReaper()
 	r.registrationMu.Lock()
 	r.hmu.Lock()
-	if reason, pending := r.pendingDeviceLANRevoke[key]; pending {
-		delete(r.pendingDeviceLANRevoke, key)
+	if reason, pending := r.consumePendingDeviceLANRevokeLocked(key, inst); pending {
 		r.hmu.Unlock()
 		r.registrationMu.Unlock()
 		w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
@@ -1083,7 +1082,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		reason := a.pendingLANReason
 		a.pendingLANRevoke = false
 		a.pendingLANReason = ""
-		delete(r.pendingDeviceLANRevoke, key)
+		r.clearPendingDeviceLANRevokeLocked(key, a.inst)
 		r.hmu.Unlock()
 		w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
 		w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
@@ -1107,7 +1106,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 			reason := a.pendingLANReason
 			a.pendingLANRevoke = false
 			a.pendingLANReason = ""
-			delete(r.pendingDeviceLANRevoke, key)
+			r.clearPendingDeviceLANRevokeLocked(key, a.inst)
 			r.hmu.Unlock()
 			w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
 			w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
@@ -1123,7 +1122,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if open.Op == "lan_revoke" {
-			delete(r.pendingDeviceLANRevoke, key)
+			r.clearPendingDeviceLANRevokeLocked(key, a.inst)
 		}
 		r.hmu.Unlock()
 		if inst != "" && r.httpAgentObsolete(key, inst) {
@@ -1145,7 +1144,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 			reason := a.pendingLANReason
 			a.pendingLANRevoke = false
 			a.pendingLANReason = ""
-			delete(r.pendingDeviceLANRevoke, key)
+			r.clearPendingDeviceLANRevokeLocked(key, a.inst)
 			r.hmu.Unlock()
 			w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
 			w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
@@ -1168,6 +1167,29 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, map[string]string{})
 	case <-req.Context().Done():
 	}
+}
+
+func (r *Relay) consumePendingDeviceLANRevokeLocked(key, inst string) (string, bool) {
+	if inst != "" {
+		k := pendingLANRevokeKey{key: key, inst: inst}
+		if reason, ok := r.pendingDeviceLANRevoke[k]; ok {
+			delete(r.pendingDeviceLANRevoke, k)
+			return reason, true
+		}
+	}
+	k := pendingLANRevokeKey{key: key}
+	if reason, ok := r.pendingDeviceLANRevoke[k]; ok {
+		delete(r.pendingDeviceLANRevoke, k)
+		return reason, true
+	}
+	return "", false
+}
+
+func (r *Relay) clearPendingDeviceLANRevokeLocked(key, inst string) {
+	if inst != "" {
+		delete(r.pendingDeviceLANRevoke, pendingLANRevokeKey{key: key, inst: inst})
+	}
+	delete(r.pendingDeviceLANRevoke, pendingLANRevokeKey{key: key})
 }
 
 func (r *Relay) httpAgentObsolete(key, inst string) bool {

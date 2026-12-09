@@ -601,12 +601,38 @@ func (r *Relay) adminNodesTokenDisabled(w http.ResponseWriter, req *http.Request
 	writeJSON(w, map[string]bool{"disabled": disabled})
 }
 
+func (r *Relay) recordInvalidateEvent(eventID string) bool {
+	if eventID == "" {
+		return true
+	}
+	now := r.now()
+	r.nodesMu.Lock()
+	defer r.nodesMu.Unlock()
+	if r.seenInvalidate == nil {
+		r.seenInvalidate = map[string]time.Time{}
+	}
+	for id, exp := range r.seenInvalidate {
+		if now.After(exp) {
+			delete(r.seenInvalidate, id)
+		}
+	}
+	if _, dup := r.seenInvalidate[eventID]; dup {
+		return false
+	}
+	r.seenInvalidate[eventID] = now.Add(5 * time.Minute)
+	return true
+}
+
 func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 	if !r.requireSecret(w, req) || !requireMethod(w, req, http.MethodPost) {
 		return
 	}
 	var body protocol.NodeInvalidateRequest
 	if !decodeJSON(w, req, &body) {
+		return
+	}
+	if !r.recordInvalidateEvent(body.EventID) {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if r.upstreamStore != nil {
@@ -663,7 +689,11 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 		r.revokeLANTicketsForNamespace(body.Namespace, body.Reason)
 	}
 	if body.Namespace != "" && body.Reason == "account_disabled" {
-		r.disconnectNamespace(body.Namespace)
+		// Re-check live upstream status after clearing cache so a delayed retry
+		// arriving after account re-enable does not disconnect recovered sessions.
+		if !r.accountsEnabled(body.Namespace) {
+			r.disconnectNamespace(body.Namespace)
+		}
 	}
 	if body.TokenHash != "" {
 		r.closeLeasesByTokenHash(body.TokenHash)
@@ -692,15 +722,17 @@ func (r *Relay) evictHTTPAgentWithLANRevoke(ns, device, reason string) {
 	key := ns + "/" + device
 	r.hmu.Lock()
 	if r.pendingDeviceLANRevoke == nil {
-		r.pendingDeviceLANRevoke = map[string]string{}
+		r.pendingDeviceLANRevoke = map[pendingLANRevokeKey]string{}
 	}
-	r.pendingDeviceLANRevoke[key] = reason
 	if ha := r.hagents[key]; ha != nil {
+		r.pendingDeviceLANRevoke[pendingLANRevokeKey{key: key, inst: ha.inst}] = reason
 		ha.pendingLANRevoke = true
 		ha.pendingLANReason = reason
 		delete(r.hagents, key)
 		close(ha.changed)
 		ha.changed = make(chan struct{})
+	} else {
+		r.pendingDeviceLANRevoke[pendingLANRevokeKey{key: key}] = reason
 	}
 	r.hmu.Unlock()
 }
@@ -1127,6 +1159,9 @@ func (r *Relay) notifySatellitesInvalidateReq(reqBody protocol.NodeInvalidateReq
 	r.nodesMu.Unlock()
 	if len(urls) == 0 {
 		return
+	}
+	if reqBody.EventID == "" {
+		reqBody.EventID = newID()
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {

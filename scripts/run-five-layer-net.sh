@@ -57,6 +57,7 @@ EXPECTED_STEP_ORDER = [
 
 UNFILTERED_COVERAGE_STEPS = {"L1", "L2:integration"}
 SHELL_OP_TOKENS = {";", "&", "&&", "|", "||", ">", ">>", "<", "<<", "(", ")"}
+FORBIDDEN_FILTER_FLAG_RE = re.compile(r"^-+(?:test\.)?(?:run|skip|short)(?:=|$)")
 
 # Mandatory tests pinned to exact (step_id, full_import_path, test_name).
 REQUIRED_ALWAYS_PASS: set[tuple[str, str, str]] = {
@@ -65,6 +66,7 @@ REQUIRED_ALWAYS_PASS: set[tuple[str, str, str]] = {
     ("L1", "wanctl/internal/portal", "TestPortalAuthLoginPreservesHashFragment"),
     ("L1", "wanctl/internal/relay/upstream", "TestAccountDisabledFailsClosedOnGeneric503"),
     ("L1", "wanctl/internal/relay/upstream", "TestStoreInvalidatePreventsStaleCacheWriteback"),
+    ("L2:contracts", "wanctl/internal/protocol", "TestPBT_FrameRoundTrip"),
     ("L2:integration", "wanctl/internal/relay", "TestSatellitePortalDialWithAccountDisabler"),
     ("L2:integration", "wanctl/internal/relay", "TestPrimaryAgentEventsAcceptSatelliteLiveInstance"),
     ("L2:integration", "wanctl/internal/relay", "TestSatelliteInvalidationRevokesSharesAndRemovedDevices"),
@@ -74,12 +76,19 @@ REQUIRED_ALWAYS_PASS: set[tuple[str, str, str]] = {
     ("L2:integration", "wanctl/internal/relay", "TestSatelliteShareEventsDoNotRevokeOwnerLAN"),
     ("L2:integration", "wanctl/internal/relay", "TestSatelliteTokenRevokeMatchesNumericPGCredentialID"),
     ("L2:integration", "wanctl/internal/relay", "TestHTTPUploadDoesNotConsumeDeviceGoneReasonBeforeDownPoll"),
+    ("L2:integration", "wanctl/internal/relay", "TestSatelliteInvalidateRetryIdempotencyAndReenabledAccount"),
     ("L2:integration", "wanctl/internal/agent", "TestAgentOnSatelliteChecksWorkspaceAndDelegationAgainstSatellite"),
     ("L3.golden", "wanctl", "TestL3_MultiProcessBinarySmoke"),
+    ("L4.pbt", "wanctl/internal/transport", "TestTOFUStateMachinePBT"),
+    ("L4.pbt", "wanctl/internal/protocol", "TestPBT_FrameRoundTrip"),
+    ("L4.pbt", "wanctl/internal/sessionauth", "TestPBT_NoCapabilityEscalationOrExecOnlyWidening"),
+    ("L4.dst", "wanctl/internal/httpstream", "TestSimClockAdvancesDeterministically"),
+    ("L4.dst", "wanctl/internal/relay", "TestDST_HTTPCarrierChaos"),
+    ("L4.dst", "wanctl/internal/relay", "TestDST_WSHTTPBridgeChaos"),
 }
 
-# Explicit PostgreSQL tests across all 5 PG-using packages (plus all *_pg_test.go
-# tests discovered dynamically below).
+# Explicit PostgreSQL tests across all 5 PG-using packages (plus all PG test
+# files discovered dynamically below).
 REQUIRED_PG_PASS: set[tuple[str, str, str]] = {
     ("L1", "wanctl/internal/portal", "TestPortalSatellitePostgresEndToEnd"),
     ("L1", "wanctl/internal/webfetch", "TestWebFetchRealFileExecPolicyAndRevocation"),
@@ -87,11 +96,13 @@ REQUIRED_PG_PASS: set[tuple[str, str, str]] = {
     ("L2:integration", "wanctl/internal/relay", "TestDisabledAccountResolvesNothingUntilEnabled"),
     ("L2:integration", "wanctl/internal/relay", "TestAdminDisableEndsTheAccountsSessions"),
     ("L2:integration", "wanctl/internal/relay", "TestDeviceIDPostgresMigrationAndDuplicateNames"),
+    ("L2:integration", "wanctl/internal/relay", "TestDelegationPostgresCleanupPreservesActiveGrantsAndOwnerData"),
     ("L3.golden", "wanctl", "TestL3_SatellitePrimaryPortalMultiProcess"),
 }
 
 PG_SKIP_PAT = re.compile(r"(wanctl_test_postgres|postgres)", re.IGNORECASE)
 TEST_FUNC_RE = re.compile(r"^func\s+(Test[A-Za-z0-9_]+)\s*\(", re.MULTILINE)
+PG_FILE_MARKER_RE = re.compile(r"(pgDeviceIDStore|openPGTestStore|WANCTL_TEST_POSTGRES|relay\.OpenPG)")
 
 
 def fail(msg: str) -> None:
@@ -179,7 +190,7 @@ def parse_go_test_argv(step_id: str, step: dict) -> list[str]:
         fail(f"{step_id} must include '-count=1' flag (no cached test results)")
     if step_id in UNFILTERED_COVERAGE_STEPS:
         for tok in argv[2:]:
-            if tok in ("-run", "-skip", "-short") or tok.startswith(("-run=", "-skip=", "-short=")):
+            if FORBIDDEN_FILTER_FLAG_RE.match(tok):
                 fail(f"{step_id} must run full packages unfiltered (forbidden flag {tok!r})")
     return argv
 
@@ -196,14 +207,20 @@ def list_tested_packages() -> tuple[str, set[str]]:
 
 
 def discover_pg_file_tests(mod: str) -> set[tuple[str, str]]:
-    """Return (full_import_path, test_name) for every Test* in *_pg_test.go."""
+    """Return (full_import_path, test_name) for every PG-backed Test* across *_test.go."""
     found: set[tuple[str, str]] = set()
-    for p in ROOT.rglob("*_pg_test.go"):
+    for p in ROOT.rglob("*_test.go"):
         rel_dir = p.parent.relative_to(ROOT).as_posix()
         pkg = mod if rel_dir == "." else f"{mod}/{rel_dir}"
         text = p.read_text(encoding="utf-8")
-        for m in TEST_FUNC_RE.finditer(text):
-            found.add((pkg, m.group(1)))
+        if p.name.endswith("_pg_test.go"):
+            for m in TEST_FUNC_RE.finditer(text):
+                found.add((pkg, m.group(1)))
+        elif PG_FILE_MARKER_RE.search(text):
+            for m in TEST_FUNC_RE.finditer(text):
+                name = m.group(1)
+                if "Postgres" in name or "PG" in name or p.name in ("scoped_e2e_test.go", "handler_e2e_test.go"):
+                    found.add((pkg, name))
     return found
 
 

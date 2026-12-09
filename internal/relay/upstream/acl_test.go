@@ -175,9 +175,10 @@ func TestStoreInvalidatePreventsStaleCacheWriteback(t *testing.T) {
 	defer srv.Close()
 
 	s := New(srv.URL, "sec")
+	var inflightManage, inflightOK bool
 	done := make(chan struct{})
 	go func() {
-		_, _ = s.ACLGrant("bob", "alice", "box")
+		inflightManage, inflightOK = s.ACLGrant("bob", "alice", "box")
 		close(done)
 	}()
 	<-entered
@@ -186,7 +187,11 @@ func TestStoreInvalidatePreventsStaleCacheWriteback(t *testing.T) {
 	close(release)
 	<-done
 
-	// The stale pre-invalidation Allowed=true response must NOT have been cached.
+	// Even the in-flight call itself must re-query and refuse the stale pre-invalidation allow.
+	if inflightOK || inflightManage {
+		t.Fatalf("in-flight ACL call returned stale pre-invalidation allow: manage=%v ok=%v", inflightManage, inflightOK)
+	}
+	// And subsequent calls must not see any stale cached entry.
 	if manage, ok := s.ACLGrant("bob", "alice", "box"); ok || manage {
 		t.Fatalf("stale pre-invalidation ACL cached: manage=%v ok=%v, want false/false", manage, ok)
 	}

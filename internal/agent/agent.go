@@ -1282,14 +1282,15 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		resp.Body.Close()
 		ordered := resp.Header.Get(httpconn.UpSeqCapabilityHeader) == "1"
 		windowed := resp.Header.Get(httpconn.DownWindowCapabilityHeader) == "4"
+		sessionBase := base
 		switch msg.Op {
 		case "lan_open":
-			a.spawn(func() { a.handleLANOpen(ctx, base, msg) })
+			a.spawn(func() { a.handleLANOpen(ctx, sessionBase, msg) })
 		case "lan_revoke":
 			a.revokeLANDirect(msg)
 		default:
 			if msg.ValidFor(a.DeviceID()) {
-				a.spawn(func() { a.serveSessionHTTP(ctx, base, msg, ordered, windowed) })
+				a.spawn(func() { a.serveSessionHTTP(ctx, sessionBase, msg, ordered, windowed) })
 			}
 		}
 	}

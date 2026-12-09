@@ -76,6 +76,11 @@ type webhookSender interface {
 	Send(context.Context, notify.Destination, notify.Event) (notify.Result, error)
 }
 
+type pendingLANRevokeKey struct {
+	key  string
+	inst string
+}
+
 // Relay is the broker.
 type Relay struct {
 	ts              TokenStore
@@ -101,16 +106,17 @@ type Relay struct {
 	upstreamClient  *http.Client
 	upstreamStore   *upstream.Store
 
-	nodesMu       sync.Mutex
-	nodeID        string
-	nodeInst      string
-	nodeRegion    string
-	nodePublicURL string
-	satellites    map[string]*satelliteNode
-	satPresence   map[string]*satellitePresence
-	satStartOnce  sync.Once
-	satStopOnce   sync.Once
-	satStop       chan struct{}
+	nodesMu        sync.Mutex
+	nodeID         string
+	nodeInst       string
+	nodeRegion     string
+	nodePublicURL  string
+	satellites     map[string]*satelliteNode
+	satPresence    map[string]*satellitePresence
+	seenInvalidate map[string]time.Time
+	satStartOnce   sync.Once
+	satStopOnce    sync.Once
+	satStop        chan struct{}
 
 	telemetrySweepOnce sync.Once
 	telemetryStopOnce  sync.Once
@@ -126,9 +132,9 @@ type Relay struct {
 	pending              map[string]*pendingSession // key session id (WebSocket transport)
 
 	hmu                    sync.Mutex
-	hagents                map[string]*httpAgent   // key "ns/device" (HTTP transport)
-	pendingDeviceLANRevoke map[string]string       // key "ns/device" -> reason, survives eviction until HTTP agent consumes it
-	hsess                  map[string]*httpSession // key session id (HTTP transport)
+	hagents                map[string]*httpAgent          // key "ns/device" (HTTP transport)
+	pendingDeviceLANRevoke map[pendingLANRevokeKey]string // (ns/device, inst) -> reason, survives eviction until matching HTTP agent consumes it
+	hsess                  map[string]*httpSession        // key session id (HTTP transport)
 	resident               *residency
 	maxSessions            int
 	reaperOnce             sync.Once
@@ -163,7 +169,7 @@ func New(ts TokenStore) *Relay {
 		agents:                 map[string]*agentConn{},
 		pending:                map[string]*pendingSession{},
 		hagents:                map[string]*httpAgent{},
-		pendingDeviceLANRevoke: map[string]string{},
+		pendingDeviceLANRevoke: map[pendingLANRevokeKey]string{},
 		hsess:                  map[string]*httpSession{},
 		resident:               newResidency(),
 		maxSessions:            httpSessionsTotal,

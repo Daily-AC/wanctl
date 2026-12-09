@@ -826,3 +826,76 @@ func TestHTTPUploadDoesNotConsumeDeviceGoneReasonBeforeDownPoll(t *testing.T) {
 		t.Fatal("session was not retired after controller /h/down observed device-gone")
 	}
 }
+
+// TestSatelliteInvalidateRetryIdempotencyAndReenabledAccount covers Round 2 #5:
+// (a) retried device_removed with the same EventID does not evict a re-registered device,
+// (b) a delayed account_disabled arriving after the account was re-enabled does not disconnect live sessions.
+func TestSatelliteInvalidateRetryIdempotencyAndReenabledAccount(t *testing.T) {
+	const secret = "secret-secret-secret-secret-32bytes"
+	admin := newFakeNodeAdmin()
+	ts := &fakeNodeTokenStore{tokens: map[string]string{"alice-tok": "alice"}, admin: admin}
+	primary := New(ts)
+	primary.SetAdmin(admin)
+	primary.SetAdminSecret(secret)
+	primarySrv := httptest.NewServer(primary.Handler())
+	defer primarySrv.Close()
+
+	upStore := upstream.New(primarySrv.URL, secret)
+	sat := New(upStore)
+	sat.SetAdminSecret(secret)
+	sat.SetUpstreamRelay(primarySrv.URL, secret)
+	satSrv := httptest.NewServer(sat.Handler())
+	defer satSrv.Close()
+
+	sendInvalidate := func(reqBody protocol.NodeInvalidateRequest) {
+		t.Helper()
+		raw, _ := json.Marshal(reqBody)
+		req, _ := http.NewRequest(http.MethodPost, satSrv.URL+"/admin/nodes/invalidate", bytes.NewReader(raw))
+		req.Header.Set("X-Admin-Secret", secret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("invalidate = %v %v", resp, err)
+		}
+		resp.Body.Close()
+	}
+
+	// (a) Duplicate device_removed retry with same EventID must not evict re-registered agent.
+	registerHTTPAgent(t, sat, "alice-tok", "alice/reborn")
+	ev := protocol.NodeInvalidateRequest{EventID: "ev-remove-1", Namespace: "alice", Device: "reborn", Reason: "device_removed"}
+	sendInvalidate(ev)
+	if sat.deviceLiveLocal("alice", "reborn") {
+		t.Fatal("first device_removed did not evict agent")
+	}
+	// Consume pending lan_revoke for inst=one, then re-register cleanly.
+	consumeReq, _ := http.NewRequest(http.MethodGet, satSrv.URL+"/h/poll?device=reborn&inst=one", nil)
+	consumeReq.Header.Set("Authorization", "Bearer alice-tok")
+	consumeResp, err := (&http.Client{Timeout: 2 * time.Second}).Do(consumeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotRevoke sessionauth.Open
+	if err := json.NewDecoder(consumeResp.Body).Decode(&gotRevoke); err != nil || gotRevoke.Op != "lan_revoke" {
+		consumeResp.Body.Close()
+		t.Fatalf("expected lan_revoke for evicted inst=one, got %+v err=%v", gotRevoke, err)
+	}
+	consumeResp.Body.Close()
+	registerHTTPAgent(t, sat, "alice-tok", "alice/reborn")
+	if !sat.deviceLiveLocal("alice", "reborn") {
+		t.Fatal("device did not re-register")
+	}
+	// Duplicate retry arrives: must be ignored as idempotent!
+	sendInvalidate(ev)
+	if !sat.deviceLiveLocal("alice", "reborn") {
+		t.Fatal("duplicate device_removed retry evicted re-registered device")
+	}
+
+	// (b) Delayed account_disabled arriving while upstream account is enabled must not disconnect live lease.
+	lease := sat.beginAccessLease("reenabled-1", "alice/reborn",
+		delegation.Access{Namespace: "alice", CredentialID: HashToken("alice-tok")},
+		"alice-tok", sessionauth.UseCapabilities)
+	defer lease.close()
+	sendInvalidate(protocol.NodeInvalidateRequest{EventID: "ev-disable-late", Namespace: "alice", Reason: "account_disabled"})
+	if lease.closed() {
+		t.Fatal("delayed account_disabled disconnected active lease of re-enabled account")
+	}
+}

@@ -82,7 +82,7 @@ jobs:
       # agent packages so concurrency bugs cannot hide behind a non-race run.
       - name: Race detector (core relay/portal/agent/client)
         run: >-
-          go test -race -p 2 -count=1
+          go test -race -p 2 -parallel 4 -count=1
           ./internal/relay
           ./internal/relay/upstream
           ./internal/portal
