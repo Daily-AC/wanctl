@@ -952,6 +952,22 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	r.startHTTPReaper()
 	r.registrationMu.Lock()
 	r.hmu.Lock()
+	if reason, pending := r.consumePendingDeviceLANRevokeLocked(key, inst); pending {
+		r.hmu.Unlock()
+		r.registrationMu.Unlock()
+		w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
+		w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
+		writeJSON(w, sessionauth.Open{
+			Op:              "lan_revoke",
+			CallerNamespace: ns,
+			OwnerNamespace:  ns,
+			Device:          device,
+			Capabilities:    sessionauth.FullCapabilities,
+			LANRequestID:    "*",
+			LANReason:       reason,
+		})
+		return
+	}
 	a := r.hagents[key]
 	wasHTTPLive := a != nil && r.now().Sub(a.lastSeen) <= httpAgentTTL
 	if a == nil {
@@ -1066,6 +1082,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		reason := a.pendingLANReason
 		a.pendingLANRevoke = false
 		a.pendingLANReason = ""
+		r.clearPendingDeviceLANRevokeLocked(key, a.inst)
 		r.hmu.Unlock()
 		w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
 		w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
@@ -1084,6 +1101,30 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 
 	select {
 	case open := <-a.open:
+		r.hmu.Lock()
+		if a.pendingLANRevoke {
+			reason := a.pendingLANReason
+			a.pendingLANRevoke = false
+			a.pendingLANReason = ""
+			r.clearPendingDeviceLANRevokeLocked(key, a.inst)
+			r.hmu.Unlock()
+			w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
+			w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
+			writeJSON(w, sessionauth.Open{
+				Op:              "lan_revoke",
+				CallerNamespace: ns,
+				OwnerNamespace:  ns,
+				Device:          device,
+				Capabilities:    sessionauth.FullCapabilities,
+				LANRequestID:    "*",
+				LANReason:       reason,
+			})
+			return
+		}
+		if open.Op == "lan_revoke" {
+			r.clearPendingDeviceLANRevokeLocked(key, a.inst)
+		}
+		r.hmu.Unlock()
 		if inst != "" && r.httpAgentObsolete(key, inst) {
 			r.requeueHTTPJob(key, open)
 			http.Error(w, "another agent instance registered this device name", http.StatusConflict)
@@ -1098,6 +1139,27 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
 		writeJSON(w, open)
 	case <-changed:
+		r.hmu.Lock()
+		if a.pendingLANRevoke {
+			reason := a.pendingLANReason
+			a.pendingLANRevoke = false
+			a.pendingLANReason = ""
+			r.clearPendingDeviceLANRevokeLocked(key, a.inst)
+			r.hmu.Unlock()
+			w.Header().Set(httpconn.UpSeqCapabilityHeader, "1")
+			w.Header().Set(httpconn.DownWindowCapabilityHeader, strconv.Itoa(httpconn.DownWindowSize))
+			writeJSON(w, sessionauth.Open{
+				Op:              "lan_revoke",
+				CallerNamespace: ns,
+				OwnerNamespace:  ns,
+				Device:          device,
+				Capabilities:    sessionauth.FullCapabilities,
+				LANRequestID:    "*",
+				LANReason:       reason,
+			})
+			return
+		}
+		r.hmu.Unlock()
 		if inst != "" && r.httpAgentObsolete(key, inst) {
 			http.Error(w, "another agent instance registered this device name", http.StatusConflict)
 		}
@@ -1105,6 +1167,29 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, map[string]string{})
 	case <-req.Context().Done():
 	}
+}
+
+func (r *Relay) consumePendingDeviceLANRevokeLocked(key, inst string) (string, bool) {
+	if inst != "" {
+		k := pendingLANRevokeKey{key: key, inst: inst}
+		if reason, ok := r.pendingDeviceLANRevoke[k]; ok {
+			delete(r.pendingDeviceLANRevoke, k)
+			return reason, true
+		}
+	}
+	k := pendingLANRevokeKey{key: key}
+	if reason, ok := r.pendingDeviceLANRevoke[k]; ok {
+		delete(r.pendingDeviceLANRevoke, k)
+		return reason, true
+	}
+	return "", false
+}
+
+func (r *Relay) clearPendingDeviceLANRevokeLocked(key, inst string) {
+	if inst != "" {
+		delete(r.pendingDeviceLANRevoke, pendingLANRevokeKey{key: key, inst: inst})
+	}
+	delete(r.pendingDeviceLANRevoke, pendingLANRevokeKey{key: key})
 }
 
 func (r *Relay) httpAgentObsolete(key, inst string) bool {
@@ -1162,7 +1247,7 @@ func (r *Relay) handleHDial(w http.ResponseWriter, req *http.Request) {
 	auth.Session = sid
 	r.hmu.Unlock()
 	if _, err := r.newHTTPSession(sid, auth, access, token); err != nil {
-		http.Error(w, err.Error(), http.StatusTooManyRequests)
+		http.Error(w, err.Error(), httpSessionErrorStatus(err))
 		return
 	}
 
@@ -1283,7 +1368,7 @@ func (r *Relay) handleHUp(w http.ResponseWriter, req *http.Request) {
 	// queue would say anyway; saying it before the push keeps the answer the
 	// same for an empty body, which never reaches the queue at all.
 	if r.gracefullyClosed(s) {
-		r.writeSessionClosed(w, s)
+		r.writeUploadSessionClosed(w, s)
 		return
 	}
 	dst := s.toAgent // role=client writes toward the agent
@@ -1490,7 +1575,7 @@ func (r *Relay) handleHDown(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if closed && batch.Total == 0 {
-		r.writeSessionClosed(w, s)
+		r.writeDownSessionClosed(w, sid, role, s)
 		return
 	}
 	if batch.Total == 0 {
@@ -1714,13 +1799,33 @@ func (r *Relay) endSessionsOfGoneAgents(now time.Time) {
 	}
 }
 
-// writeSessionClosed answers a poll or an upload on a session that has ended,
-// saying why when the relay itself ended it.
-func (r *Relay) writeSessionClosed(w http.ResponseWriter, s *httpSession) {
+// writeUploadSessionClosed answers /h/up on a session that has ended without
+// clearing endReason, because upload paths only inspect the HTTP status and the
+// controller's /h/down reader still needs to observe X-Wanctl-Session-End.
+func (r *Relay) writeUploadSessionClosed(w http.ResponseWriter, s *httpSession) {
 	r.hmu.Lock()
 	reason := s.endReason
-	s.endTold = true
 	r.hmu.Unlock()
+	if reason != "" {
+		w.Header().Set(httpconn.SessionEndHeader, reason)
+	}
+	http.Error(w, "session closed", http.StatusGone)
+}
+
+// writeDownSessionClosed answers /h/down on a session that has ended, carrying
+// the end reason if one was recorded. Only the controller's reader (role !=
+// "agent") consumes endReason so upload or agent polls cannot prematurely drop
+// a device-gone notice before the controller reads it.
+func (r *Relay) writeDownSessionClosed(w http.ResponseWriter, sid, role string, s *httpSession) {
+	r.hmu.Lock()
+	reason := s.endReason
+	if role != "agent" {
+		s.endTold = true
+	}
+	r.hmu.Unlock()
+	// Retire a fully drained session before flushing the 410 response so the
+	// registry is already clean by the time the peer observes EOF.
+	r.releaseDrainedSession(sid, s)
 	if reason != "" {
 		w.Header().Set(httpconn.SessionEndHeader, reason)
 	}

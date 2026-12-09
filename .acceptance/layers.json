@@ -2,7 +2,7 @@
   "L0": [
     {
       "name": "vet-fmt",
-      "cmd": "go vet ./... && out=$(gofmt -l $(git ls-files '*.go')) && if [ -n \"$out\" ]; then echo \"gofmt needed: $out\"; exit 1; fi"
+      "cmd": "go vet ./... && out=$(gofmt -l .) && if [ -n \"$out\" ]; then echo \"gofmt needed: $out\"; exit 1; fi"
     },
     {
       "name": "arch-matrix",
@@ -48,6 +48,7 @@
     "go.mod",
     "go.sum",
     ".github/**",
-    ".acceptance/bin/**"
+    ".acceptance/**",
+    "scripts/run-five-layer-net.sh"
   ]
 }

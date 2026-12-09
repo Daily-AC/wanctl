@@ -9,8 +9,11 @@ import (
 
 	"wanctl/internal/admission"
 	"wanctl/internal/delegation"
+	"wanctl/internal/relay/upstream"
 	"wanctl/internal/sessionauth"
 )
+
+const defaultLeaseRecheckInterval = 30 * time.Second
 
 const delegationRecheckInterval = time.Second
 
@@ -114,6 +117,31 @@ func (r *Relay) beginAccessLease(sid, target string, access delegation.Access, t
 		return l
 	}
 	if !access.Delegated {
+		// Revalidate token and cross-namespace share after registering in r.leases
+		// so a revocation concurrent with dialing cannot leave a stale lease live.
+		if !l.authorityValid() {
+			l.close()
+			return l
+		}
+		interval := r.leaseRecheckInterval
+		if interval <= 0 {
+			interval = defaultLeaseRecheckInterval
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-l.done:
+					return
+				case <-ticker.C:
+					if l.closed() || !l.authorityValid() || l.closed() {
+						l.close()
+						return
+					}
+				}
+			}
+		}()
 		return l
 	}
 	// Expiry must not wait on slow DB or upstream revalidation.
@@ -135,6 +163,25 @@ func (r *Relay) beginAccessLease(sid, target string, access delegation.Access, t
 		}
 	}()
 	return l
+}
+
+// closeLeasesByTokenHash closes every active lease whose credential ID or raw
+// token SHA-256 hash matches tokenHash (handles PostgreSQL numeric IDs vs hashes).
+func (r *Relay) closeLeasesByTokenHash(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	var held []*accessLease
+	r.leaseMu.Lock()
+	for _, l := range r.leases {
+		if l.access.CredentialID == tokenHash || (l.token != "" && upstream.HashToken(l.token) == tokenHash) {
+			held = append(held, l)
+		}
+	}
+	r.leaseMu.Unlock()
+	for _, l := range held {
+		l.close()
+	}
 }
 
 func (l *accessLease) closed() bool {
@@ -173,6 +220,39 @@ func (r *Relay) closeRevokedShares(owners ...string) {
 			l.close()
 		}
 	}
+}
+
+// credentialValid revalidates the credential even after normal peer EOF so
+// buffered HTTP queue bytes can still drain if the credential remains valid.
+// authorityValid performs a full check of account status, bearer token
+// validity, and cross-namespace share/manage grants. Used once at lease
+// publication (closing dial-vs-revoke races) and on the periodic background
+// lease ticker (bounding exposure if a satellite misses an invalidation push),
+// without breaking per-packet HTTP workspace rejection responses.
+func (l *accessLease) authorityValid() bool {
+	owner, device, _ := strings.Cut(l.target, "/")
+	if !l.r.accountsEnabled(l.access.Namespace, owner) {
+		return false
+	}
+	if l.access.Delegated {
+		return l.credentialValid()
+	}
+	if l.token != "" && l.r.ts != nil {
+		a, ok := ResolveAccess(l.r.ts, l.token)
+		if !ok || a.Delegated || a.Namespace != l.access.Namespace {
+			return false
+		}
+	}
+	if l.access.Namespace != owner && (l.r.portalNS == "" || l.access.Namespace != l.r.portalNS) {
+		if l.r.acl == nil {
+			return false
+		}
+		grant, ok := l.r.acl.ACLGrant(l.access.Namespace, owner, device)
+		if !ok || (!grant.Manage && l.caps.Has(sessionauth.Console)) {
+			return false
+		}
+	}
+	return true
 }
 
 // credentialValid revalidates the credential even after normal peer EOF so

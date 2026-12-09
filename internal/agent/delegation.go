@@ -42,7 +42,14 @@ func scopedRequestAllowed(m protocol.Message, command string) bool {
 }
 
 func (a *Agent) relayCheckNoContent(ctx context.Context, path string, query url.Values) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase(a.opts.RelayURL)+path+"?"+query.Encode(), nil)
+	return a.relayCheckNoContentAt(ctx, a.currentRelayURL(), path, query)
+}
+
+func (a *Agent) relayCheckNoContentAt(ctx context.Context, relayURL, path string, query url.Values) bool {
+	if relayURL == "" {
+		relayURL = a.currentRelayURL()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase(relayURL)+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return false
 	}
@@ -56,10 +63,14 @@ func (a *Agent) relayCheckNoContent(ctx context.Context, path string, query url.
 }
 
 func (a *Agent) workspaceSessionActive(ctx context.Context, auth sessionauth.Open, fp string) bool {
+	return a.workspaceSessionActiveAt(ctx, a.currentRelayURL(), auth, fp)
+}
+
+func (a *Agent) workspaceSessionActiveAt(ctx context.Context, relayURL string, auth sessionauth.Open, fp string) bool {
 	if ctx.Err() != nil || auth.GrantID != "" || !auth.ValidFor(a.DeviceID()) || !a.known.Has(fp) {
 		return false
 	}
-	return a.relayCheckNoContent(ctx, "/agent/workspace-check", url.Values{
+	return a.relayCheckNoContentAt(ctx, relayURL, "/agent/workspace-check", url.Values{
 		"device": {a.DeviceID()}, "inst": {a.inst}, "session": {auth.Session},
 	})
 }
@@ -105,13 +116,17 @@ func rejectedRequestEvent(fp, name string, m protocol.Message, reason string) ev
 
 // delegationActive re-verifies a delegated grant via the authenticated device channel.
 func (a *Agent) delegationActive(ctx context.Context, auth sessionauth.Open, fp string) bool {
+	return a.delegationActiveAt(ctx, a.currentRelayURL(), auth, fp)
+}
+
+func (a *Agent) delegationActiveAt(ctx context.Context, relayURL string, auth sessionauth.Open, fp string) bool {
 	if auth.GrantID == "" {
 		return true
 	}
 	if ctx.Err() != nil || !auth.ValidFor(a.DeviceID()) || !auth.ControllerOK(fp) {
 		return false
 	}
-	return a.relayCheckNoContent(ctx, "/agent/delegation-check", url.Values{
+	return a.relayCheckNoContentAt(ctx, relayURL, "/agent/delegation-check", url.Values{
 		"device": {a.DeviceID()}, "inst": {a.inst}, "session": {auth.Session},
 		"grant": {auth.GrantID}, "controller_fp": {fp},
 	}) && ctx.Err() == nil && time.Now().Before(auth.ExpiresAt)

@@ -49,6 +49,23 @@
   applyLang(saved === 'zh' || saved === 'en' ? saved
     : (navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
 
+  /* 登录页保留 URL hash（例如 /#pair?device=...）：303 跳到 /auth/login 时浏览器会
+     把 #fragment 带过来，但服务端看不见它；把它拼进 /auth/github?next=... 里，
+     OAuth 回调回来才能自动弹出配对确认卡，而不是丢回首页。 */
+  var goBtn = $('a.btn.go');
+  if (goBtn && location.hash && location.hash.length > 1) {
+    try {
+      var u = new URL(goBtn.getAttribute('href'), location.origin);
+      if (u.pathname === '/auth/github') {
+        var next = u.searchParams.get('next') || '/';
+        if (next.charAt(0) === '/' && next.indexOf('#') === -1) {
+          u.searchParams.set('next', next + location.hash);
+          goBtn.setAttribute('href', u.pathname + u.search);
+        }
+      }
+    } catch (_) {}
+  }
+
   function csrf() {
     var p = document.cookie.split('; ').find(function (x) { return x.indexOf('wanctl_csrf=') === 0; });
     return p ? decodeURIComponent(p.slice('wanctl_csrf='.length)) : '';

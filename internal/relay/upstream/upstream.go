@@ -121,6 +121,7 @@ type Store struct {
 	hc     *http.Client
 
 	mu            sync.Mutex
+	gen           uint64
 	cache         map[string]entry
 	disabledCache map[string]disabledEntry
 	aclCache      map[aclCacheKey]aclEntry
@@ -178,17 +179,21 @@ func (u *Store) postAdmin(path, token string) (*http.Response, error) {
 	return u.hc.Do(req)
 }
 
-func (u *Store) cacheGet(token string) (entry, bool) {
+func (u *Store) cacheGetGen(token string) (entry, bool, uint64) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	e, hit := u.cache[token]
-	return e, hit && time.Now().Before(e.expiry)
+	return e, hit && time.Now().Before(e.expiry), u.gen
 }
 
-func (u *Store) cachePut(token, ns string, ok bool, ttl time.Duration) {
+func (u *Store) cachePutIfGen(token, ns string, ok bool, ttl time.Duration, gen uint64) bool {
 	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.gen != gen {
+		return false
+	}
 	u.cache[token] = entry{ns: ns, ok: ok, expiry: time.Now().Add(ttl)}
-	u.mu.Unlock()
+	return true
 }
 
 func (u *Store) cacheDelete(token string) {
@@ -202,71 +207,105 @@ func (u *Store) Resolve(token string) (string, bool) {
 	if RestrictedToken(token) {
 		return "", false
 	}
-	if e, hit := u.cacheGet(token); hit {
-		return e.ns, e.ok
-	}
-	resp, err := u.postAdmin("/admin/tokens/resolve", token)
-	if err != nil {
-		return "", false // fail closed without caching transient errors
-	}
-	defer resp.Body.Close()
-
-	ns, ok := "", false
-	if resp.StatusCode == http.StatusForbidden {
-		u.cacheDelete(token)
-		return "", false
-	}
-	if resp.StatusCode == http.StatusOK {
-		var out struct{ Namespace string }
-		if json.NewDecoder(resp.Body).Decode(&out) == nil && out.Namespace != "" {
-			ns, ok = out.Namespace, true
+	for attempt := range 2 {
+		e, hit, gen := u.cacheGetGen(token)
+		if hit {
+			return e.ns, e.ok
 		}
-	} else if resp.StatusCode != http.StatusNotFound {
-		return "", false // 403/5xx: fail closed without caching
-	}
+		resp, err := u.postAdmin("/admin/tokens/resolve", token)
+		if err != nil {
+			return "", false // fail closed without caching transient errors
+		}
+		ns, ok := "", false
+		if resp.StatusCode == http.StatusForbidden {
+			resp.Body.Close()
+			u.cacheDelete(token)
+			return "", false
+		}
+		if resp.StatusCode == http.StatusOK {
+			var out struct{ Namespace string }
+			if json.NewDecoder(resp.Body).Decode(&out) == nil && out.Namespace != "" {
+				ns, ok = out.Namespace, true
+			}
+		} else if resp.StatusCode != http.StatusNotFound {
+			resp.Body.Close()
+			return "", false // 403/5xx: fail closed without caching
+		}
+		resp.Body.Close()
 
-	ttl := missTTL
-	if ok {
-		ttl = hitTTL
+		ttl := missTTL
+		if ok {
+			ttl = hitTTL
+		}
+		if u.cachePutIfGen(token, ns, ok, ttl, gen) {
+			return ns, ok
+		}
+		if !ok {
+			return "", false
+		}
+		if attempt == 1 {
+			return "", false // fail closed if invalidated twice across retries
+		}
 	}
-	u.cachePut(token, ns, ok, ttl)
-	return ns, ok
+	return "", false
 }
 
 // ResolveAccess resolves full or delegated credentials via /admin/tokens/inspect.
 // Delegated grants are never cached so revocation propagates via session leases.
 func (u *Store) ResolveAccess(token string) (delegation.Access, bool) {
-	if e, hit := u.cacheGet(token); hit && e.ok {
-		return delegation.Access{Namespace: e.ns, CredentialID: HashToken(token)}, true
-	}
-	resp, err := u.postAdmin("/admin/tokens/inspect", token)
-	if err != nil {
-		return delegation.Access{}, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		if RestrictedToken(token) {
+	for attempt := range 2 {
+		e, hit, gen := u.cacheGetGen(token)
+		if hit && e.ok {
+			return delegation.Access{Namespace: e.ns, CredentialID: HashToken(token)}, true
+		}
+		resp, err := u.postAdmin("/admin/tokens/inspect", token)
+		if err != nil {
 			return delegation.Access{}, false
 		}
-		// Pre-delegation upstream has no /inspect route; fall back for full tokens only.
-		ns, ok := u.Resolve(token)
-		return delegation.Access{Namespace: ns, CredentialID: HashToken(token)}, ok
-	}
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusForbidden {
-			u.cacheDelete(token)
+		if resp.StatusCode == http.StatusNotFound {
+			resp.Body.Close()
+			if RestrictedToken(token) {
+				return delegation.Access{}, false
+			}
+			// Pre-delegation upstream has no /inspect route; fall back for full tokens only.
+			ns, ok := u.Resolve(token)
+			return delegation.Access{Namespace: ns, CredentialID: HashToken(token)}, ok
 		}
-		return delegation.Access{}, false
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusForbidden {
+				u.cacheDelete(token)
+			}
+			return delegation.Access{}, false
+		}
+		var a delegation.Access
+		decErr := json.NewDecoder(resp.Body).Decode(&a)
+		resp.Body.Close()
+		if decErr != nil || a.Namespace == "" {
+			return delegation.Access{}, false
+		}
+		if a.CredentialID == "" {
+			a.CredentialID = HashToken(token)
+		}
+		if !a.Delegated {
+			if !u.cachePutIfGen(token, a.Namespace, true, hitTTL, gen) {
+				if attempt == 0 {
+					continue
+				}
+				return delegation.Access{}, false
+			}
+		} else {
+			u.mu.Lock()
+			changed := u.gen != gen
+			u.mu.Unlock()
+			if changed {
+				if attempt == 0 {
+					continue
+				}
+				return delegation.Access{}, false
+			}
+		}
+		return a, true
 	}
-	var a delegation.Access
-	if json.NewDecoder(resp.Body).Decode(&a) != nil || a.Namespace == "" {
-		return delegation.Access{}, false
-	}
-	if a.CredentialID == "" {
-		a.CredentialID = HashToken(token)
-	}
-	if !a.Delegated {
-		u.cachePut(token, a.Namespace, true, hitTTL)
-	}
-	return a, true
+	return delegation.Access{}, false
 }

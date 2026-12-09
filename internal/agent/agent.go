@@ -555,7 +555,7 @@ func (a *Agent) serveSessionAt(ctx context.Context, relayURL string, open sessio
 	if err != nil {
 		return
 	}
-	a.handleSession(ctx, nc, open)
+	a.handleSessionAt(ctx, nc, relayURL, open)
 }
 
 const rejectHandshakeLinger = 3 * time.Second
@@ -583,6 +583,13 @@ func (a *Agent) refuse(conn net.Conn, fp, name, decision string, msg protocol.Me
 }
 
 func (a *Agent) handleSession(ctx context.Context, nc net.Conn, auth sessionauth.Open) {
+	a.handleSessionAt(ctx, nc, a.currentRelayURL(), auth)
+}
+
+func (a *Agent) handleSessionAt(ctx context.Context, nc net.Conn, relayURL string, auth sessionauth.Open) {
+	if relayURL == "" {
+		relayURL = a.currentRelayURL()
+	}
 	audit := auditSession(auth)
 	if auth.GrantID != "" {
 		var cancel context.CancelFunc
@@ -652,7 +659,7 @@ func (a *Agent) handleSession(ctx context.Context, nc net.Conn, auth sessionauth
 		refuseReason("rejected:session", "invalid relay session capabilities")
 		return
 	}
-	if auth.GrantID != "" && (!auth.ControllerOK(fp) || !a.delegationActive(ctx, auth, fp)) {
+	if auth.GrantID != "" && (!auth.ControllerOK(fp) || !a.delegationActiveAt(ctx, relayURL, auth, fp)) {
 		refuseReason("rejected:delegation", "delegation is inactive or controller fingerprint does not match")
 		return
 	}
@@ -687,7 +694,7 @@ func (a *Agent) handleSession(ctx context.Context, nc net.Conn, auth sessionauth
 		return
 	}
 	if hello.Kind == protocol.KindWorkspaceHello {
-		audit.workspaceCheck = func() bool { return a.workspaceSessionActive(ctx, auth, fp) }
+		audit.workspaceCheck = func() bool { return a.workspaceSessionActiveAt(ctx, relayURL, auth, fp) }
 		if !audit.workspaceCheck() {
 			refuseReason("rejected:workspace-access", "workspace connection authorization unavailable; relay and agent must support reusable workspaces")
 			return
@@ -706,7 +713,7 @@ func (a *Agent) handleSession(ctx context.Context, nc net.Conn, auth sessionauth
 	}
 	var check func() bool
 	if auth.GrantID != "" {
-		check = func() bool { return a.delegationActive(ctx, auth, fp) }
+		check = func() bool { return a.delegationActiveAt(ctx, relayURL, auth, fp) }
 	}
 	if hello.Kind == protocol.KindWorkspaceHello {
 		defer a.attachWorkspaceLink()()
@@ -1275,14 +1282,15 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		resp.Body.Close()
 		ordered := resp.Header.Get(httpconn.UpSeqCapabilityHeader) == "1"
 		windowed := resp.Header.Get(httpconn.DownWindowCapabilityHeader) == "4"
+		sessionBase := base
 		switch msg.Op {
 		case "lan_open":
-			a.spawn(func() { a.handleLANOpen(ctx, base, msg) })
+			a.spawn(func() { a.handleLANOpen(ctx, sessionBase, msg) })
 		case "lan_revoke":
 			a.revokeLANDirect(msg)
 		default:
 			if msg.ValidFor(a.DeviceID()) {
-				a.spawn(func() { a.serveSessionHTTP(ctx, base, msg, ordered, windowed) })
+				a.spawn(func() { a.serveSessionHTTP(ctx, sessionBase, msg, ordered, windowed) })
 			}
 		}
 	}
@@ -1299,7 +1307,7 @@ func (a *Agent) serveSessionHTTP(ctx context.Context, base string, open sessiona
 	if windowed {
 		httpconn.MarkWindow(nc)
 	}
-	a.handleSession(ctx, nc, open)
+	a.handleSessionAt(ctx, nc, base, open)
 }
 
 func (a *Agent) execInSession(ctx context.Context, fp string, m protocol.Message, out io.Writer) (code int, err, serr error) {

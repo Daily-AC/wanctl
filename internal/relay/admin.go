@@ -344,10 +344,7 @@ func (r *Relay) adminDeviceRemove(w http.ResponseWriter, req *http.Request) {
 	r.closeRevokedShares(body.Namespace)
 	r.revokeLANTicketsForDevice(body.Namespace, body.Device, "device_removed")
 	r.notifySatellitesInvalidateDevice(body.Namespace, body.Device, "device_removed")
-	key := body.Namespace + "/" + body.Device
-	r.hmu.Lock()
-	delete(r.hagents, key)
-	r.hmu.Unlock()
+	r.evictHTTPAgentWithLANRevoke(body.Namespace, body.Device, "device_removed")
 	r.clearSatellitePresence(body.Namespace, body.Device)
 	r.pruneDeviceVersions(body.Namespace, body.Device)
 	// Clear in-process TOFU pins so a reinstall under the same name is not locked out (ADR 0002).
@@ -385,6 +382,7 @@ func (r *Relay) adminACL(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		r.notifySatellitesInvalidate(body.Namespace, "", "acl_changed")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -424,6 +422,9 @@ func (r *Relay) setShareManage(w http.ResponseWriter, namespace, device, grantee
 	}
 	if !manage {
 		r.closeRevokedShares(namespace)
+		r.notifySatellitesInvalidate(namespace, "", "share_revoked")
+	} else {
+		r.notifySatellitesInvalidate(namespace, "", "acl_changed")
 	}
 	writeJSON(w, map[string]any{"device": resolved, "grantee": grantee, "manage": manage})
 }
@@ -459,6 +460,7 @@ func (r *Relay) adminACLRevoke(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.closeRevokedShares(body.Namespace)
+	r.notifySatellitesInvalidate(body.Namespace, "", "share_revoked")
 	w.WriteHeader(http.StatusOK)
 }
 

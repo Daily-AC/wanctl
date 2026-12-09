@@ -18,6 +18,20 @@ import (
 	wanrelease "wanctl/internal/release"
 )
 
+// cleanGitEnv strips inherited GIT_* hook variables (such as GIT_DIR set by
+// git pre-push hooks) so temporary test repositories never touch the caller's
+// real repository.
+func cleanGitEnv(dir string) []string {
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GIT_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GIT_CONFIG_GLOBAL="+filepath.Join(dir, "no-global-config"), "GIT_CONFIG_NOSYSTEM=1")
+}
+
 func TestCheckPromotion(t *testing.T) {
 	t.Parallel()
 	script, err := filepath.Abs("scripts/check-promotion.sh")
@@ -41,7 +55,7 @@ func TestCheckPromotion(t *testing.T) {
 				t.Helper()
 				cmd := exec.Command("git", args...)
 				cmd.Dir = dir
-				cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+filepath.Join(dir, "no-global-config"), "GIT_CONFIG_NOSYSTEM=1")
+				cmd.Env = cleanGitEnv(dir)
 				out, err := cmd.CombinedOutput()
 				if err != nil {
 					t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -85,6 +99,7 @@ func TestCheckPromotion(t *testing.T) {
 			git("tag", "v1.2.3-beta.999-beta.1")
 			cmd := exec.Command("sh", script, "v1.2.3")
 			cmd.Dir = dir
+			cmd.Env = cleanGitEnv(dir)
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != tc.pass {
 				t.Fatalf("pass=%v: %v\n%s", tc.pass, err, out)
@@ -99,15 +114,19 @@ func TestCheckPromotion(t *testing.T) {
 	}
 	// Betas need only a valid spelling, not a repository or a pre-existing tag.
 	for _, tag := range []string{"v1.2.3-beta.1", "v1.2.3-beta.10"} {
+		dir := t.TempDir()
 		cmd := exec.Command("sh", script, tag)
-		cmd.Dir = t.TempDir()
+		cmd.Dir = dir
+		cmd.Env = cleanGitEnv(dir)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", tag, err, out)
 		}
 	}
 	for _, suffix := range []string{"-beta", "-beta.0", "-beta.01", "-rc.1", "-alpha.1", "-Beta.1", "+meta", "-beta.1+meta", "-beta.1.2"} {
+		dir := t.TempDir()
 		cmd := exec.Command("sh", script, "v1.2.3"+suffix)
-		cmd.Dir = t.TempDir()
+		cmd.Dir = dir
+		cmd.Env = cleanGitEnv(dir)
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "docs/releasing.md") {
 			t.Fatalf("%s: %v\n%s", suffix, err, out)
 		}
@@ -141,7 +160,7 @@ func TestReleaseScriptsBetaAndStable(t *testing.T) {
 		write(filepath.Join("scripts", name), data, 0755)
 	}
 	tool := filepath.Join(root, "release-manifest")
-	if out, err := exec.Command("go", "build", "-o", tool, "./cmd/release-manifest").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", tool, "./cmd/release-manifest").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	write("bin/go", []byte(`#!/bin/sh
@@ -182,7 +201,7 @@ done
 		t.Fatal(err)
 	}
 	capture := filepath.Join(root, "gh-args")
-	baseEnv := append(os.Environ(),
+	baseEnv := append(cleanGitEnv(root),
 		"WANCTL_RELEASE_SIGNING_KEY="+base64.StdEncoding.EncodeToString(priv.Seed()),
 		"WANCTL_RELEASE_RSA_KEY="+base64.StdEncoding.EncodeToString(x509.MarshalPKCS1PrivateKey(rsaKey)),
 		"WANCTL_RELEASE_PREVIOUS_PUBLIC_KEYS=",
@@ -259,6 +278,7 @@ done
 	} {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = root
+		cmd.Env = cleanGitEnv(root)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}

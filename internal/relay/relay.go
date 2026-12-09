@@ -76,6 +76,11 @@ type webhookSender interface {
 	Send(context.Context, notify.Destination, notify.Event) (notify.Result, error)
 }
 
+type pendingLANRevokeKey struct {
+	key  string
+	inst string
+}
+
 // Relay is the broker.
 type Relay struct {
 	ts              TokenStore
@@ -101,16 +106,17 @@ type Relay struct {
 	upstreamClient  *http.Client
 	upstreamStore   *upstream.Store
 
-	nodesMu       sync.Mutex
-	nodeID        string
-	nodeInst      string
-	nodeRegion    string
-	nodePublicURL string
-	satellites    map[string]*satelliteNode
-	satPresence   map[string]*satellitePresence
-	satStartOnce  sync.Once
-	satStopOnce   sync.Once
-	satStop       chan struct{}
+	nodesMu        sync.Mutex
+	nodeID         string
+	nodeInst       string
+	nodeRegion     string
+	nodePublicURL  string
+	satellites     map[string]*satelliteNode
+	satPresence    map[string]*satellitePresence
+	seenInvalidate map[string]time.Time
+	satStartOnce   sync.Once
+	satStopOnce    sync.Once
+	satStop        chan struct{}
 
 	telemetrySweepOnce sync.Once
 	telemetryStopOnce  sync.Once
@@ -125,14 +131,16 @@ type Relay struct {
 	agents               map[string]*agentConn      // key "ns/device" (WebSocket transport)
 	pending              map[string]*pendingSession // key session id (WebSocket transport)
 
-	hmu         sync.Mutex
-	hagents     map[string]*httpAgent   // key "ns/device" (HTTP transport)
-	hsess       map[string]*httpSession // key session id (HTTP transport)
-	resident    *residency
-	maxSessions int
-	reaperOnce  sync.Once
-	leaseMu     sync.Mutex
-	leases      map[string]*accessLease
+	hmu                    sync.Mutex
+	hagents                map[string]*httpAgent          // key "ns/device" (HTTP transport)
+	pendingDeviceLANRevoke map[pendingLANRevokeKey]string // (ns/device, inst) -> reason, survives eviction until matching HTTP agent consumes it
+	hsess                  map[string]*httpSession        // key session id (HTTP transport)
+	resident               *residency
+	maxSessions            int
+	reaperOnce             sync.Once
+	leaseRecheckInterval   time.Duration
+	leaseMu                sync.Mutex
+	leases                 map[string]*accessLease
 
 	enrollMu    sync.Mutex
 	enrollCodes map[string]*enrollCode
@@ -157,22 +165,23 @@ type Relay struct {
 // New constructs a Relay backed by the given TokenStore.
 func New(ts TokenStore) *Relay {
 	r := &Relay{
-		ts:                 ts,
-		agents:             map[string]*agentConn{},
-		pending:            map[string]*pendingSession{},
-		hagents:            map[string]*httpAgent{},
-		hsess:              map[string]*httpSession{},
-		resident:           newResidency(),
-		maxSessions:        httpSessionsTotal,
-		enrollCodes:        map[string]*enrollCode{},
-		notifyDedupe:       map[notifyDedupeKey]time.Time{},
-		notifySend:         notify.NewSender(notify.Options{}),
-		clock:              httpstream.RealClock{},
-		telemetrySweepStop: make(chan struct{}),
-		nodeInst:           newID(),
-		satellites:         map[string]*satelliteNode{},
-		satPresence:        map[string]*satellitePresence{},
-		satStop:            make(chan struct{}),
+		ts:                     ts,
+		agents:                 map[string]*agentConn{},
+		pending:                map[string]*pendingSession{},
+		hagents:                map[string]*httpAgent{},
+		pendingDeviceLANRevoke: map[pendingLANRevokeKey]string{},
+		hsess:                  map[string]*httpSession{},
+		resident:               newResidency(),
+		maxSessions:            httpSessionsTotal,
+		enrollCodes:            map[string]*enrollCode{},
+		notifyDedupe:           map[notifyDedupeKey]time.Time{},
+		notifySend:             notify.NewSender(notify.Options{}),
+		clock:                  httpstream.RealClock{},
+		telemetrySweepStop:     make(chan struct{}),
+		nodeInst:               newID(),
+		satellites:             map[string]*satelliteNode{},
+		satPresence:            map[string]*satellitePresence{},
+		satStop:                make(chan struct{}),
 	}
 	if us := extractUpstreamStore(ts); us != nil {
 		r.SetUpstreamStore(us)

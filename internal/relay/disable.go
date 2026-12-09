@@ -118,7 +118,11 @@ func (r *Relay) adminAccountDisable(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if r.portalNS != "" && ns == r.portalNS {
-		http.Error(w, "the portal's namespace cannot be disabled", http.StatusBadRequest)
+		if set != nil {
+			http.Error(w, "the portal's namespace cannot be disabled", http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]any{"namespace": ns, "disabled": false, "disabled_at": nil})
 		return
 	}
 	var (
@@ -227,6 +231,9 @@ func (r *Relay) accountsEnabled(namespaces ...string) bool {
 		return true
 	}
 	for i, ns := range namespaces {
+		if ns == "" || (r.portalNS != "" && ns == r.portalNS) {
+			continue
+		}
 		if slices.Contains(namespaces[:i], ns) {
 			continue
 		}
