@@ -159,10 +159,19 @@ func (r *Relay) newHTTPSession(sid string, auth sessionauth.Open, access delegat
 	})
 	select {
 	case <-s.lease.done:
-		return nil, errors.New("account access inactive")
+		return nil, errAccountAccessInactive
 	default:
 	}
 	return s, nil
+}
+
+var errAccountAccessInactive = errors.New("account access inactive")
+
+func httpSessionErrorStatus(err error) int {
+	if errors.Is(err, errAccountAccessInactive) {
+		return http.StatusForbidden
+	}
+	return http.StatusTooManyRequests
 }
 
 // countNamespaceSessionsLocked counts the HTTP sessions namespace ns dialed
@@ -247,7 +256,7 @@ func (r *Relay) handleWSDialToHTTP(w http.ResponseWriter, req *http.Request, tar
 	r.hmu.Unlock()
 	s, err := r.newHTTPSession(sid, auth, access, token)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusTooManyRequests)
+		http.Error(w, err.Error(), httpSessionErrorStatus(err))
 		return
 	}
 	r.hmu.Lock()
@@ -294,7 +303,7 @@ func (r *Relay) handleHDialToWS(w http.ResponseWriter, targetKey string, auth se
 	auth.URL = "/session/" + sid
 	s, err := r.newHTTPSession(sid, auth, access, token)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusTooManyRequests)
+		http.Error(w, err.Error(), httpSessionErrorStatus(err))
 		return
 	}
 	ps := &pendingSession{agentSide: make(chan io.ReadWriteCloser, 1), done: make(chan struct{}), ownerNS: auth.OwnerNamespace}

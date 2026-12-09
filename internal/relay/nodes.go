@@ -17,6 +17,7 @@ import (
 	"wanctl/internal/relay/httpkit"
 	"wanctl/internal/relay/upstream"
 	"wanctl/internal/relayhttp"
+	"wanctl/internal/sessionauth"
 )
 
 const (
@@ -607,10 +608,64 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 	if !decodeJSON(w, req, &body) {
 		return
 	}
-	if r.upstreamStore != nil && body.Device == "" {
+	if r.upstreamStore != nil {
 		r.upstreamStore.Invalidate(body.Namespace, body.TokenHash)
 	}
-	if body.Namespace != "" && body.Device != "" {
+	if body.Namespace != "" && (body.Reason == "share_revoked" || body.Reason == "acl_changed" || body.Reason == "device_removed") {
+		r.closeRevokedShares(body.Namespace)
+	}
+	if body.Namespace != "" && body.Device != "" && body.Reason == "device_removed" {
+		r.clearLANTicketsForDevice(body.Namespace, body.Device)
+		msg := sessionauth.Open{
+			Op:              "lan_revoke",
+			CallerNamespace: body.Namespace,
+			OwnerNamespace:  body.Namespace,
+			Device:          body.Device,
+			Capabilities:    sessionauth.FullCapabilities,
+			LANRequestID:    "*",
+			LANReason:       body.Reason,
+		}
+		key := body.Namespace + "/" + body.Device
+		r.mu.Lock()
+		wsAgent := r.agents[key]
+		if wsAgent != nil {
+			delete(r.agents, key)
+		}
+		r.mu.Unlock()
+		if wsAgent != nil {
+			go func(c *agentConn) {
+				_ = c.send(msg)
+				if c.kick != nil {
+					c.kick()
+				}
+			}(wsAgent)
+		}
+		r.hmu.Lock()
+		if ha := r.hagents[key]; ha != nil {
+			select {
+			case ha.open <- msg:
+			default:
+				ha.pendingLANRevoke = true
+				ha.pendingLANReason = body.Reason
+			}
+			delete(r.hagents, key)
+			close(ha.changed)
+			ha.changed = make(chan struct{})
+		}
+		r.hmu.Unlock()
+		r.pruneDeviceVersions(body.Namespace, body.Device)
+		var held []*accessLease
+		r.leaseMu.Lock()
+		for _, l := range r.leases {
+			if l.target == key {
+				held = append(held, l)
+			}
+		}
+		r.leaseMu.Unlock()
+		for _, l := range held {
+			l.close()
+		}
+	} else if body.Namespace != "" && body.Device != "" {
 		r.revokeLANTicketsForDevice(body.Namespace, body.Device, body.Reason)
 	} else if body.Namespace != "" {
 		r.revokeLANTicketsForNamespace(body.Namespace, body.Reason)
@@ -629,6 +684,20 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 		r.leaseMu.Unlock()
 		for _, l := range held {
 			l.close()
+		}
+	} else if body.Namespace != "" && body.Reason == "token_revoked" {
+		var held []*accessLease
+		r.leaseMu.Lock()
+		for _, l := range r.leases {
+			if l.access.Namespace == body.Namespace {
+				held = append(held, l)
+			}
+		}
+		r.leaseMu.Unlock()
+		for _, l := range held {
+			if _, ok := ResolveAccess(r.ts, l.token); !ok {
+				l.close()
+			}
 		}
 	}
 	w.WriteHeader(http.StatusOK)
@@ -698,6 +767,24 @@ func (r *Relay) satelliteDeviceLive(ns, device string) bool {
 	defer r.nodesMu.Unlock()
 	p := r.satPresence[key]
 	if p == nil || now.After(p.expiresAt) {
+		return false
+	}
+	if sat, hasSat := r.satellites[p.nodeID]; hasSat && now.After(sat.expiresAt) {
+		return false
+	}
+	return true
+}
+
+func (r *Relay) satelliteAgentInstanceLive(ns, device, inst string) bool {
+	if inst == "" {
+		return false
+	}
+	now := r.now()
+	key := ns + "/" + device
+	r.nodesMu.Lock()
+	defer r.nodesMu.Unlock()
+	p := r.satPresence[key]
+	if p == nil || now.After(p.expiresAt) || p.inst != inst {
 		return false
 	}
 	if sat, hasSat := r.satellites[p.nodeID]; hasSat && now.After(sat.expiresAt) {

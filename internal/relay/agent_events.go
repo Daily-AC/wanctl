@@ -148,7 +148,10 @@ func (r *Relay) agentInstanceLive(namespace, device, inst string) bool {
 	httpAgent := r.hagents[key]
 	httpLive := httpAgent != nil && httpAgent.inst == inst && time.Since(httpAgent.lastSeen) <= httpAgentTTL
 	r.hmu.Unlock()
-	return httpLive
+	if httpLive {
+		return true
+	}
+	return r.satelliteAgentInstanceLive(namespace, device, inst)
 }
 
 func (r *Relay) notifyEventDuplicate(namespace, device, id string, now time.Time) bool {

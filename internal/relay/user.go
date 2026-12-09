@@ -101,6 +101,8 @@ func (r *Relay) applyFriendAction(w http.ResponseWriter, namespace, peer, action
 	}
 	if action == "remove" {
 		r.closeRevokedShares(namespace, peer)
+		r.notifySatellitesInvalidate(namespace, "", "share_revoked")
+		r.notifySatellitesInvalidate(peer, "", "share_revoked")
 	}
 	if action == "request" {
 		if status == "pending" {
@@ -198,6 +200,9 @@ func (r *Relay) userShareGrant(w http.ResponseWriter, req *http.Request) {
 		writeErrorToken(w, http.StatusForbidden, ErrNotFriends.Error())
 		return
 	}
+	if err == nil {
+		r.notifySatellitesInvalidate(namespace, "", "acl_changed")
+	}
 	writeJSONOrError(w, map[string]int{"id": id}, err)
 }
 
@@ -246,6 +251,7 @@ func (r *Relay) userShareRevoke(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.closeRevokedShares(namespace)
+	r.notifySatellitesInvalidate(namespace, "", "share_revoked")
 	w.WriteHeader(http.StatusOK)
 }
 

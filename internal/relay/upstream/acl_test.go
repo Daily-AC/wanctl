@@ -113,3 +113,23 @@ func TestStoreInvalidateAccountDisabledAndACL(t *testing.T) {
 		t.Fatalf("ResolveNode = %+v code=%d err=%v", res, code, err)
 	}
 }
+
+func TestAccountDisabledFailsClosedOnGeneric503(t *testing.T) {
+	var body atomic.Value
+	body.Store("<html>503 Service Temporarily Unavailable</html>")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, body.Load().(string), http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	s := New(srv.URL, "sec")
+	if _, _, err := s.AccountDisabled("alice"); err == nil {
+		t.Fatal("AccountDisabled must fail closed on generic HTTP 503")
+	}
+
+	body.Store("this admin store cannot disable accounts")
+	at, found, err := s.AccountDisabled("alice")
+	if err != nil || found || at != nil {
+		t.Fatalf("explicit unsupported 503 = (%v, %v, %v), want (nil, false, nil)", at, found, err)
+	}
+}

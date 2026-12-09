@@ -102,7 +102,10 @@ func (u *Store) AccountDisabled(namespace string) (*time.Time, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if status == http.StatusNotFound || status == http.StatusServiceUnavailable {
+	if status == http.StatusNotFound ||
+		(status == http.StatusServiceUnavailable &&
+			(strings.Contains(msg, "Postgres admin store is not configured") ||
+				strings.Contains(msg, "this admin store cannot disable accounts"))) {
 		u.mu.Lock()
 		u.disabledCache[namespace] = disabledEntry{at: nil, found: false, expiry: time.Now().Add(disabledCacheTTL)}
 		u.mu.Unlock()
