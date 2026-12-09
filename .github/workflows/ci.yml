@@ -45,6 +45,8 @@ jobs:
           --health-retries 10
     env:
       WANCTL_TEST_POSTGRES: postgres://postgres:wanctl-ci@127.0.0.1:5432/wanctl_test?sslmode=disable
+      # Hard guardrail: no Postgres test may silently skip in CI.
+      WANCTL_REQUIRE_POSTGRES: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -69,24 +71,25 @@ jobs:
           key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: go-test-${{ runner.os }}-${{ runner.arch }}-
 
-      # `go vet` says nothing about formatting. This check deliberately prints
-      # offenders because `gofmt -l` alone exits successfully even when files
-      # need formatting; that once let an unformatted test stay in green builds.
-      - name: Check formatting
-        run: |
-          test -z "$(gofmt -l .)" || {
-            echo 'not gofmt-clean:'
-            gofmt -l .
-            exit 1
-          }
+      # Hard guardrail: enforce the entire five-layer acceptance net declared in
+      # .acceptance/layers.json (L0 vet/fmt/arch-matrix -> L1 unit -> L2
+      # contracts & integration -> L3 multi-process golden -> L4 PBT & DST),
+      # 100% tested-package coverage, and zero skipped Postgres tests.
+      - name: Five-layer acceptance net (L0–L4)
+        run: ./scripts/run-five-layer-net.sh
 
-      # -count=1: the restored cache holds main's test results, and every run
-      # still runs every test.
-      - name: Test
-        run: go test -count=1 ./...
-
-      - name: Vet
-        run: go vet ./...
+      # Run Go's race detector across core networking, auth, relay, portal, and
+      # agent packages so concurrency bugs cannot hide behind a non-race run.
+      - name: Race detector (core relay/portal/agent/client)
+        run: >-
+          go test -race -count=1
+          ./internal/relay
+          ./internal/relay/upstream
+          ./internal/portal
+          ./internal/agent
+          ./internal/client
+          ./internal/httpstream
+          ./internal/wsconn
 
       - name: Save build cache
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
