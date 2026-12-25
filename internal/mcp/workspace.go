@@ -33,7 +33,11 @@ func workspaceRoute(req mcpapi.CallToolRequest) (string, string, *mcpapi.CallToo
 }
 
 func workspaceResult(ref client.WorkspaceRef, r *protocol.WorkspaceResult) *mcpapi.CallToolResult {
-	result := mcpapi.NewToolResultText(workspaceText(ref, r))
+	return workspaceResultForCommand(ref, r, "")
+}
+
+func workspaceResultForCommand(ref client.WorkspaceRef, r *protocol.WorkspaceResult, command string) *mcpapi.CallToolResult {
+	result := mcpapi.NewToolResultText(workspaceTextForCommand(ref, r, command))
 	if r.Done && (r.Error != "" || r.Code != 0) {
 		result.IsError = true
 	}
@@ -41,6 +45,10 @@ func workspaceResult(ref client.WorkspaceRef, r *protocol.WorkspaceResult) *mcpa
 }
 
 func workspaceText(ref client.WorkspaceRef, r *protocol.WorkspaceResult) string {
+	return workspaceTextForCommand(ref, r, "")
+}
+
+func workspaceTextForCommand(ref client.WorkspaceRef, r *protocol.WorkspaceResult, command string) string {
 	var b strings.Builder
 	if r.RequestID == "" {
 		fmt.Fprintf(&b, "workspace: %q\nroot: %q\nstate: %q\n", ref.String(), r.Root, r.State)
@@ -79,7 +87,7 @@ func workspaceText(ref client.WorkspaceRef, r *protocol.WorkspaceResult) string 
 	if r.Done {
 		exit = r.Code
 	}
-	output := leanOutput(r.Output, exit, "")
+	output := leanOutput(r.Output, exit, command)
 	if output == "" {
 		if r.Done && r.OutputBytes == 0 {
 			b.WriteString("(no output)\n")
@@ -265,7 +273,7 @@ func mcpWorkspaceExec(ctx context.Context, req mcpapi.CallToolRequest, immediate
 		if !immediate {
 			r = settleWorkspace(ctx, c, ref, 0, r)
 		}
-		return workspaceResult(ref, r)
+		return workspaceResultForCommand(ref, r, command)
 	})
 }
 

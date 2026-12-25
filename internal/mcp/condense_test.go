@@ -1,8 +1,15 @@
 package mcp
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"wanctl/internal/client"
+	"wanctl/internal/protocol"
 )
 
 // Every test in this file is one of the ways a lossy filter can hide the thing
@@ -249,5 +256,342 @@ func TestCondenseKeepsTheKeepersTruncationNotice(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Regression tests for foldGoTest: a passing test's closing result line ends
+// its block immediately, so an interleaved parallel failure, a trailing panic,
+// or an unfinished parent with a passing subtest is never folded away.
+func TestCondenseGoTestNeverSwallowsSubsequentFailureOrPanic(t *testing.T) {
+	t.Run("interleaved parallel failure after passing test", func(t *testing.T) {
+		in := "=== RUN   TestA\n--- PASS: TestA (0.00s)\n--- FAIL: TestOther (0.01s)\nFAIL\n"
+		got := condenseOutput(in, 1, "go test -v ./...")
+		if !strings.Contains(got, "--- FAIL: TestOther (0.01s)") {
+			t.Fatalf("swallowed interleaved failure line: %q", got)
+		}
+	})
+
+	t.Run("panic and FAIL summary after passing tests", func(t *testing.T) {
+		in := "=== RUN   TestA\n--- PASS: TestA (0.00s)\n" +
+			"=== RUN   TestB\n--- PASS: TestB (0.00s)\n" +
+			"panic: runtime error: nil pointer dereference\n" +
+			"goroutine 1 [running]:\n" +
+			"FAIL\twanctl/internal/mcp\t0.10s\n"
+		got := condenseOutput(in, 2, "go test -v ./internal/mcp")
+		for _, want := range []string{
+			"[... 2 passing tests omitted ...]",
+			"panic: runtime error: nil pointer dereference",
+			"goroutine 1 [running]:",
+			"FAIL\twanctl/internal/mcp\t0.10s",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing %q from output: %q", want, got)
+			}
+		}
+	})
+
+	t.Run("passing subtest does not fold unfinished parent that panics", func(t *testing.T) {
+		in := "=== RUN   TestPrev\n--- PASS: TestPrev (0.00s)\n" +
+			"=== RUN   TestParent\n" +
+			"=== RUN   TestParent/sub1\n" +
+			"--- PASS: TestParent/sub1 (0.00s)\n" +
+			"=== RUN   TestParent/sub2\n" +
+			"panic: boom in sub2\n" +
+			"FAIL\twanctl/internal/mcp\t0.05s\n"
+		got := condenseOutput(in, 2, "go test -v ./internal/mcp")
+		if strings.Contains(got, "passing tests omitted") {
+			t.Fatalf("folded unfinished parent test: %q", got)
+		}
+		for _, want := range []string{"=== RUN   TestParent", "=== RUN   TestParent/sub2", "panic: boom in sub2"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("dropped %q: %q", want, got)
+			}
+		}
+	})
+}
+
+func TestCondenseGoTestKeepsSkippedSubtestAndProtectedNotice(t *testing.T) {
+	t.Run("passing parent with skipped subtest keeps skip reason", func(t *testing.T) {
+		in := "=== RUN   TestA\n" +
+			"=== RUN   TestA/sub1\n" +
+			"    a_test.go:5: skipped on darwin\n" +
+			"--- SKIP: TestA/sub1 (0.00s)\n" +
+			"--- PASS: TestA (0.00s)\n" +
+			"=== RUN   TestB\n--- PASS: TestB (0.00s)\n" +
+			"=== RUN   TestC\n--- FAIL: TestC (0.00s)\n"
+		got := condenseOutput(in, 1, "go test -v ./...")
+		for _, want := range []string{"skipped on darwin", "--- SKIP: TestA/sub1", "--- FAIL: TestC"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("dropped %q: %q", want, got)
+			}
+		}
+	})
+
+	t.Run("truncation notice inside a RUN block is never folded", func(t *testing.T) {
+		in := "=== RUN   TestA\n" +
+			"[... wanctl truncated 50000 bytes (99152 total); showing first 8192 + last 40960. Re-run with a tighter filter ...]\n" +
+			"--- PASS: TestA (0.00s)\n" +
+			"=== RUN   TestB\n--- PASS: TestB (0.00s)\n" +
+			"=== RUN   TestC\n--- FAIL: TestC (0.00s)\n"
+		got := condenseOutput(in, 1, "go test -v ./...")
+		if !strings.Contains(got, "wanctl truncated 50000 bytes") {
+			t.Fatalf("dropped wanctl truncation notice inside RUN block: %q", got)
+		}
+	})
+}
+
+func TestCondenseGoPackageOKDoesNotFoldArbitraryOKLogs(t *testing.T) {
+	logs := "ok step one\nok step two\nok step three\nFAIL\twanctl/pkg\t0.05s\n"
+	got := condenseOutput(logs, 1, "go test ./...")
+	if strings.Contains(got, "passing tests omitted") {
+		t.Fatalf("arbitrary log lines starting with ok were folded as passing packages: %q", got)
+	}
+	for _, want := range []string{"ok step one", "ok step two", "ok step three", "FAIL\twanctl/pkg\t0.05s"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("dropped %q: %q", want, got)
+		}
+	}
+
+	pkgs := "ok  \twanctl/internal/a\t0.012s\nok  \twanctl/internal/b\t(cached)\nFAIL\twanctl/internal/c\t0.045s\n"
+	got = condenseOutput(pkgs, 1, "go test ./...")
+	if !strings.Contains(got, "[... 2 passing tests omitted ...]") || !strings.Contains(got, "FAIL\twanctl/internal/c\t0.045s") {
+		t.Fatalf("real go package ok lines were not folded properly: %q", got)
+	}
+}
+
+func TestCondenseKeepsTailAndWorkspaceTruncationNotices(t *testing.T) {
+	k := keepTail()
+	payload := strings.Repeat("\x1b[32mline of noisy build output\x1b[0m\n", 4000) + "ERROR: build failed\n"
+	k.Write([]byte(payload))
+	tail := k.tailText(client.ExecOutcome{
+		SpillPath:  "/tmp/wanctl-spill.log",
+		SpillBytes: int64(len(payload)),
+		SpillKept:  65536,
+	})
+	got := condenseOutput(tail, 1, "go test ./...")
+	for _, want := range []string{
+		"output truncated: showing last",
+		"the device kept the FIRST 65536 bytes",
+		"/tmp/wanctl-spill.log",
+		"ERROR: build failed",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("tailText notice lost %q: %q", want, got)
+		}
+	}
+
+	wsSkip := "head\x1b]0;unterminated\n" +
+		"[... 12345 bytes skipped; poll with offset=8192 to read from there ...]\n" +
+		"[... 12345 bytes skipped; poll with offset=8192 to read from there ...]\n" +
+		"[... 12345 bytes skipped; poll with offset=8192 to read from there ...]\n" +
+		"the device kept only the first 1000 of 5000 output bytes\n" +
+		"the device kept only the first 1000 of 5000 output bytes\n" +
+		"the device kept only the first 1000 of 5000 output bytes\n" +
+		"\x07tail\n"
+	got = condenseOutput(wsSkip, 1, "")
+	if strings.Count(got, "12345 bytes skipped; poll with offset=8192") != 3 {
+		t.Fatalf("workspace skip notice was folded or stripped: %q", got)
+	}
+	if strings.Count(got, "the device kept only the first 1000 of 5000 output bytes") != 3 {
+		t.Fatalf("workspace truncated notice was folded or stripped: %q", got)
+	}
+}
+
+func TestCondenseKeepsTailSplitCSISequenceSafe(t *testing.T) {
+	// A CSI sequence split at the tailText cut leaves trailing parameters at the
+	// start of the kept tail; condensing must fail open without eating real text
+	// or the truncation notice.
+	k := keepTail()
+	var payload strings.Builder
+	for payload.Len() < maxExecStream+1024 {
+		payload.WriteString("\x1b[38;5;196mprogress 50%\rprogress 75%\n")
+	}
+	payload.WriteString("\x1b[31mFATAL: test crashed\x1b[0m\n")
+	raw := payload.String()
+	k.Write([]byte(raw))
+	tail := k.tailText(client.ExecOutcome{SpillPath: "/tmp/tail.log", SpillBytes: int64(len(raw))})
+	got := condenseOutput(tail, 1, "make test")
+	for _, want := range []string{"output truncated: showing last", "/tmp/tail.log", "FATAL: test crashed"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("tail-split CSI lost %q", want)
+		}
+	}
+	if strings.Contains(got, "\x1b[31m") {
+		t.Fatalf("intact CSI after tail split was not stripped")
+	}
+}
+
+func TestLeanOutputIsOptIn(t *testing.T) {
+	const in = "\x1b[31mred\x1b[0m\n"
+	for _, v := range []string{"", "0", "true", "yes"} {
+		t.Setenv("WANCTL_MCP_LEAN", v)
+		if got := leanOutput(in, 1, "go test ./..."); got != in {
+			t.Errorf("WANCTL_MCP_LEAN=%q: leanOutput = %q, want output untouched", v, got)
+		}
+	}
+	t.Setenv("WANCTL_MCP_LEAN", "1")
+	if got := leanOutput(in, 1, "go test ./..."); got != "red\n" {
+		t.Errorf("WANCTL_MCP_LEAN=1: leanOutput = %q, want %q", got, "red\n")
+	}
+}
+
+// Every way a command's output reaches the model is condensed under
+// WANCTL_MCP_LEAN=1 — exec, a background job's poll, and a workspace command —
+// while wanctl_read stays byte-exact. Without the switch the output is
+// byte-identical to main.
+func TestLeanOutputOnEveryExecPath(t *testing.T) {
+	h, access, target := hostedDevice(t)
+	sid := openSession(t, h, access)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "noisy.sh")
+	if err := os.WriteFile(script, []byte(`printf '\033[1;32mbuilding\033[0m\n'
+for i in 1 2 3 4 5 6; do
+  echo "=== RUN   TestOK$i"
+  echo "--- PASS: TestOK$i (0.00s)"
+done
+echo "=== RUN   TestBroken"
+echo "    broken_test.go:9: want 1, got 2"
+echo "--- FAIL: TestBroken (0.00s)"
+for i in 1 2 3 4 5 6; do echo "waiting for 127.0.0.1:5432 ..."; done
+printf '10%%\r60%%\r100%%\n'
+exit 1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawFile := filepath.Join(dir, "raw.txt")
+	const rawContent = "\x1b[31mkeep me\x1b[0m\n10%\r100%\n"
+	if err := os.WriteFile(rawFile, []byte(rawContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	command := "sh " + script + " # go test ./..."
+	run := func() map[string]string {
+		t.Helper()
+		got := map[string]string{}
+		got["wanctl_exec"], _ = toolCall(t, h, access, sid, "wanctl_exec", map[string]any{"target": target, "command": command, "oneshot": true})
+
+		const pollTimeout = 30 * time.Second
+		text, isErr := toolCall(t, h, access, sid, "wanctl_exec_async", map[string]any{"target": target, "command": command})
+		if isErr {
+			t.Fatalf("wanctl_exec_async failed: %s", text)
+		}
+		job := unquoteMetadata(t, strings.TrimSpace(strings.TrimPrefix(text, "job_id: ")))
+		for deadline := time.Now().Add(pollTimeout); !strings.HasPrefix(text, "state: done"); {
+			if time.Now().After(deadline) {
+				t.Fatalf("background job did not finish; last poll: %q", text)
+			}
+			text, _ = toolCall(t, h, access, sid, "wanctl_exec_poll", map[string]any{"target": target, "job_id": job})
+		}
+		got["wanctl_exec_poll"] = text
+
+		text, bad := toolCall(t, h, access, sid, "wanctl_workspace", map[string]any{"action": "enter", "target": target, "root": dir})
+		if bad {
+			t.Fatal(text)
+		}
+		ref := parseWorkspaceText(t, text)["workspace"].(string)
+		defer toolCall(t, h, access, sid, "wanctl_workspace", map[string]any{"action": "exit", "workspace": ref})
+		text, _ = toolCall(t, h, access, sid, "wanctl_exec", map[string]any{"workspace": ref, "command": command})
+		for deadline := time.Now().Add(pollTimeout); parseWorkspaceText(t, text)["done"] != true; {
+			if time.Now().After(deadline) {
+				t.Fatalf("workspace command did not finish; last poll: %q", text)
+			}
+			text, _ = toolCall(t, h, access, sid, "wanctl_exec_poll", map[string]any{"workspace": ref, "job_id": parseWorkspaceText(t, text)["request_id"]})
+		}
+		got["workspace"] = text
+		got["wanctl_read"], _ = toolCall(t, h, access, sid, "wanctl_read", map[string]any{"target": target, "path": rawFile})
+		return got
+	}
+
+	t.Setenv("WANCTL_MCP_LEAN", "")
+	for path, text := range run() {
+		if path == "wanctl_read" {
+			if !strings.Contains(text, rawContent) {
+				t.Errorf("wanctl_read without lean = %q, want raw content", text)
+			}
+			continue
+		}
+		for _, want := range []string{`\x1b[1;32mbuilding`, "--- PASS: TestOK1 (0.00s)", strings.Repeat("waiting for 127.0.0.1:5432 ...\n", 6), "10%\r60%\r100%\n"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s without WANCTL_MCP_LEAN = %q, want raw %q", path, text, want)
+			}
+		}
+	}
+
+	t.Setenv("WANCTL_MCP_LEAN", "1")
+	got := run()
+	if !strings.Contains(got["wanctl_read"], rawContent) {
+		t.Errorf("wanctl_read was modified under WANCTL_MCP_LEAN=1: %q", got["wanctl_read"])
+	}
+	for _, path := range []string{"wanctl_exec", "wanctl_exec_poll", "workspace"} {
+		text := got[path]
+		if strings.Contains(text, `\x1b`) {
+			t.Errorf("%s leaked ANSI escape under WANCTL_MCP_LEAN=1: %q", path, text)
+		}
+		for _, want := range []string{
+			"building\n",
+			"--- FAIL: TestBroken (0.00s)",
+			"broken_test.go:9: want 1, got 2",
+			"waiting for 127.0.0.1:5432 ...\n[... previous line repeated 5 more times ...]",
+			"100%  (last of 3 redraws)",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s with WANCTL_MCP_LEAN=1 missing %q in:\n%s", path, want, text)
+			}
+		}
+	}
+	// wanctl_exec and workspace exec know the command is go test, so passing tests fold.
+	for _, path := range []string{"wanctl_exec", "workspace"} {
+		text := got[path]
+		if !strings.Contains(text, "[... 6 passing tests omitted ...]") || strings.Contains(text, "TestOK1") {
+			t.Errorf("%s did not fold go test passing rows under WANCTL_MCP_LEAN=1:\n%s", path, text)
+		}
+	}
+	// wanctl_exec_poll has no command name, so it fails open on test rows.
+	if !strings.Contains(got["wanctl_exec_poll"], "--- PASS: TestOK1 (0.00s)") {
+		t.Errorf("wanctl_exec_poll folded test rows without knowing the producer:\n%s", got["wanctl_exec_poll"])
+	}
+}
+
+func TestCondenseConcurrentSafety(t *testing.T) {
+	t.Setenv("WANCTL_MCP_LEAN", "1")
+	cases := []struct {
+		in   string
+		code int
+		cmd  string
+	}{
+		{"\x1b[32m=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\n=== RUN   TestC\n--- FAIL: TestC (0.00s)\n\x1b[0m", 1, "go test -v ./..."},
+		{"test a ... ok\ntest b ... ok\ntest c ... FAILED\n", 101, "cargo test"},
+		{"0%\r50%\r100%\n" + strings.Repeat("polling...\n", 12), 0, "python run.py"},
+		{"a::t1 PASSED\na::t2 PASSED\na::t3 FAILED\n", 1, "pytest -v"},
+		{"(pass) one\n(pass) two\n(fail) three\n", 1, "bun test"},
+		{string([]byte{0xff, 0xfe}) + "\x1b]0;open\n[... wanctl truncated 10 bytes ...]\n\x07done\n", 1, "make build"},
+	}
+	expected := make([]string, len(cases))
+	for i, tc := range cases {
+		expected[i] = condenseOutput(tc.in, tc.code, tc.cmd)
+	}
+
+	const workers = 32
+	const iters = 100
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				idx := (id + i) % len(cases)
+				tc := cases[idx]
+				got := leanOutput(tc.in, tc.code, tc.cmd)
+				if got != expected[idx] {
+					t.Errorf("concurrent mismatch for case %d: got %q, want %q", idx, got, expected[idx])
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	// Also verify workspaceText remains safe with nil/empty outputs.
+	ref := client.WorkspaceRef{Target: "dev", ID: "w-1"}
+	if got := workspaceText(ref, &protocol.WorkspaceResult{RequestID: "r-1", Done: true, Code: 0, Output: "\x1b[0m"}); got == "" {
+		t.Fatal("workspaceText returned empty string")
 	}
 }

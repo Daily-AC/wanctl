@@ -29,17 +29,32 @@ import (
 // cap) are refused by the pattern below, and the notices' own lines are
 // protected from every fold.
 
+// Named thresholds for output condensation:
+//   - maxBoundedEscapePayload caps OSC/DCS/APC payloads so an unterminated
+//     escape before a truncation boundary cannot swallow following output.
+//   - minPassingTestsToFold avoids replacing a single passing test with a
+//     longer placeholder line.
+//   - minRepeatedLinesToFold avoids folding two identical lines where the fold
+//     notice would add noise or bytes.
+const (
+	maxBoundedEscapePayload = 1000
+	minPassingTestsToFold   = 2
+	minRepeatedLinesToFold  = 3
+)
+
 // escapeSequence matches what a terminal acts on rather than shows: CSI
 // (colour, cursor, erase), OSC (titles, hyperlinks), DCS/SOS/PM/APC strings,
 // charset designations and the two-byte escapes. Every alternative stops at a
 // newline and is length-bounded: a sequence cannot legitimately contain one,
 // and one that appears to (its terminator fell past a truncation boundary) must
 // not be allowed to swallow the notice printed after it.
-var escapeSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]` +
-	`|\][^\x07\x1b\n]{0,1000}(?:\x07|\x1b\\)` +
-	`|[PX^_][^\x1b\n]{0,1000}\x1b\\` +
-	`|[()][0-9A-Za-z]` +
-	`|[78=>DEHMc])`)
+var escapeSequence = regexp.MustCompile(fmt.Sprintf(
+	`\x1b(?:\[[0-?]*[ -/]*[@-~]`+
+		`|\][^\x07\x1b\n]{0,%d}(?:\x07|\x1b\\)`+
+		`|[PX^_][^\x1b\n]{0,%d}\x1b\\`+
+		`|[()][0-9A-Za-z]`+
+		`|[78=>DEHMc])`,
+	maxBoundedEscapePayload, maxBoundedEscapePayload))
 
 // progressFrame matches a redrawn frame that reports progress and nothing else:
 // a tqdm/rich bar, a `done/total` counter, an ffmpeg encode line.
@@ -50,19 +65,19 @@ var progressFrame = regexp.MustCompile(`\d{1,3}%|\b\d+/\d+\b|\[\d+:\d+<|\bframe=
 var signalWord = regexp.MustCompile(`(?i)\b(?:errors?|fail(?:ed|s|ure)?|panics?|fatal|denied|refused|forbidden|traceback|assert(?:ion)?|exception|mismatch|corrupt(?:ed)?|invalid|unable|warnings?)\b`)
 
 // protectedLine marks text wanctl itself appended, which no fold may touch.
-var protectedLine = regexp.MustCompile(`wanctl truncated|output truncated: showing last|the device kept the first|the device could not keep|the device did not keep`)
+var protectedLine = regexp.MustCompile(`(?i)wanctl truncated|output truncated: showing last|bytes skipped; poll with offset=|the device kept (?:only )?the first|the device could not keep|the device did not keep`)
 
 // Producer grammars. Each pattern is the pass row a specified runner prints and
 // nothing else; see the file comment for why bare PASS/ok/test prefixes are not
 // enough.
 var (
-	goTestRun     = regexp.MustCompile(`^=== (?:RUN|PAUSE|CONT)\s+(\S+)`)
-	goTestResult  = regexp.MustCompile(`^\s*--- (PASS|FAIL|SKIP|BENCH): (\S+)`)
-	goPackageOK   = regexp.MustCompile(`^ok\s+\S`)
-	cargoTestOK   = regexp.MustCompile(`^test\s+.+\s\.\.\.\sok$`)
-	jsTestPass    = regexp.MustCompile(`^(?:\(pass\)|✓|✔|√)\s`)
-	pytestPassed  = regexp.MustCompile(`^\S+::\S+\s+PASSED\b`)
-	passFoldLimit = 2 // fold a run of at least this many passing results
+	goTestRunStart = regexp.MustCompile(`^=== RUN\s+(\S+)`)
+	goTestControl  = regexp.MustCompile(`^=== (?:RUN|PAUSE|CONT)\s+(\S+)`)
+	goTestResult   = regexp.MustCompile(`^\s*--- (PASS|FAIL|SKIP|BENCH): (\S+)`)
+	goPackageOK    = regexp.MustCompile(`^ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))(?:\s|$)`)
+	cargoTestOK    = regexp.MustCompile(`^test\s+.+\s\.\.\.\sok$`)
+	jsTestPass     = regexp.MustCompile(`^(?:\(pass\)|✓|✔|√)\s`)
+	pytestPassed   = regexp.MustCompile(`^\S+::\S+\s+PASSED\b`)
 )
 
 type producer int
@@ -173,11 +188,14 @@ func collapseRedraws(lines []string) []string {
 		}
 		// The last frame is what the terminal showed, so it always stays. The
 		// frames before it are dropped only when every one of them is progress
-		// output with no diagnosis in it; anything else is information, and is
-		// printed on its own line instead.
+		// output with no diagnosis or wanctl notice in it; anything else is
+		// information, and is printed on its own line instead.
 		last := kept[len(kept)-1]
-		droppable := true
+		droppable := !protectedLine.MatchString(line)
 		for _, frame := range kept[:len(kept)-1] {
+			if !droppable {
+				break
+			}
 			if !progressFrame.MatchString(frame) || signalWord.MatchString(frame) {
 				droppable = false
 				break
@@ -225,7 +243,7 @@ func foldGoTest(lines []string) []string {
 		if len(pending) == 0 {
 			return
 		}
-		if len(pending) >= passFoldLimit {
+		if len(pending) >= minPassingTestsToFold {
 			out = append(out, fmt.Sprintf("[... %d passing tests omitted ...]", len(pending)))
 		} else {
 			for _, b := range pending {
@@ -236,41 +254,44 @@ func foldGoTest(lines []string) []string {
 	}
 
 	for i := 0; i < len(lines); {
-		if m := goTestRun.FindStringSubmatch(lines[i]); m != nil && !protectedLine.MatchString(lines[i]) {
-			name, end, verdict := m[1], i+1, ""
-			// A test's block runs to the line that reports the test itself.
-			// Subtest announcements and results in between belong to it, and a
-			// subtest that did not pass makes the parent fail too, so the worst
-			// verdict seen wins.
+		if m := goTestRunStart.FindStringSubmatch(lines[i]); m != nil && !protectedLine.MatchString(lines[i]) {
+			name, end, parentVerdict, subNonPass := m[1], i+1, "", false
+			// A test's block runs strictly to the result line that names the
+			// test itself. Subtest announcements and results in between belong
+			// to it; any non-PASS subtest, protected wanctl notice, interleaved
+			// parallel control line, or unrelated test result ends scanning so
+			// nothing outside a clean passing test can ever be swallowed.
 			for ; end < len(lines); end++ {
+				if protectedLine.MatchString(lines[end]) {
+					break
+				}
 				if r := goTestResult.FindStringSubmatch(lines[end]); r != nil {
-					if r[2] != name && !strings.HasPrefix(r[2], name+"/") {
+					if r[2] == name {
+						parentVerdict = r[1]
+						end++
 						break
 					}
-					if verdict == "" || r[1] != "PASS" {
-						verdict = r[1]
-					}
-					continue
-				}
-				if m2 := goTestRun.FindStringSubmatch(lines[end]); m2 != nil {
-					if strings.HasPrefix(m2[1], name+"/") {
+					if strings.HasPrefix(r[2], name+"/") {
+						if r[1] != "PASS" {
+							subNonPass = true
+						}
 						continue
 					}
-					break // another test started before this one reported
+					break
+				}
+				if m2 := goTestControl.FindStringSubmatch(lines[end]); m2 != nil {
+					if goTestRunStart.MatchString(lines[end]) && strings.HasPrefix(m2[1], name+"/") {
+						continue
+					}
+					break // another test started or parallel PAUSE/CONT interleaved
 				}
 			}
-			if verdict == "PASS" {
+			if parentVerdict == "PASS" && !subNonPass {
 				pending = append(pending, block{lines: lines[i:end]})
-				if end < len(lines) && goTestResult.MatchString(lines[end]) {
-					end++
-				}
 				i = end
 				continue
 			}
 			flush()
-			if end < len(lines) && goTestResult.MatchString(lines[end]) && verdict != "" {
-				end++
-			}
 			out = append(out, lines[i:end]...)
 			i = end
 			continue
@@ -303,7 +324,7 @@ func foldPassRows(lines []string, pass *regexp.Regexp) []string {
 		for j < len(lines) && pass.MatchString(strings.TrimSpace(lines[j])) && !protectedLine.MatchString(lines[j]) {
 			j++
 		}
-		if n := j - i; n >= passFoldLimit {
+		if n := j - i; n >= minPassingTestsToFold {
 			out = append(out, fmt.Sprintf("[... %d passing tests omitted ...]", n))
 		} else {
 			out = append(out, lines[i:j]...)
@@ -325,7 +346,7 @@ func collapseRepeats(lines []string, endsMidLine bool) []string {
 			j++
 		}
 		n := j - i
-		if n >= 3 && strings.TrimSpace(lines[i]) != "" && !protectedLine.MatchString(lines[i]) &&
+		if n >= minRepeatedLinesToFold && strings.TrimSpace(lines[i]) != "" && !protectedLine.MatchString(lines[i]) &&
 			!(endsMidLine && j == len(lines)) {
 			block := strings.Join(lines[i:j], "\n")
 			replacement := lines[i] + "\n" + fmt.Sprintf("[... previous line repeated %d more times ...]", n-1)
