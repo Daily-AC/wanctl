@@ -339,6 +339,28 @@ func (a *Agent) gateDataCapability(cap dataCapability, peerFP string, checks ...
 
 // gate authorizes a request via bypass, saved rules, late grants, or interactive approval.
 func (a *Agent) gate(req policy.Request, checks ...func() bool) (bool, string) {
+	return a.gateContext(a.shutdown(), req, checks...)
+}
+
+func (a *Agent) askContext(ctx context.Context, req policy.Request) policy.Decision {
+	appr := a.currentApprover()
+	if appr == nil || ctx.Err() != nil {
+		return policy.Decision{}
+	}
+	if prompt, ok := appr.(interface {
+		AskContext(context.Context, policy.Request) policy.Decision
+	}); ok {
+		return prompt.AskContext(ctx, req)
+	}
+	// The production console is cancellable. Keep synchronous policy-only
+	// approvers synchronous; never detach a blocked approval in a goroutine.
+	return appr.Ask(req)
+}
+
+func (a *Agent) gateContext(ctx context.Context, req policy.Request, checks ...func() bool) (bool, string) {
+	if ctx.Err() != nil {
+		return false, "cancelled"
+	}
 	if req.Kind == policy.KindNetworkConnect {
 		// Only the extension gate can check the owner and resolved endpoint.
 		return false, "denied"
@@ -357,7 +379,10 @@ func (a *Agent) gate(req policy.Request, checks ...func() bool) (bool, string) {
 		return ok, decision
 	}
 	a.grants.asked(req)
-	d := a.currentApprover().Ask(req)
+	d := a.askContext(ctx, req)
+	if ctx.Err() != nil {
+		return false, "cancelled"
+	}
 	if !checksPass(checks) {
 		return false, "delegation inactive"
 	}

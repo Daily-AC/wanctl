@@ -44,14 +44,10 @@ func TestDesktopConsentNeverUsesSavedOrRemoteDecisions(t *testing.T) {
 	}
 }
 
-func TestAgentDesktopWriterFencesLegacyAndOpenCU(t *testing.T) {
-	if !localuser.Ordinary() {
-		t.Skip("requires an ordinary user")
-	}
-	a := extensionAgent(t)
-	d := &a.extensions.desktop
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+// Use the pending mux operation so the device, peer and SID are bound
+// exactly as they are during a locally approved human takeover.
+func pendingHumanControl(t *testing.T, ctx context.Context, a *Agent) func() (pluginhost.OpenRequest, error) {
+	t.Helper()
 	p, err := pluginhost.AuthenticatedPeer(sessionauth.Open{
 		Op: "open", ExtensionSource: "controller", Session: "test", Device: a.DeviceID(),
 		CallerNamespace: "lab", OwnerNamespace: "lab", Capabilities: sessionauth.FullCapabilities,
@@ -60,8 +56,8 @@ func TestAgentDesktopWriterFencesLegacyAndOpenCU(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, w := net.Pipe()
-	defer r.Close()
-	defer w.Close()
+	t.Cleanup(func() { r.Close() })
+	t.Cleanup(func() { w.Close() })
 	accepted := make(chan *pluginhost.Mux, 1)
 	go func() {
 		_, hello, _ := protocol.ReadBoundedFrame(r)
@@ -72,12 +68,12 @@ func TestAgentDesktopWriterFencesLegacyAndOpenCU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	t.Cleanup(func() { c.Close() })
 	m := <-accepted
 	if m == nil {
 		t.Fatal("negotiation failed")
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 	go func() {
 		_, _ = c.Open(ctx, pluginhost.OpenRequest{RequestID: desktop.NewID(), Plugin: "remote-desktop", Method: "control", Resource: "synthetic/human", Deadline: time.Now().Add(8 * time.Second)})
 	}()
@@ -85,12 +81,26 @@ func TestAgentDesktopWriterFencesLegacyAndOpenCU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	t.Cleanup(func() { s.Close() })
+	return func() (pluginhost.OpenRequest, error) {
+		control := a.extensions.desktop.control
+		return control.BindDesktop(s.Context(), p, req, control.Epoch())
+	}
+}
+
+func TestAgentDesktopWriterFencesLegacyAndOpenCU(t *testing.T) {
+	if !localuser.Ordinary() {
+		t.Skip("requires an ordinary user")
+	}
+	a := extensionAgent(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	bind := pendingHumanControl(t, ctx, a)
 	snap, err := a.desktop.Store.Put("owner", protocol.DesktopSnapshot{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound, err := d.control.BindDesktop(s.Context(), p, req, d.control.Epoch())
+	bound, err := bind()
 	if err != nil {
 		t.Fatal(err)
 	}

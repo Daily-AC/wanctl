@@ -57,22 +57,23 @@ func (a *Agent) doDesktopUsing(conn io.ReadWriter, fp, peerName string, m protoc
 	// one desktop call at a time; pipelining another request cancels the batch
 	// before handing that request back to the normal request loop.
 	pending := watchDesktopPeer(conn, cancel)
+	release := func() {}
 	if m.Action == "act" {
-		action, release, err := a.beginDesktopAction(ctx, fp)
+		var err error
+		ctx, release, err = a.beginDesktopAction(ctx, fp)
 		if err != nil {
 			rejectWriter(conn, m.RequestID)
 			return pending
 		}
-		defer release()
-		ctx = action
 	}
 	command := desktop.Summary(m.Action, m.Desktop, false)
 	detail := desktop.Summary(m.Action, m.Desktop, true)
-	ok, decision := a.gate(policy.Request{Kind: policy.KindExec, Cmd: command, Peer: fp}, checks...)
+	ok, decision := a.gateContext(ctx, policy.Request{Kind: policy.KindExec, Cmd: command, Peer: fp}, checks...)
 	if ok && (!checksPass(checks) || ctx.Err() != nil) {
 		ok, decision = false, "delegation inactive"
 	}
 	if !ok {
+		release()
 		a.logSessionEvent(audit, eventlog.Event{Type: "exec", PeerFP: fp, PeerName: peerName, Detail: detail, Decision: decision})
 		_ = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindReject, Reason: "command denied by device policy: " + command})
 		return pending
@@ -87,6 +88,8 @@ func (a *Agent) doDesktopUsing(conn io.ReadWriter, fp, peerName string, m protoc
 	var session *uint32
 	ctx = desktop.WithSessionObserver(ctx, func(id uint32) { session = &id })
 	res, data := a.desktop.Do(ctx, fp, label, m.Action, m.RequestID, m.Desktop, run)
+	// Only device work belongs under the writer reservation.
+	release()
 	code := 0
 	if res.Status != "completed" {
 		code = 1

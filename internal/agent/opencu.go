@@ -21,7 +21,6 @@ func (a *Agent) doOpenCU(conn io.ReadWriter, fp, peer string, m protocol.Message
 		rejectWriter(conn, m.RequestID)
 		return pending
 	}
-	defer release()
 	ctx = action
 	summary := desktop.Summary("act", m.Desktop, false)
 	decision := "not-executed"
@@ -36,18 +35,19 @@ func (a *Agent) doOpenCU(conn io.ReadWriter, fp, peer string, m protocol.Message
 		if fresh {
 			// A person's stop cannot be cleared by bypass, saved rules or late grants.
 			// Do not remember this decision as a rule, even if the UI offers that choice.
-			appr := a.currentApprover()
 			decision = "denied: OpenCU stopped; fresh approval required"
-			if appr != nil && appr.Ask(request).Allow {
+			if a.askContext(ctx, request).Allow && ctx.Err() == nil {
 				ok = true
 				decision = "approved: OpenCU resumed by person"
 			}
 		} else {
-			ok, decision = a.gate(request, checks...)
+			ok, decision = a.gateContext(ctx, request, checks...)
 		}
 		return ok && ctx.Err() == nil && checksPass(checks)
 	}
 	res := a.desktop.DoOpenCU(ctx, fp, m.RequestID, *m.Desktop, approve, start)
+	// Local cleanup is complete. A stalled peer must not hold the writer.
+	release()
 	code := 0
 	var toolResult struct {
 		IsError bool `json:"isError"`
