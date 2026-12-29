@@ -80,7 +80,7 @@ try {
    const latest = lang==='en' ? 'latest' : '最新';
    const update = lang==='en' ? 'update available: v0.30.0' : '可升级到 v0.30.0';
    await navigate(lang);
-   const cards = await cdp.eval(`return [...document.querySelectorAll('#grid .dev')].map(e=>({id:e.dataset.dev,text:e.textContent}));`);
+   const cards = await cdp.eval(`return [...document.querySelectorAll('#grid .dev')].map(e=>({id:e.dataset.dev,text:e.getAttribute('aria-label')}));`);
    assert.equal(cards.filter(c=>c.text.includes(update)).length,2);
    assert.deepEqual(cards.filter(c=>c.text.includes(update)).map(c=>c.id), ['bench-02','slate']);
    assert.equal(cards.filter(c=>/v0\.(29|31)|0\.3\.99/.test(c.text)).length,0);
@@ -102,6 +102,8 @@ try {
     ['quarry','v0.30.0 · '+latest,''],
    ]) {
     await navigate(lang,device);
+    await cdp.eval("document.querySelector('#dInfo').click();await Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>{})));");
+    assert.ok(await cdp.eval("return !!document.querySelector('#deviceSheet.show [data-pane=versions].show');"));
     assert.equal(await text('dWanctlVersion'),wanctl,device);
     assert.equal(await text('dOpenCUVersion'),opencu,device);
     assert.equal(await cdp.eval(`return getComputedStyle(document.querySelector('#dOpenCURow')).display !== 'none';`), !!opencu, device);
@@ -115,7 +117,7 @@ try {
     if (device==='slate') {
      shot = await cdp.send('Page.captureScreenshot',{format:'png'});
      writeFileSync(join(OUT,`shared-${lang}-${width}.png`),Buffer.from(shot.data,'base64'));
-     await cdp.eval(`document.querySelector('#lang').click();`);
+     await cdp.eval("document.querySelector('#dsClose').click();document.querySelector('#lang').click();document.querySelector('#dInfo').click();");
      assert.equal(await text('dWanctlVersion'),'v0.29.0 · '+(lang==='en'?'可升级到 v0.30.0':'update available: v0.30.0'));
     }
     checks++;

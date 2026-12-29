@@ -88,13 +88,15 @@ const READ = `
   const gear = document.querySelector('#dGear');
   const mode = document.querySelector('#dMode');
   const shown = document.querySelector('.view.show');
+  const settings = document.querySelector('#deviceSheet.show [data-pane=settings].show');
+  const primary = document.querySelector('#dActions .primary');
   return {
-    view: shown ? shown.dataset.view : null,
+    view: vis(settings) ? 'devsettings' : shown?.dataset.view,
     hash: location.hash,
     gearDisplay: getComputedStyle(gear).display,
     gearWidth: Math.round(gear.getBoundingClientRect().width),
     modeDisabled: !!mode.disabled,
-    banner: !document.querySelector('#dShared').hidden,
+    banner: vis(document.querySelector('#dShared')),
     bannerText: (document.querySelector('#dShared').textContent || '').trim(),
     fingerprint: (document.querySelector('#dFp').textContent || '').trim(),
     deviceName: (document.querySelector('#dName').textContent || '').trim(),
@@ -105,11 +107,15 @@ const READ = `
     // 属主的东西：通知卡、解绑。拿到管理权也够不着。
     notifyCard: vis(document.querySelector('#dsNotify')),
     removeButton: vis(document.querySelector('#dsRemove')),
+    packageLink: vis(document.querySelector('#dPackages')),
+    installControls: ['#dUpgrade','#dOpenCUInstall'].some(s=>!document.querySelector(s).hidden),
+    ownerRequests: window.previewRequests.filter(r=>['/api/devices/notify','/api/devices/install'].includes(r.path) && [${JSON.stringify(SHARED)},${JSON.stringify(MANAGED)}].includes(r.device)),
+    useOnlyConsole: window.previewRequests.some(r=>r.path==='/api/devices/console' && r.device===${JSON.stringify(SHARED)}),
     // 三个页签。活动跟着共享走，另外两个跟着 manage 走。
     tabAsks: vis(document.querySelector('.tab[data-tab="asks"]')),
     tabTrust: vis(document.querySelector('.tab[data-tab="trust"]')),
     tabLog: vis(document.querySelector('.tab[data-tab="log"]')),
-    tabOn: (document.querySelector('.tab.on') || {}).dataset ? document.querySelector('.tab.on').dataset.tab : null,
+    tabOn: primary?.dataset.tab,
     logRows: document.querySelectorAll('#devlog tr').length,
     logEmpty: !!document.querySelector('#devlog .tempty'),
   };`;
@@ -120,6 +126,8 @@ const note = (where, msg) => { fails.push(`${where}: ${msg}`); };
 
 /* 共享但没给管理权：今天这一屏一个字都不该变。 */
 function checkReadOnly(where, r) {
+  if (r.useOnlyConsole) note(where, 'Use-only share requested a management console');
+  if (!r.bannerText.includes(OWNER) || !r.bannerText.includes('Use access')) note(where, 'Use access or owner missing');
   if (r.gearDisplay !== 'none') note(where, `齿轮可见（display:${r.gearDisplay}，宽 ${r.gearWidth}px），共享设备不该有设备设置入口`);
   if (!r.modeDisabled) note(where, '模式胶囊可交互，而这份授权没给管理权');
   if (!r.banner) note(where, '横幅没出现，看不出这是谁的机器');
@@ -136,6 +144,7 @@ function checkReadOnly(where, r) {
 
 /* 共享而且给了管理权：控制面整屏都在，属主的东西一样都不在。 */
 function checkManaged(where, r) {
+  if (!r.bannerText.includes('Management access')) note(where, 'Management access missing');
   if (r.gearDisplay !== 'none') note(where, `齿轮可见（display:${r.gearDisplay}），齿轮后面整页都是属主的东西，manage 够不着`);
   if (r.modeDisabled) note(where, '模式胶囊是死的，而这份授权给了管理权');
   if (!r.banner) note(where, '横幅没出现 —— 这一屏和自己的设备长得一样，不说就不知道在管谁的机器');
@@ -149,6 +158,7 @@ function checkManaged(where, r) {
 
 /* 两种共享设备都适用：属主的东西一律不出现。 */
 function checkOwnerOnlyHidden(where, r) {
+  if (r.packageLink || r.installControls || r.ownerRequests.length) note(where, 'Owner-only installation, settings or requests leaked to a share');
   if (r.notifyCard) note(where, '通知卡可见 —— 那是设备主人的联系方式，不是这台机器的状态');
   if (r.removeButton) note(where, '「解除设备」可见，解绑只归设备主人');
 }
@@ -162,14 +172,14 @@ for (const w of [1200, 390]) {
   for (let i = 0; i < TRIALS; i++) {
     await cdp.send('Page.navigate', { url: 'about:blank' });
     await sleep(100);
-    await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&slow=${SLOW}&_d=${w}-${i}#device/${encodeURIComponent(SHARED)}` });
+    await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&avatar=off&slow=${SLOW}&_d=${w}-${i}#device/${encodeURIComponent(SHARED)}` });
     await sleep(1600 + Number(SLOW));
     checkReadOnly(`${w}px 直接打开 #${i}`, await cdp.eval(READ));
   }
 
   // B. 先进一台自己的设备的设置屏，把那一屏灌满别人的数据，再走到共享设备，
   //    然后请求它的设置地址 —— 「点齿轮跳到另一台设备的设置」就是这条路。
-  await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&slow=${SLOW}&_o=${w}&view=device/${encodeURIComponent(OWNED)}/settings` });
+  await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&avatar=off&slow=${SLOW}&_o=${w}&view=device/${encodeURIComponent(OWNED)}/settings` });
   await sleep(2000 + Number(SLOW));
   const owned = await cdp.eval(READ);
   if (owned.view !== 'devsettings') note(`${w}px 自有设备`, `设置屏没打开（view=${owned.view}），这一步是工装自己的前提`);
@@ -181,7 +191,7 @@ for (const w of [1200, 390]) {
   await cdp.eval(`location.hash = '#device/${SHARED}/settings'; return 1`);
   await sleep(1200);
   const after = await cdp.eval(READ);
-  if (after.view === 'devsettings') {
+  if (after.view === 'devsettings' || after.hash !== '#device/' + SHARED) {
     note(`${w}px 共享设备的设置地址`, '给出了设备设置屏；共享设备没有这一屏，它上面留着的是上一台设备的名字与别名');
   }
 }
@@ -194,13 +204,13 @@ for (const w of [1200, 390]) {
   for (let i = 0; i < TRIALS; i++) {
     await cdp.send('Page.navigate', { url: 'about:blank' });
     await sleep(100);
-    await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&slow=${SLOW}&_m=${w}-${i}#device/${encodeURIComponent(MANAGED)}` });
+    await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&avatar=off&slow=${SLOW}&_m=${w}-${i}#device/${encodeURIComponent(MANAGED)}` });
     await sleep(1600 + Number(SLOW));
     checkManaged(`${w}px 能管的共享设备，直接打开 #${i}`, await cdp.eval(READ));
   }
 
   // 从只读那台切到能管那台：同一份 DOM 换一台设备，门禁要跟着换。
-  await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&slow=${SLOW}&_s2=${w}&view=device/${encodeURIComponent(SHARED)}` });
+  await cdp.send('Page.navigate', { url: `${BASE}/?lang=en&avatar=off&slow=${SLOW}&_s2=${w}&view=device/${encodeURIComponent(SHARED)}` });
   await sleep(1800 + Number(SLOW));
   checkReadOnly(`${w}px 只读那台（切换前）`, await cdp.eval(READ));
   await cdp.eval(`location.hash = '#device/${MANAGED}'; return 1`);
@@ -209,9 +219,30 @@ for (const w of [1200, 390]) {
   await cdp.eval(`location.hash = '#device/${SHARED}'; return 1`);
   await sleep(1400);
   checkReadOnly(`${w}px 又切回只读那台`, await cdp.eval(READ));
+  // Exercise the actual sheets too, rather than accepting populated hidden DOM.
+  for (const [device, tab] of [[SHARED, 'log'], [MANAGED, 'asks'], [MANAGED, 'trust']]) {
+    await cdp.eval(`location.hash='#device/${device}';`);
+    await sleep(500);
+    const shown = await cdp.eval(`
+      document.querySelector('#dActions [data-tab=${tab}]').click();
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const visible=s=>!!document.querySelector(s)?.getClientRects().length;
+      const inside=visible('#deviceSheet.show [data-pane=${tab}].show') && visible('#dFp');
+      const content=visible('${tab === 'log' ? '#devlog tr td:not(.tempty)' : tab === 'asks' ? '#dAsks [data-pv=y]' : '#rules .act'}');
+      const mode=visible('#dMode');
+      document.querySelector('#dsClose').click();
+      return inside && content && mode===${tab !== 'log'};
+    `);
+    if (!shown) note(w + 'px ' + device, 'Missing content or wrong mode gate in ' + tab + ' sheet');
+  }
+  await cdp.eval(`location.hash='#device/${MANAGED}/settings';`);
+  await sleep(500);
+  const managedSettings = await cdp.eval(READ);
+  if (managedSettings.view === 'devsettings' || managedSettings.hash !== '#device/' + MANAGED) note(w + 'px', 'Management share entered owner settings');
+  checkOwnerOnlyHidden(w + 'px managed settings', managedSettings);
 }
 
-const runs = (TRIALS + 2) * 2 + (TRIALS + 3) * 2;
+const runs = (TRIALS + 2) * 2 + (TRIALS + 3 + 4) * 2;
 if (fails.length) {
   console.log(`共享设备门禁：${runs} 次检查，${fails.length} 条不合格\n`);
   for (const f of fails) console.log('  ' + f);

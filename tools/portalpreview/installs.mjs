@@ -15,7 +15,7 @@ const PORT = Number(arg('--port', '9826'));
 const dir = join(tmpdir(), 'wanctl-version-chrome-' + PORT);
 mkdirSync(OUT, {recursive:true});
 const chrome = spawn(arg('--chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
- [`--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`,
+ ['--headless=new', `--remote-debugging-port=${PORT}`, `--user-data-dir=${dir}`,
  '--no-first-run', '--no-default-browser-check', '--disable-extensions',
  '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows',
  '--disable-renderer-backgrounding', '--disable-background-timer-throttling', 'about:blank'], {stdio:'ignore'});
@@ -62,6 +62,7 @@ cdp.ws.addEventListener('message', event => {
 });
 const device='DESKTOP-RQFV0SH-workstation-long';
 const cases=[['behind','install-behind',device],['installed','noask',device],['not-installed','install-empty',device],['beta','install-behind',device],['downloading','install-downloading',device],['installing','install-installing',device],['done','install-done',device],['opencu-done','install-opencu-done',device],['failure','install-failed',device],['missing','install-missing',device],['unreachable','install-unreachable',device],['old-agent','install-old',device],['shared','noask','slate'],['shared-manage','noask','quarry'],['offline','install-offline',device]];
+cases.push(['android','android-opencu','bench-02'],['refused','install-refused',device]);
 const results=[];
 async function until(expr){for(let i=0;i<120;i++){if(await cdp.eval('return '+expr+';'))return;await sleep(50);}throw Error('not ready: '+expr);}
 async function click(selector){
@@ -79,6 +80,10 @@ try{
    await cdp.send('Page.navigate',{url:`${BASE}/?lang=${lang}&avatar=off&scene=${scene}&slow=100&now=1792555200000#device/${target}`});
    await until("document.querySelectorAll('#grid .dev').length===8 && document.querySelector('#dFp').textContent!==''");
    const shared=name.startsWith('shared');
+   assert.equal(await cdp.eval("return document.querySelector('#dPackages').hidden;"),shared,'package link is owner only');
+   await click(shared?'#dInfo':'#dPackages');
+   await until("!!document.querySelector('#deviceSheet.show [data-pane=versions].show')");
+   await cdp.eval("await Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>{})));");
    if(!shared)await until("!document.querySelector('#dUpgrade').hidden");
    if(['downloading','installing','done','opencu-done','failure','missing','unreachable','old-agent'].includes(name))await until("!document.querySelector('#dInstallProgress').hidden");
    if(name==='not-installed')await until("document.querySelector('#dOpenCUVersion').textContent==='"+(lang==='en'?'not installed':'未安装')+"'");
@@ -92,11 +97,16 @@ try{
    }
    if(name==='installed'){
     await click('#dUpgrade');assert.equal(await cdp.eval("return document.querySelector('#formF input').value;"),'');
+    await cdp.eval("await Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>{})));");
     await click('#formNo');
    }
    const metrics=await cdp.eval(`const shown=e=>e.getBoundingClientRect().height>0&&getComputedStyle(e).display!=='none';const buttons=['#dUpgrade','#dOpenCUInstall'].map(s=>document.querySelector(s));return {width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:buttons.map(e=>({shown:shown(e),disabled:e.disabled,w:e.getBoundingClientRect().width,h:e.getBoundingClientRect().height})),progress:document.querySelector('#dInstallProgress').textContent,clipped:[...document.querySelectorAll('.device-versions dd,.install-status')].filter(shown).some(e=>e.scrollWidth>e.clientWidth+1)};`);
    assert.equal(metrics.width,width);assert.ok(metrics.scroll<=width,JSON.stringify(metrics));assert.equal(metrics.clipped,false);
-   assert.equal(metrics.buttons[0].shown,!shared);assert.equal(metrics.buttons[1].shown,!shared);
+   assert.equal(metrics.buttons[0].shown,!shared);
+   // An OpenCU version alone cannot distinguish Android from Windows.
+   assert.equal(metrics.buttons[1].shown,!shared && name!=='offline' && name!=='android');
+   if(name==='android')assert.equal(await cdp.eval("return document.querySelector('#dOpenCUVersion').textContent;"),'2.3.4');
+   if(['downloading','installing'].includes(name))assert.ok(metrics.buttons.every(b=>b.disabled));
    if(width<500)for(const b of metrics.buttons.filter(b=>b.shown)){assert.ok(b.w>=40&&b.h>=40,JSON.stringify(b));}
    if(name==='offline')assert.ok(metrics.buttons.every(b=>b.disabled));
    if(['failure','missing','unreachable','old-agent'].includes(name)) assert.ok(metrics.progress.includes(lang==='zh'?'失败：':'Failed: '),metrics.progress);
@@ -106,14 +116,35 @@ try{
    if(name==='unreachable') assert.equal(metrics.progress,lang==='zh'?'wanctl · 失败：设备连不上 github.com':'wanctl · Failed: the device could not reach github.com');
    const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
    writeFileSync(join(OUT,`${name}-${lang}-${width}x${height}.png`),Buffer.from(shot.data,'base64'));
+   // Check the POST result before a later GET can repair a missing stage.
+   if(['beta','not-installed','refused'].includes(name)){
+    await cdp.eval(`
+      const original=window.fetch;
+      window.fetch=async(u,o)=>{
+       const r=await original(u,o);
+       if(o?.method==='POST' && u.startsWith('/api/devices/install?')){
+        window.installResponse=await r.clone().json();
+       }
+       return r;
+      };
+    `);
+    await click(name==='beta'?'#formYes':'#dOpenCUInstall');
+    await until("!!window.installResponse");
+    const post=await cdp.eval(`
+      const msg=document.querySelector('#dInstallProgress');
+      return {hidden:msg.hidden,text:msg.textContent,stage:window.installResponse.stage,
+       disabled:['#dUpgrade','#dOpenCUInstall'].map(s=>document.querySelector(s).disabled)};
+    `);
+    assert.equal(post.hidden,false);
+    assert.equal(post.stage,name==='refused'?'failed':'downloading');
+    assert.ok(post.text.includes(name==='refused'?(lang==='zh'?'失败':'Failed'):(lang==='zh'?'正在下载':'Downloading')),post.text);
+    assert.deepEqual(post.disabled,[name!=='refused',name!=='refused']);
+   }
    if(name==='beta'){
-    await click('#formYes');await until("document.querySelector('#dInstallProgress').textContent.includes('wanctl')");
     const result=await cdp.eval("return await (await fetch('/api/devices/install?device="+device+"')).json();");
     assert.equal(result.package,'wanctl');assert.equal(result.version,'v0.31.0-beta.1');
    }
    if(name==='not-installed'){
-    await click('#dOpenCUInstall');
-    await until("document.querySelector('#dInstallProgress').textContent.startsWith('OpenCU · ')");
     const result=await cdp.eval("return await (await fetch('/api/devices/install?device="+device+"')).json();");
     assert.equal(result.package,'opencu');assert.equal(result.version,'latest');
    }
