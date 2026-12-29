@@ -125,13 +125,22 @@ func (l Local) openConnected(ctx context.Context, s Start, c connection, scope s
 	if err := c.SetDeadline(time.Now().Add(d)); err != nil {
 		return fail(err)
 	}
+	b, err := json.Marshal(startFrame{"start", s})
+	if err != nil {
+		return fail(ErrProtocol)
+	}
+	if len(b) > protocol.MaxControl {
+		// A large script can use the original CLI path. No start was written.
+		fail(ErrUnavailable)
+		return l.fallback(ctx, s, ErrUnavailable)
+	}
 	// A partial write may already have committed a request. No retries or
 	// fallbacks below this boundary, including loss of accepted.
-	if err := writeJSON(c, startFrame{"start", s}); err != nil {
+	if err := protocol.WriteBoundedFrame(c, protocol.FrameJSON, b); err != nil {
 		return fail(ErrOutcomeUnknown)
 	}
 	var ack control
-	if readJSON(c, &ack) != nil || ack.ID != s.ID || len(ack.Result) != 0 {
+	if readJSON(c, &ack) != nil || ack.ID != s.ID || ack.Detail != "" || len(ack.Result) != 0 {
 		return fail(ErrOutcomeUnknown)
 	}
 	if ack.Kind == "error" && ack.Code != "" {
@@ -145,6 +154,8 @@ func (l Local) openConnected(ctx context.Context, s Start, c connection, scope s
 
 func remoteError(code string) error {
 	switch code {
+	case "outcome_unknown":
+		return ErrOutcomeUnknown
 	case "stale_epoch":
 		return ErrStale
 	case "invalid_clientd_request":
@@ -242,9 +253,13 @@ func (r *remoteCall) Recv() (Event, error) {
 		}
 		r.terminal = true
 		switch {
-		case m.Kind == "result" && m.Code == "" && json.Valid(m.Result):
+		case m.Kind == "result" && m.Code == "" && m.Detail == "" && json.Valid(m.Result):
 			e.Kind, e.Data = "result", m.Result
-		case m.Kind == "error" && m.Code != "" && len(m.Result) == 0:
+		case m.Kind == "error" && m.Code == "device_error" && m.Detail != "" && len(m.Result) == 0:
+			e.Kind, e.Data = "error", []byte(m.Detail)
+		case m.Kind == "error" && m.Code == ErrOutcomeUnknown.Error():
+			return Event{}, ErrOutcomeUnknown
+		case m.Kind == "error" && m.Code != "" && m.Detail == "" && len(m.Result) == 0:
 			e.Kind, e.Data = "error", []byte(remoteError(m.Code).Error())
 		default:
 			return Event{}, ErrOutcomeUnknown

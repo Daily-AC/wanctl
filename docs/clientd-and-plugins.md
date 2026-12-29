@@ -17,9 +17,11 @@ before distribution.
 `wanctl clientd` serves the current profile in the foreground. Use
 `wanctl clientd ping` to exercise local startup and authentication without
 contacting a device. An automatically started daemon exits after two idle
-minutes. Set `WANCTL_CLIENTD=1` to opt in for `wanctl status --target`.
-Other CLI verbs, local and hosted MCP, and the device agent keep their
-existing connection paths.
+minutes. Set `WANCTL_CLIENTD=1` or `wanctl config set clientd=on` to opt in
+for `wanctl status --target` and ordinary `wanctl exec`. Use
+`WANCTL_CLIENTD=0` to override the profile for one invocation. Workspace
+commands, tunnels, local and hosted MCP, and the device agent keep their
+own connection paths.
 
 The endpoint binds the OS login, canonical configuration directory and
 profile. The daemon pins its profile at startup. Unix uses a private directory,
@@ -29,6 +31,9 @@ and executable checks. Each launch publishes a fresh private key file. The
 daemon has no TCP listener. Software already running as the same user can
 access that user's state. Protect the entire login accordingly.
 
+Local protocol v2 adds typed exec arguments, separate stdout and stderr
+frames and a terminal exit code. The CLI reads scripts locally before
+submission. Oversized commands take the direct path before writing `start`.
 Each connection carries one call. Frames use a type byte, big-endian 32-bit
 payload length and payload. JSON is limited to 64 KiB, binary chunks to
 256 KiB. Both sides authenticate with separate HMAC-SHA256 proofs covering

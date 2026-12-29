@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	version          = 1
+	// A v1 daemon has no exec handler. Detect it before sending start.
+	version          = 2
 	maxBudget        = 5 * time.Minute
 	handshakeTimeout = 3 * time.Second
 )
@@ -39,14 +40,21 @@ type Start struct {
 func (s Start) valid() bool {
 	if s.ID == "" || len(s.ID) > 128 || strings.IndexFunc(s.ID, unicode.IsControl) >= 0 ||
 		s.BudgetMS == 0 || time.Duration(s.BudgetMS)*time.Millisecond > maxBudget ||
-		len(s.Args) > 0 && protocol.DecodeStrict(s.Args, &struct{}{}) != nil {
+		len(s.Target) > 512 || strings.TrimSpace(s.Target) != s.Target || strings.IndexFunc(s.Target, unicode.IsControl) >= 0 {
+		return false
+	}
+	if s.Op == "exec" {
+		_, err := s.execRequest()
+		return err == nil
+	}
+	if len(s.Args) > 0 && protocol.DecodeStrict(s.Args, &struct{}{}) != nil {
 		return false
 	}
 	switch s.Op {
 	case "ping", "invalidate":
 		return s.Target == ""
 	case "status":
-		return s.Target != "" && len(s.Target) <= 512 && strings.TrimSpace(s.Target) == s.Target && strings.IndexFunc(s.Target, unicode.IsControl) < 0
+		return s.Target != ""
 	}
 	return false
 }
@@ -60,6 +68,7 @@ type control struct {
 	Kind   string          `json:"kind"`
 	ID     string          `json:"id"`
 	Code   string          `json:"code,omitempty"`
+	Detail string          `json:"detail,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
 }
 
@@ -140,7 +149,7 @@ func clientHello(c connection, scope string, loadSecret func() ([]byte, error)) 
 		return ErrUnavailable
 	}
 	var ack control
-	if readJSON(c, &ack) != nil || ack.Kind != "ready" || ack.ID != "" || ack.Code != "" || len(ack.Result) != 0 {
+	if readJSON(c, &ack) != nil || ack.Kind != "ready" || ack.ID != "" || ack.Code != "" || ack.Detail != "" || len(ack.Result) != 0 {
 		return ErrAuth
 	}
 	return nil

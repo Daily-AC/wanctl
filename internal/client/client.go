@@ -83,6 +83,7 @@ type Client struct {
 	httpc              *http.Client // relay HTTP client
 	workspaceLink      *WorkspaceLink
 	pool               *SessionPool
+	singleAttempt      bool
 	version            string
 	recordLocalMetrics bool
 	metricsStore       *eventlog.MetricsStore
@@ -1003,54 +1004,21 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		}
 		rpcStart := time.Now()
 		lease.armCancel(ctx)
-		if err := protocol.WriteMessage(lease.conn, req); err != nil {
-			proxyUsed := lease.proxyUsed(c)
-			lease.release(false)
-			if lease.reused {
-				stage, code := classifySessionError(metrics.ErrStageRPC, err)
-				c.RecordSession(metrics.SessionEvent{
-					Path:        lease.effectivePath(c),
-					ProxyUsed:   proxyUsed,
-					PoolHit:     true,
-					FirstByteMS: time.Since(rpcStart).Milliseconds(),
-					ErrStage:    stage,
-					ErrCode:     code,
-				})
-			}
-			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
-				c.onStaleRetry(err)
-				continue
-			}
-			return protocol.Message{}, err
+		var reply protocol.Message
+		if err = protocol.WriteMessage(lease.conn, req); err == nil {
+			reply, err = protocol.ReadMessage(lease.conn)
 		}
-		reply, err := protocol.ReadMessage(lease.conn)
+		c.recordLeaseSession(lease, rpcStart, err)
 		if err != nil {
-			proxyUsed := lease.proxyUsed(c)
 			lease.release(false)
-			if lease.reused {
-				stage, code := classifySessionError(metrics.ErrStageRPC, err)
-				c.RecordSession(metrics.SessionEvent{
-					Path:        lease.effectivePath(c),
-					ProxyUsed:   proxyUsed,
-					PoolHit:     true,
-					FirstByteMS: time.Since(rpcStart).Milliseconds(),
-					ErrStage:    stage,
-					ErrCode:     code,
-				})
+			if c.singleAttempt {
+				return protocol.Message{}, ErrOutcomeUnknown
 			}
 			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
 				c.onStaleRetry(err)
 				continue
 			}
 			return protocol.Message{}, err
-		}
-		if lease.reused {
-			c.RecordSession(metrics.SessionEvent{
-				Path:        lease.effectivePath(c),
-				ProxyUsed:   lease.proxyUsed(c),
-				PoolHit:     true,
-				FirstByteMS: time.Since(rpcStart).Milliseconds(),
-			})
 		}
 		lease.release(reply.Kind != protocol.KindReject && reply.Kind != protocol.KindError)
 		return reply, nil
@@ -1239,9 +1207,19 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 			return failed, err
 		}
 		rpcStart := time.Now()
-		if err := protocol.WriteMessage(lease.conn, msg); err != nil {
+		// The IPC caller may disconnect while a stale carrier is blocked
+		// writing the initial request, before the normal cancel path exists.
+		stopWrite := watchNetConnCancel(ctx, lease.tlsConn.NetConn())
+		err = protocol.WriteMessage(lease.conn, msg)
+		if stopWrite() {
+			err = ctx.Err()
+		}
+		if err != nil {
 			lease.release(false)
 			c.recordLeaseSession(lease, rpcStart, err)
+			if c.singleAttempt {
+				return failed, ErrOutcomeUnknown
+			}
 			if lease.reused && attempt == 0 && ctx.Err() == nil && isWriteUndelivered(err) {
 				c.onStaleRetry(err)
 				continue
@@ -1250,8 +1228,8 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 		}
 		cancelDone := make(chan struct{})
 		stopCancel := context.AfterFunc(ctx, func() {
-			_ = protocol.WriteMessage(lease.conn, protocol.Message{Kind: protocol.KindCancel})
 			time.AfterFunc(cancelGrace, func() { closeTLSConn(lease.tlsConn) })
+			_ = protocol.WriteMessage(lease.conn, protocol.Message{Kind: protocol.KindCancel})
 			close(cancelDone)
 		})
 		out, err := execOver(ctx, lease.conn, req, stdout, stderr)
@@ -1270,6 +1248,12 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 			recErr = closeErr
 		}
 		c.recordLeaseSession(lease, rpcStart, recErr)
+		if c.singleAttempt {
+			if out.Code == -1 && isRetryableStaleErr(err) {
+				return failed, ErrOutcomeUnknown
+			}
+			return out, err
+		}
 		if lease.reused && attempt == 0 && !cancelled && ctx.Err() == nil && (isHTTPUpRefused(err) || isHTTPUpRefused(closeErr)) {
 			c.onStaleRetry(err, closeErr)
 			continue
@@ -1291,9 +1275,13 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 		}
 		switch ft {
 		case protocol.FrameStdout:
-			stdout.Write(payload)
+			if _, err := stdout.Write(payload); err != nil {
+				return failed, err
+			}
 		case protocol.FrameStderr:
-			stderr.Write(payload)
+			if _, err := stderr.Write(payload); err != nil {
+				return failed, err
+			}
 		case protocol.FrameJSON:
 			m, perr := protocol.DecodeMessage(payload)
 			if perr != nil {
@@ -1309,7 +1297,7 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return lost, ctxErr
 				}
-				return lost, fmt.Errorf("remote error: %s", m.Reason)
+				return lost, &remoteProtocolError{msg: "remote error: " + m.Reason}
 			case protocol.KindReject:
 				return failed, rejectError(m)
 			}

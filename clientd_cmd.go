@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 
 	"wanctl/internal/client"
 	"wanctl/internal/clientd"
+	"wanctl/internal/config"
 )
 
 func cmdClientd(ctx context.Context, args []string) error {
@@ -41,7 +43,7 @@ func cmdClientd(ctx context.Context, args []string) error {
 }
 
 func controllerStatus(ctx context.Context, c *client.Client, target string) (client.AgentStatus, error) {
-	if os.Getenv("WANCTL_CLIENTD") == "1" {
+	if config.ClientdEnabled() {
 		var status client.AgentStatus
 		err := clientdResult(ctx, clientd.Start{Op: "status", Target: target}, &status)
 		if !errors.Is(err, clientd.ErrUnavailable) {
@@ -49,6 +51,16 @@ func controllerStatus(ctx context.Context, c *client.Client, target string) (cli
 		}
 	}
 	return c.Status(ctx, target)
+}
+
+func controllerExec(ctx context.Context, c *client.Client, req client.ExecRequest, stdout, stderr io.Writer) (int, error) {
+	if config.ClientdEnabled() {
+		code, err := (clientd.Local{AutoStart: true}).ExecTo(ctx, req, stdout, stderr)
+		if !errors.Is(err, clientd.ErrUnavailable) {
+			return code, err
+		}
+	}
+	return c.ExecTo(ctx, req, stdout, stderr)
 }
 
 func clientdResult(ctx context.Context, s clientd.Start, out any) error {

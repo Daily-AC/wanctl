@@ -539,7 +539,7 @@ func cmdExec(ctx context.Context, args []string) error {
 		}
 		os.Exit(code)
 	}
-	code, err := c.ExecTo(ctx, client.ExecRequest{
+	code, err := controllerExec(ctx, c, client.ExecRequest{
 		Target: *target, Command: command, OneShot: *oneShot, Cwd: *cwd,
 		Elevate: *elevateFlag, Via: *via,
 	}, stdout, stderr)

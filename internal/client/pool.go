@@ -190,6 +190,15 @@ func NewSessionPoolWith(opts PoolOptions) *SessionPool {
 // Pass nil to disable pooling on c.
 func (c *Client) UseSessionPool(pool *SessionPool) { c.pool = pool }
 
+var ErrOutcomeUnknown = errors.New("outcome_unknown")
+
+// UseSingleAttemptPool is for a controller that has already accepted a local
+// request. Even a stale pooled carrier must not cause another submission.
+func (c *Client) UseSingleAttemptPool(pool *SessionPool) {
+	c.pool = pool
+	c.singleAttempt = true
+}
+
 func (p *SessionPool) now() time.Time {
 	if p.clock != nil {
 		return p.clock()
