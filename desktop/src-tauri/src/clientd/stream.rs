@@ -313,12 +313,27 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
         loop {
             let (kind, data) = read_frame(&mut reader).await?;
             if kind == JSON {
-                let result: super::Control<super::Ping> =
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Finished {
+                    ok: bool,
+                }
+                let result: super::Control<Finished> =
                     serde_json::from_slice(&data).map_err(|_| Error::Invalid)?;
-                if result.id != id
-                    || result.kind != "result"
+                if !buf.is_empty() || result.id != id {
+                    return Err(Error::Closed);
+                }
+                if result.kind == "error" && result.result.is_none() {
+                    return Err(match result.code.as_str() {
+                        "outcome_unknown" => Error::OutcomeUnknown,
+                        "denied" => Error::Untrusted,
+                        "stale_epoch" => Error::Stale,
+                        _ => Error::Closed,
+                    });
+                }
+                if result.kind != "result"
                     || !result.code.is_empty()
-                    || !result.result.is_some_and(|r| r.ok && r.gallery.is_none())
+                    || !result.result.is_some_and(|r| r.ok)
                 {
                     return Err(Error::Closed);
                 }

@@ -1,4 +1,4 @@
-//! Controller wire v2. No generic RPC, paths, keys, environment overrides or
+//! Controller wire v3. No generic RPC, paths, keys, environment overrides or
 //! arbitrary endpoint selection are exposed to the WebView.
 #[cfg(unix)]
 #[path = "clientd/unix.rs"]
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 pub use stream::{Intent, Sessions, Signal};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const JSON: u8 = 1;
 const DATA: u8 = 5;
 const MAX_CONTROL: usize = 64 << 10;
@@ -68,6 +68,10 @@ pub struct Device {
 pub struct Gallery {
     #[serde(skip)]
     pub binding: Binding,
+    #[serde(default, skip_serializing)]
+    scope: Option<String>,
+    #[serde(default, skip_serializing)]
+    config_epoch: Option<u64>,
     pub pending_approvals: Option<u32>,
     pub active_tunnels: Option<u32>,
     #[serde(default)]
@@ -182,7 +186,7 @@ fn valid_target(id: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct Ping {
     ok: bool,
-    // Optional, additive v2 result. An older daemon can authenticate but
+    // Optional, additive v3 result. An older daemon can authenticate but
     // doesn't have gallery counts. Do not invent zeros or device records.
     gallery: Option<Gallery>,
 }
@@ -463,10 +467,29 @@ pub async fn snapshot() -> Result<Gallery> {
     if !ping.ok {
         return Err(Error::Offline);
     }
-    let mut gallery = ping.gallery.unwrap_or_default().validate()?;
+    checked_gallery(ping.gallery, binding)
+}
+
+fn checked_gallery(value: Option<Gallery>, binding: Binding) -> Result<Gallery> {
+    let mut gallery = match value {
+        None => Gallery::default(),
+        Some(mut g) => {
+            // A daemon with no gallery is usable for status, but a device
+            // list must attest to the authenticated scope and local pin set.
+            if g.scope.take().as_deref() != Some(binding.scope.as_str())
+                || g.config_epoch.take() != Some(binding.epoch)
+            {
+                return Err(Error::Stale);
+            }
+            g.validate()?
+        }
+    };
     gallery.binding = binding;
     Ok(gallery)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod acceptance;

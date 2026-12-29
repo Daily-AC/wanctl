@@ -341,3 +341,91 @@ async fn unix_endpoint_and_live_clientd_if_configured() {
     fs::remove_dir_all(dir).unwrap();
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn gallery_must_match_both_local_preconditions() {
+    let live = device_snapshot("fixture", 42);
+    let mut wire = live.clone();
+    for (scope, epoch) in [
+        (None, None),
+        (Some("fixture"), Some(43)),
+        (Some("foreign"), Some(42)),
+        (Some("fixture"), None),
+    ] {
+        wire.scope = scope.map(str::to_owned);
+        wire.config_epoch = epoch;
+        assert_eq!(
+            checked_gallery(Some(wire.clone()), live.binding.clone()).err(),
+            Some(Error::Stale)
+        );
+    }
+    wire.scope = Some("fixture".to_owned());
+    wire.config_epoch = Some(42);
+    let gallery = checked_gallery(Some(wire), live.binding.clone()).unwrap();
+    let output = serde_json::to_value(gallery).unwrap();
+    assert!(output.get("config_epoch").is_none() && output.get("scope").is_none());
+    let unavailable = checked_gallery(None, live.binding).unwrap();
+    assert!(unavailable.devices.is_empty() && unavailable.active_tunnels.is_none());
+}
+
+// Run the real Go daemon and a second copy of this test executable in
+// isolated environments. Never mutate global environment variables while
+// Rust tests are running in parallel, or use a developer's existing socket.
+#[cfg(unix)]
+#[test]
+fn real_daemon_ping_and_unknown_gallery() {
+    use std::{
+        fs,
+        path::Path,
+        process::{Command, Stdio},
+        thread::sleep,
+        time::Instant,
+    };
+    let dir = std::env::temp_dir().join(request_id().unwrap());
+    fs::create_dir(&dir).unwrap();
+    let profile = profile::Profile::resolve(&dir, "default").unwrap();
+    let endpoint = platform::Endpoint::locate(&profile).unwrap();
+    assert!(!endpoint.test_dir().exists());
+    let binary = dir.join("wanctl");
+    assert!(Command::new("go")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["build", "-o"])
+        .arg(&binary)
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+    let isolated = |cmd: &mut Command| {
+        cmd.env_clear()
+            .env("HOME", &dir)
+            .env("WANCTL_CONFIG_DIR", &dir)
+            .env("WANCTL_PROFILE", "default")
+            .env("WANCTL_TELEMETRY", "off")
+            .env("WANCTL_RELAY", "ws://127.0.0.1:1")
+            .stdin(Stdio::null());
+    };
+    let mut cmd = Command::new(binary);
+    isolated(&mut cmd);
+    let mut daemon = cmd.arg("clientd").spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && !endpoint.test_dir().join("secret").exists() {
+        sleep(Duration::from_millis(20));
+    }
+    let mut probe = Command::new(std::env::current_exe().unwrap());
+    isolated(&mut probe);
+    let result = probe
+        .env("WANCTL_DESKTOP_TEST_DIR", &dir)
+        .args([
+            "--exact",
+            "clientd::tests::unix_endpoint_and_live_clientd_if_configured",
+        ])
+        .status();
+    let _ = daemon.kill();
+    daemon.wait().unwrap();
+    let created_identity = dir.join("cert.pem").exists();
+    if endpoint.test_dir().exists() {
+        fs::remove_dir_all(endpoint.test_dir()).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(result.unwrap().success() && !created_identity);
+}

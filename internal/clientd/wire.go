@@ -44,6 +44,10 @@ func (s Start) valid() bool {
 		len(s.Target) > 512 || strings.TrimSpace(s.Target) != s.Target || strings.IndexFunc(s.Target, unicode.IsControl) >= 0 {
 		return false
 	}
+	if s.Op == "remote-desktop" {
+		_, err := s.desktopRequest()
+		return err == nil
+	}
 	if s.Op == "exec" {
 		_, err := s.execRequest()
 		return err == nil
