@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -123,4 +124,18 @@ func (s *Service) Busy() bool {
 	}
 	s.busy.Unlock()
 	return false
+}
+
+// Quiesce invalidates both kinds of observation before crossing a writer
+// boundary. An operation still holding the native device lock fails closed.
+func (s *Service) Quiesce(ctx context.Context) error {
+	if !s.busy.TryLock() {
+		return errors.New("desktop busy during control transfer")
+	}
+	defer s.busy.Unlock()
+	s.Store.mu.Lock()
+	clear(s.Store.peers)
+	s.Store.mu.Unlock()
+	s.CloseIdleOpenCU()
+	return ctx.Err()
 }

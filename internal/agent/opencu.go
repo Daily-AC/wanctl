@@ -7,6 +7,7 @@ import (
 
 	"wanctl/internal/desktop"
 	"wanctl/internal/eventlog"
+	"wanctl/internal/pluginhost"
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
 )
@@ -15,6 +16,13 @@ func (a *Agent) doOpenCU(conn io.ReadWriter, fp, peer string, m protocol.Message
 	ctx, cancel := context.WithCancel(a.shutdown())
 	defer cancel()
 	pending := watchDesktopPeer(conn, cancel)
+	action, release, err := a.beginDesktopAction(ctx, fp)
+	if err != nil {
+		rejectWriter(conn, m.RequestID)
+		return pending
+	}
+	defer release()
+	ctx = action
 	summary := desktop.Summary("act", m.Desktop, false)
 	decision := "not-executed"
 	var session *uint32
@@ -64,4 +72,13 @@ func (a *Agent) PrepareDesktopUpdate() func() {
 
 // CloseDesktop is bounded cleanup for the production exit/re-exec path, which
 // must not wait for an unrelated terminal prompt blocked in Scanln.
-func (a *Agent) CloseDesktop() { a.desktop.Close() }
+func (a *Agent) CloseDesktop() {
+	if stop := a.extensions.desktop.stop; stop != nil {
+		// View-only and still-pending grants do not have a writer lease.
+		stop()
+	}
+	if control := a.extensions.desktop.control; control != nil {
+		control.Revoke(pluginhost.Stopped)
+	}
+	a.desktop.Close()
+}

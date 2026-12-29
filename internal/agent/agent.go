@@ -188,7 +188,7 @@ func (a *Agent) Close() {
 	}
 	a.closeWorkspaces()
 	a.closeAllLAN()
-	a.desktop.Close()
+	a.CloseDesktop()
 	a.wg.Wait()
 }
 
@@ -428,6 +428,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	if _, err := a.selectRelayNode(ctx, false); err != nil {
 		return err
 	}
+	// On an approval phone stdin carries the app's decisions, and a prompt
+	// reading it would swallow them.
+	if a.phone == nil && term.IsTerminal(int(os.Stdin.Fd())) {
+		a.spawn(func() { a.runConsolePrompt(ctx) })
+	}
 	if a.opts.Transport == "http" {
 		a.spawn(func() {
 			a.watchNodeRouting(ctx, func() {
@@ -494,6 +499,9 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) error {
 	enc := json.NewEncoder(nc)
 	reg := map[string]string{"op": "register", "device": a.DeviceID(), "device_id": a.DeviceID(), "name": a.opts.Name, "fingerprint": a.id.Fingerprint, "inst": a.inst, "delegation": "1", "scoped_exec": "1"}
+	if platform := a.extensions.desktop.platform(ctx); platform != "" {
+		reg["desktop_synthetic"] = platform
+	}
 	for k, v := range a.versionFields() {
 		reg[k] = v
 	}
@@ -520,11 +528,6 @@ func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) 
 		}
 	})
 	fmt.Printf("wanctl agent %q online via %s\n  fingerprint: %s\n", a.opts.Name, relayURL, a.id.Fingerprint)
-	// On an approval phone stdin carries the app's decisions, and a prompt
-	// reading it would swallow them.
-	if a.phone == nil && term.IsTerminal(int(os.Stdin.Fd())) {
-		a.spawn(func() { a.runConsolePrompt(ctx) })
-	}
 
 	dec := json.NewDecoder(bufio.NewReader(nc))
 	for {
@@ -1228,6 +1231,9 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 	fmt.Printf("wanctl agent %q online via %s (http transport)\n  fingerprint: %s\n", a.opts.Name, base, a.id.Fingerprint)
 	hc := &http.Client{Transport: relayhttp.Shared(), Timeout: 35 * time.Second}
 	q := url.Values{"device": {a.DeviceID()}, "device_id": {a.DeviceID()}, "name": {a.opts.Name}, "fp": {a.id.Fingerprint}, "inst": {a.inst}, "delegation": {"1"}, "scoped_exec": {"1"}}
+	if platform := a.extensions.desktop.platform(ctx); platform != "" {
+		q.Set("desktop_synthetic", platform)
+	}
 	backoff := a.httpPollBackoff
 	if backoff <= 0 {
 		backoff = 2 * time.Second
@@ -1602,15 +1608,23 @@ func (a *Agent) serveConsole(ctx context.Context, conn net.Conn) {
 }
 
 // runConsolePrompt is a local CLI front-end for approval requests. It runs in a
-// goroutine when the agent is launched in an interactive terminal. Decisions feed
-// into the same queue as remote portal decisions; first answer wins.
+// goroutine when the agent is launched in an interactive terminal. Only
+// ordinary console decisions are shared with Portal. Desktop consent stays
+// on the separate one-shot local channel on both carriers.
 func (a *Agent) runConsolePrompt(ctx context.Context) {
-	ch, unsub := a.console.Subscribe()
-	defer unsub()
+	var ch <-chan struct{}
+	if a.opts.Transport != "http" {
+		changes, unsub := a.console.Subscribe()
+		defer unsub()
+		ch = changes
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case p := <-a.extensions.desktop.prompts:
+			p.ask(os.Stdin, os.Stdout)
+			continue
 		case _, ok := <-ch:
 			if !ok {
 				return
@@ -1661,7 +1675,7 @@ func peerText(s string) string {
 
 // Busy reports whether restarting would interrupt active work (not idle shells/consoles).
 func (a *Agent) Busy() bool {
-	if a.desktop.Busy() || a.workspacesBusy() {
+	if a.desktop.Busy() || a.extensions.desktop.active.Load() > 0 || a.workspacesBusy() {
 		return true
 	}
 	a.sessMu.Lock()

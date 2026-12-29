@@ -31,6 +31,10 @@ func (a *Agent) doDesktop(conn *tls.Conn, fp, peerName string, m protocol.Messag
 func (a *Agent) doDesktopUsing(conn io.ReadWriter, fp, peerName string, m protocol.Message, audit sessionAudit, supported bool, run desktop.Runner, checks ...func() bool) <-chan peerRead {
 	// A new non-Windows agent preserves this connection for the old screenshot
 	// verb; an old agent's unknown-request response closes it instead.
+	if control := a.extensions.desktop.control; m.Action == "act" && control != nil && control.Controls() {
+		rejectWriter(conn, m.RequestID)
+		return nil
+	}
 	androidOpenCU := a.openCUStart != nil && m.Action == "act" && m.Desktop.IsOpenCU()
 	if !supported && !androidOpenCU {
 		_ = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindError, Reason: protocol.DesktopWindowsOnly})
@@ -53,6 +57,15 @@ func (a *Agent) doDesktopUsing(conn io.ReadWriter, fp, peerName string, m protoc
 	// one desktop call at a time; pipelining another request cancels the batch
 	// before handing that request back to the normal request loop.
 	pending := watchDesktopPeer(conn, cancel)
+	if m.Action == "act" {
+		action, release, err := a.beginDesktopAction(ctx, fp)
+		if err != nil {
+			rejectWriter(conn, m.RequestID)
+			return pending
+		}
+		defer release()
+		ctx = action
+	}
 	command := desktop.Summary(m.Action, m.Desktop, false)
 	detail := desktop.Summary(m.Action, m.Desktop, true)
 	ok, decision := a.gate(policy.Request{Kind: policy.KindExec, Cmd: command, Peer: fp}, checks...)
