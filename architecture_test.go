@@ -99,6 +99,10 @@ var archPackageLayers = map[string]int{
 	"tools/phonestack":     5,
 	"tools/portalpreview":  5,
 	"tools/webfetch-demo":  5,
+
+	// Standalone module, still covered by the repository-wide import gate.
+	"plugins/remote-desktop":         5,
+	"plugins/remote-desktop/capture": 2,
 }
 
 type archEdge struct {
