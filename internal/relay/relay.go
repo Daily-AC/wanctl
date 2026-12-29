@@ -40,6 +40,7 @@ type agentConn struct {
 	ctrl       io.Writer
 	delegation bool
 	scopedExec bool
+	desktop    string
 	mu         sync.Mutex // serialize control writes
 	kick       func()     // closes control channel on account disable
 }
@@ -498,6 +499,7 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 		DeviceID                            string          `json:"device_id"`
 		Delegation                          string          `json:"delegation"`
 		ScopedExec                          string          `json:"scoped_exec"`
+		DesktopSynthetic                    string          `json:"desktop_synthetic"`
 		WanctlVersion                       json.RawMessage `json:"wanctl_version"`
 		OpenCUVersion                       json.RawMessage `json:"opencu_version"`
 	}
@@ -535,7 +537,7 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	kickVersions := r.queueDeviceVersions(ns, reg.Device, reg.Inst, jsonVersion(reg.WanctlVersion), jsonVersion(reg.OpenCUVersion), reg.WanctlVersion != nil || reg.OpenCUVersion != nil)
 	key := ns + "/" + reg.Device
 	wasLive := r.deviceLive(ns, reg.Device)
-	ac := &agentConn{device: reg.Device, name: reg.Name, ns: ns, inst: reg.Inst, ctrl: nc, delegation: reg.Delegation == "1", scopedExec: reg.ScopedExec == "1", kick: func() { nc.Close() }}
+	ac := &agentConn{device: reg.Device, name: reg.Name, ns: ns, inst: reg.Inst, ctrl: nc, delegation: reg.Delegation == "1", scopedExec: reg.ScopedExec == "1", desktop: desktopPlatform(reg.DesktopSynthetic), kick: func() { nc.Close() }}
 	r.mu.Lock()
 	r.agents[key] = ac
 	r.mu.Unlock()
@@ -554,17 +556,18 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	r.registrationMu.Unlock()
 	kickVersions()
 	r.reportSatellitePresence(protocol.NodePresenceEvent{
-		Inst:          reg.Inst,
-		Namespace:     ns,
-		DeviceID:      reg.Device,
-		DisplayName:   reg.Name,
-		FP:            reg.Fingerprint,
-		Online:        true,
-		Transport:     "ws",
-		Delegation:    ac.delegation,
-		ScopedExec:    ac.scopedExec,
-		WanctlVersion: jsonVersion(reg.WanctlVersion),
-		OpenCUVersion: jsonVersion(reg.OpenCUVersion),
+		Inst:             reg.Inst,
+		Namespace:        ns,
+		DeviceID:         reg.Device,
+		DisplayName:      reg.Name,
+		FP:               reg.Fingerprint,
+		Online:           true,
+		Transport:        "ws",
+		Delegation:       ac.delegation,
+		ScopedExec:       ac.scopedExec,
+		DesktopSynthetic: ac.desktop,
+		WanctlVersion:    jsonVersion(reg.WanctlVersion),
+		OpenCUVersion:    jsonVersion(reg.OpenCUVersion),
 	})
 	if !wasLive {
 		r.emitDeviceEvent(ns, reg.Device, onlineEvent(reg.Device))

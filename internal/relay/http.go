@@ -28,6 +28,7 @@ type httpAgent struct {
 	changed          chan struct{}
 	delegation       bool
 	scopedExec       bool
+	desktop          string
 	pendingLANRevoke bool
 	pendingLANReason string
 	// polls counts this device's /h/poll requests in flight. A live agent
@@ -1014,6 +1015,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	kickVersions := r.queueDeviceVersions(ns, device, inst, wanctlVer, opencuVer, hasWanctlVer || hasOpencuVer)
 	delegationParam, _ := queryParam(rawQuery, "delegation")
 	scopedExecParam, _ := queryParam(rawQuery, "scoped_exec")
+	desktop, _ := queryParam(rawQuery, "desktop_synthetic")
 	r.hmu.Lock()
 	if inst != "" {
 		if a.inst != "" && a.inst != inst {
@@ -1029,6 +1031,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	a.name = name
 	a.delegation = delegationParam == "1"
 	a.scopedExec = scopedExecParam == "1"
+	a.desktop = desktopPlatform(desktop)
 	a.lastSeen = r.now()
 	a.polls++
 	r.hagents[key] = a
@@ -1050,17 +1053,18 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	kickVersions()
 	if !wasHTTPLive || instChanged || created {
 		r.reportSatellitePresence(protocol.NodePresenceEvent{
-			Inst:          inst,
-			Namespace:     ns,
-			DeviceID:      device,
-			DisplayName:   name,
-			FP:            fp,
-			Online:        true,
-			Transport:     "http",
-			Delegation:    delegationParam == "1",
-			ScopedExec:    scopedExecParam == "1",
-			WanctlVersion: wanctlVer,
-			OpenCUVersion: opencuVer,
+			Inst:             inst,
+			Namespace:        ns,
+			DeviceID:         device,
+			DisplayName:      name,
+			FP:               fp,
+			Online:           true,
+			Transport:        "http",
+			Delegation:       delegationParam == "1",
+			ScopedExec:       scopedExecParam == "1",
+			DesktopSynthetic: desktopPlatform(desktop),
+			WanctlVersion:    wanctlVer,
+			OpenCUVersion:    opencuVer,
 		})
 	}
 	defer func() {

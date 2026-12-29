@@ -89,7 +89,7 @@ func (r *Relay) accessPeers(a delegation.Access) map[string]any {
 		}
 		shared = filteredShared
 	}
-	return peersBody(a.Namespace, devices, aliases, shared)
+	return r.withDesktopHints(a, peersBody(a.Namespace, devices, aliases, shared), nil)
 }
 
 // accessLease ties all carrier legs to the controller credential (kept in relay
