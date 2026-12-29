@@ -17,6 +17,7 @@ Phase 2A supports **synthetic video and synthetic input on loopback only**. The 
 
 For an interactive test without an account, run `node desktop/tests/preview.mjs` from the repository root with Node 22 and Go. Open the printed loopback URL. The preview builds the real plugin into a temporary directory, supplies synthetic device metadata and simulates approval for synthetic grants only. Its test-only HTTP adapter replaces Tauri invoke and the host. Video and input use real WebRTC. The preview never loads a user profile or captures the screen. Stop it with Ctrl+C.
 
+* `?gallery=empty` shows a valid empty list and `?gallery=unavailable` shows a missing list. Both have unknown counters. Run `node --test desktop/tests/gallery.test.mjs` from the repository root to check these states across refreshes.
 * Try arrows, drag, or select a thumbnail. The second device allows viewing only, and the third is offline.
 * `?stage=view`, `?stage=human` and `?stage=ai` reach the corresponding live stage. `?offline` omits the test bridge.
 * `?stage=verify` exercises video decode, handoff, two keyboard acknowledgements, Escape, reopening in view-only mode and emergency stop. Check `window.previewReport.verified`. The fixture and report are outside `frontendDist`.

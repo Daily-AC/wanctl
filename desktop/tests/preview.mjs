@@ -131,7 +131,7 @@ class Peer {
 }
 
 async function invoke({ name, args }) {
-  if (name === "gallery") return { devices, pending_approvals: 2, active_tunnels: 1 }
+  if (name === "gallery") return { gallery_available: true, devices, pending_approvals: 2, active_tunnels: 1 }
   if (name === "desktop_open") {
     const d = devices.find(v => v.handle === args.handle)
     if (!d) throw "stale"

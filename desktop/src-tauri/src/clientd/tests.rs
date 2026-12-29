@@ -429,3 +429,32 @@ fn real_daemon_ping_and_unknown_gallery() {
     fs::remove_dir_all(dir).unwrap();
     assert!(result.unwrap().success() && !created_identity);
 }
+
+#[test]
+fn empty_gallery_is_available_even_without_counts() {
+    let mut presented = Presented::default();
+    let binding = Binding {
+        scope: "fixture".into(),
+        epoch: 9,
+    };
+    for value in [
+        serde_json::json!({"scope":"fixture","config_epoch":9,"devices":[]}),
+        serde_json::json!({"scope":"fixture","config_epoch":9,"devices":[],"pending_approvals":null,"active_tunnels":null}),
+        serde_json::json!({"scope":"fixture","config_epoch":9,"devices":[],"pending_approvals":0}),
+    ] {
+        let gallery: Gallery = serde_json::from_value(value).unwrap();
+        let present = presented
+            .publish(checked_gallery(Some(gallery), binding.clone()))
+            .unwrap();
+        let data = serde_json::to_value(present).unwrap();
+        assert_eq!(data["gallery_available"], true);
+        assert_eq!(data["devices"], serde_json::json!([]));
+        assert!(data.get("scope").is_none() && data.get("config_epoch").is_none());
+        let missing = presented
+            .publish(checked_gallery(None, binding.clone()))
+            .unwrap();
+        let data = serde_json::to_value(missing).unwrap();
+        assert_eq!(data["gallery_available"], false);
+        assert_eq!(data["devices"], serde_json::json!([]));
+    }
+}

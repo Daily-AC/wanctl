@@ -68,6 +68,9 @@ pub struct Device {
 pub struct Gallery {
     #[serde(skip)]
     pub binding: Binding,
+    // Derived from ping.gallery presence, never from optional counters.
+    #[serde(skip)]
+    available: bool,
     #[serde(default, skip_serializing)]
     scope: Option<String>,
     #[serde(default, skip_serializing)]
@@ -99,6 +102,7 @@ pub struct Target {
 
 #[derive(Default, Clone, Serialize)]
 pub struct Presented {
+    gallery_available: bool,
     pending_approvals: Option<u32>,
     active_tunnels: Option<u32>,
     devices: Vec<Target>,
@@ -125,6 +129,7 @@ impl Presented {
             });
         }
         *self = Self {
+            gallery_available: gallery.available,
             pending_approvals: gallery.pending_approvals,
             active_tunnels: gallery.active_tunnels,
             devices,
@@ -481,6 +486,7 @@ fn checked_gallery(value: Option<Gallery>, binding: Binding) -> Result<Gallery> 
             {
                 return Err(Error::Stale);
             }
+            g.available = true;
             g.validate()?
         }
     };

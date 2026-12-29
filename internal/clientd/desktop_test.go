@@ -235,3 +235,24 @@ func TestDesktopCancellationCanOvertakePendingConsent(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyGalleryIsPresentWithoutCounters(t *testing.T) {
+	raw, err := galleryResult("probe", testKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result pingResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.Gallery == nil || result.Gallery.Devices == nil || len(result.Gallery.Devices) != 0 {
+		t.Fatal("empty discovery must still return an explicit device list")
+	}
+	if bytes.Contains(raw, []byte("pending_approvals")) || bytes.Contains(raw, []byte("active_tunnels")) {
+		t.Fatal("empty discovery fabricated a count")
+	}
+	noGallery, err := json.Marshal(pingResult{OK: true})
+	if err != nil || bytes.Contains(noGallery, []byte("gallery")) {
+		t.Fatal("unavailable discovery must omit the gallery")
+	}
+}

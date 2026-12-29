@@ -1,9 +1,14 @@
 // Browser-only stand-in for Tauri invoke. The media peer and DataChannel
 // are real. Never include this file in the bundled WebView.
-const stage = new URLSearchParams(location.search).get("stage")
+const params = new URLSearchParams(location.search)
+const stage = params.get("stage")
+const gallery = params.get("gallery")
 window.__TAURI__ = {
   core: {
     async invoke(name, args) {
+      if (name === "gallery" && (gallery === "empty" || gallery === "unavailable")) {
+        return { gallery_available: gallery === "empty", devices: [], pending_approvals: null, active_tunnels: null }
+      }
       if (name === "desktop_open") {
         if (!args.handle || "target" in args) throw Error("expected a rendered handle")
         if (stage === "stale") args = { ...args, handle: "superseded" }

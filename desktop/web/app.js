@@ -93,9 +93,11 @@ async function refresh(manual = false) {
     const id = devices[selected]?.id
     devices = data.devices
     if (!devices.length) {
-      const pending = data.pending_approvals == null
-      showBlank(pending ? "桌面服务已连接" : "还没有可用设备",
-        pending ? "当前服务尚未提供设备列表。更新 clientd 后重新连接。" : "设备接入后会在这里显示。", "刷新设备")
+      if (data.gallery_available) {
+        showBlank("还没有可用设备", "已配对的设备上线后会在这里显示。", "刷新设备")
+      } else {
+        showBlank("桌面服务已连接", "暂时无法获取设备列表，请稍后刷新。", "刷新设备")
+      }
       return
     }
     $("counts").textContent = [
