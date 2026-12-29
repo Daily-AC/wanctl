@@ -20,6 +20,7 @@ import (
 
 	"wanctl/internal/limits"
 	"wanctl/internal/metrics"
+	"wanctl/internal/relayhttp"
 )
 
 const (
@@ -218,6 +219,16 @@ func decodeStrictIngestPayload(w http.ResponseWriter, req *http.Request, allowNa
 	return namespace, deviceID, events, 0, ""
 }
 
+func metricsIngestPOST(w http.ResponseWriter, req *http.Request) bool {
+	if req.Method == http.MethodHead {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(relayhttp.LANMetricsHeader, "1")
+		w.WriteHeader(http.StatusNoContent)
+		return false
+	}
+	return requireMethod(w, req, http.MethodPost, http.MethodHead)
+}
+
 func (r *Relay) handleMetricsIngest(w http.ResponseWriter, req *http.Request) {
 	ns, ok := r.auth(w, req)
 	if !ok {
@@ -228,7 +239,7 @@ func (r *Relay) handleMetricsIngest(w http.ResponseWriter, req *http.Request) {
 		writeErrorToken(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if !requireMethod(w, req, http.MethodPost) {
+	if !metricsIngestPOST(w, req) {
 		return
 	}
 
@@ -262,7 +273,7 @@ func (r *Relay) handleMetricsIngest(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) adminMetricsIngest(w http.ResponseWriter, req *http.Request) {
-	if !r.requireAdminStore(w, req) || !requireMethod(w, req, http.MethodPost) {
+	if !r.requireAdminStore(w, req) || !metricsIngestPOST(w, req) {
 		return
 	}
 	store, ok := requireStore[TelemetryStore](w, r.admin, "telemetry store is not configured")
@@ -284,15 +295,14 @@ func (r *Relay) adminMetricsIngest(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) forwardUpstreamIngest(ctx context.Context, w http.ResponseWriter, upURL, upSecret, ns, deviceID string, events []metrics.Event) {
-	payload := struct {
-		Namespace string          `json:"namespace"`
-		DeviceID  string          `json:"device_id,omitempty"`
-		Events    []metrics.Event `json:"events"`
-	}{
-		Namespace: ns,
-		DeviceID:  deviceID,
-		Events:    events,
-	}
+	var support relayhttp.LANMetricsSupport
+	endpoint := upURL + "/admin/metrics/ingest"
+	auth := http.Header{"X-Admin-Secret": {upSecret}}
+	client := r.upstreamHTTPClient()
+	events = metrics.ForIngest(events, func() bool {
+		return support.Check(ctx, client, endpoint, auth)
+	})
+	payload := metrics.IngestRequest{Namespace: ns, DeviceID: deviceID, Events: events}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -304,15 +314,7 @@ func (r *Relay) forwardUpstreamIngest(ctx context.Context, w http.ResponseWriter
 	}
 	fwdCtx, cancel := context.WithTimeout(ctx, telemetryUpstreamTimeout)
 	defer cancel()
-	fwdReq, err := http.NewRequestWithContext(fwdCtx, http.MethodPost, upURL+"/admin/metrics/ingest", bytes.NewReader(raw))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	fwdReq.Header.Set("Content-Type", "application/json")
-	fwdReq.Header.Set("X-Admin-Secret", upSecret)
-
-	resp, err := r.upstreamHTTPClient().Do(fwdReq)
+	resp, err := support.Post(fwdCtx, client, endpoint, auth, raw, payload.LegacyJSON)
 	if err != nil {
 		http.Error(w, "upstream relay unreachable", http.StatusBadGateway)
 		return
@@ -339,6 +341,7 @@ func (r *Relay) userTelemetryPref(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	w.Header().Set(relayhttp.LANMetricsHeader, "1")
 	if r.admin == nil {
 		upURL, upSecret := r.upstreamTarget()
 		if upURL == "" {

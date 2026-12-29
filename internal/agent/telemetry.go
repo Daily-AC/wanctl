@@ -138,10 +138,7 @@ type agentTelemetryPref struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
-type agentMetricsIngestReq struct {
-	DeviceID string          `json:"device_id,omitempty"`
-	Events   []metrics.Event `json:"events"`
-}
+type agentMetricsIngestReq = metrics.IngestRequest
 
 func (a *Agent) telemetryClient() *http.Client {
 	if a.telemetryHTTP != nil {
@@ -180,14 +177,15 @@ func (a *Agent) runTelemetryLoop(ctx context.Context) {
 }
 
 func (a *Agent) syncAndUploadTelemetry(ctx context.Context) error {
-	enabled := a.resolveEffectiveTelemetry(ctx)
+	var support relayhttp.LANMetricsSupport
+	enabled := a.resolveEffectiveTelemetry(ctx, &support)
 	if !enabled {
 		return nil
 	}
-	return a.uploadPendingMetrics(ctx)
+	return a.uploadPendingMetrics(ctx, &support)
 }
 
-func (a *Agent) resolveEffectiveTelemetry(ctx context.Context) bool {
+func (a *Agent) resolveEffectiveTelemetry(ctx context.Context, support *relayhttp.LANMetricsSupport) bool {
 	if env := os.Getenv("WANCTL_TELEMETRY"); env != "" {
 		return env == "on"
 	}
@@ -210,6 +208,7 @@ func (a *Agent) resolveEffectiveTelemetry(ctx context.Context) bool {
 	if resp.StatusCode != http.StatusOK {
 		return config.TelemetryEnabled()
 	}
+	support.Observe(resp.Header)
 	var remote agentTelemetryPref
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&remote); err != nil {
 		return config.TelemetryEnabled()
@@ -248,7 +247,7 @@ func (a *Agent) pushTelemetryPref(ctx context.Context, base string, enabled bool
 	}
 }
 
-func (a *Agent) uploadPendingMetrics(ctx context.Context) error {
+func (a *Agent) uploadPendingMetrics(ctx context.Context, support *relayhttp.LANMetricsSupport) error {
 	if a.opts.RelayURL == "" || a.opts.Token == "" {
 		return fmt.Errorf("relay or token not configured")
 	}
@@ -269,28 +268,31 @@ func (a *Agent) uploadPendingMetrics(ctx context.Context) error {
 		if len(batch) == 0 {
 			return nil
 		}
-		raw, fitted, err := encodeAgentIngestBatch(a.DeviceID(), batch)
+		if err := metrics.ValidateBatch(batch); err != nil {
+			return err
+		}
+		wire := metrics.ForIngest(batch, func() bool {
+			return support.Check(ctx, hc, base+"/metrics/ingest", admission.Header(a.opts.Token))
+		})
+		payload := agentMetricsIngestReq{DeviceID: a.DeviceID(), Events: wire}
+		raw, err := payload.MarshalFitted(limits.RelayMetricsBodyBytes)
 		if err != nil {
 			return err
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, base+"/metrics/ingest", bytes.NewReader(raw))
+		resp, err := support.Post(reqCtx, hc, base+"/metrics/ingest", admission.Header(a.opts.Token), raw, payload.LegacyJSON)
 		if err != nil {
 			cancel()
 			return err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		admission.SetBearer(req, a.opts.Token)
-		resp, err := hc.Do(req)
-		cancel()
-		if err != nil {
-			return err
-		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		resp.Body.Close()
+		cancel()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return fmt.Errorf("POST /metrics/ingest returned %s", resp.Status)
 		}
+
+		fitted := payload.Events
 		ids := make([]string, len(fitted))
 		var maxTS time.Time
 		for i, ev := range fitted {
@@ -302,23 +304,6 @@ func (a *Agent) uploadPendingMetrics(ctx context.Context) error {
 		if err := store.MarkMetricsUploaded(ids, maxTS); err != nil {
 			return err
 		}
-	}
-}
-
-func encodeAgentIngestBatch(deviceID string, batch []metrics.Event) ([]byte, []metrics.Event, error) {
-	cur := batch
-	for {
-		raw, err := json.Marshal(agentMetricsIngestReq{DeviceID: deviceID, Events: cur})
-		if err != nil {
-			return nil, nil, err
-		}
-		if int64(len(raw)) <= limits.RelayMetricsBodyBytes || len(cur) <= 1 {
-			if int64(len(raw)) > limits.RelayMetricsBodyBytes {
-				return nil, nil, fmt.Errorf("single metric event exceeds %d bytes", limits.RelayMetricsBodyBytes)
-			}
-			return raw, cur, nil
-		}
-		cur = cur[:len(cur)/2]
 	}
 }
 

@@ -530,3 +530,111 @@ func TestObserverContextAndFuncs(t *testing.T) {
 		t.Fatalf("observer counts = %d,%d,%d,%d", gotSession, gotTransfer, gotLifecycle, gotRouting)
 	}
 }
+
+func TestLANDetailStrictValidationAndLegacyProjection(t *testing.T) {
+	// This is the original v0.35.1 routing wire schema. A single unknown field
+	// or reason makes a legacy relay reject every event in the same batch.
+	type legacyRouting struct {
+		RelayID           string `json:"relay_id"`
+		ProbeRTTMS        int64  `json:"probe_rtt_ms"`
+		LANAttempted      bool   `json:"lan_attempted"`
+		LANOK             bool   `json:"lan_ok"`
+		LANFallbackReason string `json:"lan_fallback_reason"`
+		LANProbeMS        int64  `json:"lan_probe_ms"`
+	}
+	for _, reason := range []string{
+		"", "timeout_200ms", "no_candidate", "not_own_device", "disabled", "ticket_rejected", "handshake_err",
+		"cooldown", "cooldown_io", "ticket_401", "ticket_403", "ticket_404", "ticket_429", "ticket_502", "ticket_503",
+		"ticket_http", "ticket_io", "ticket_invalid", "ticket_timeout", "ready_timeout", "agent_open_denied",
+		"empty_offer", "no_overlap", "tcp_refused", "bind_failed", "tcp_error", "ticket_write_failed", "ticket_ack_lost", "canceled",
+	} {
+		ev, err := SanitizeEvent(Event{Role: RoleClient, Group: GroupRouting, Routing: &RoutingEvent{
+			RelayID: "node", LANAttempted: true, LANFallbackReason: LegacyLANReason(reason),
+			LANDetail: &LANDetail{Failure: reason, TicketMS: 5},
+		}})
+		if err != nil {
+			t.Fatalf("sanitize %s: %v", reason, err)
+		}
+		batch := []Event{ev}
+		raw, err := json.Marshal(ForIngest(batch, func() bool { return true })[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DecodeStrictEvent(raw)
+		if err != nil || got.Routing.LANDetail == nil || got.Routing.LANDetail.Failure != reason {
+			t.Fatalf("new decoder lost %s", reason)
+		}
+		legacy := ForIngest(batch, func() bool { return false })
+		raw, err = json.Marshal(legacy[0].Routing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.DisallowUnknownFields()
+		var lr legacyRouting
+		if err := dec.Decode(&lr); err != nil {
+			t.Fatal(err)
+		}
+		switch lr.LANFallbackReason {
+		case "", "timeout_200ms", "no_candidate", "not_own_device", "disabled", "ticket_rejected", "handshake_err":
+		default:
+			t.Fatalf("unsupported legacy reason for %s", reason)
+		}
+		if legacy[0].ID != ev.ID || batch[0].Routing.LANDetail == nil || !lr.LANAttempted {
+			t.Fatal("projection changed event identity or local detail")
+		}
+		raw, _ = json.Marshal(legacy[0])
+		if _, err := DecodeStrictEvent(raw); err != nil {
+			t.Fatalf("legacy input rejected: %v", err)
+		}
+	}
+}
+
+func TestLANDetailRejectsFreeTextAndInvalidCounts(t *testing.T) {
+	for _, detail := range []string{
+		`{"failure":"192.168.0.1"}`, `{"failure":"en0"}`, `{"failure":"synthetic-ticket"}`,
+		`{"failure":"connection refused"}`, `{"command":"sensitive"}`, `{"direct_ms":-1}`,
+		`{"dial_attempts":9}`, `{"dial_attempts":1,"tcp_failures":1,"tls_failures":1}`,
+		`{"dial_attempts":1,"ack_failures":2}`, `{"ticket_ms":-1}`,
+	} {
+		raw := `{"id":"test","ts":"2026-12-07T08:00:00Z","group":"routing","role":"client","os":"linux","arch":"amd64","routing":{"relay_id":"node","lan_detail":` + detail + `}}`
+		if _, err := DecodeStrictEvent([]byte(raw)); err == nil {
+			t.Fatal("accepted invalid LAN detail")
+		}
+	}
+}
+
+func TestIngestLegacyPreservesFittedIDs(t *testing.T) {
+	var events []Event
+	for i := 0; i < 4; i++ {
+		ev, err := SanitizeEvent(Event{ID: fmt.Sprintf("route-%d", i), Role: RoleClient, Group: GroupRouting,
+			Routing: &RoutingEvent{RelayID: "node", LANAttempted: true, LANDetail: &LANDetail{Failure: LANTicketRateLimited}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, ev)
+	}
+	req := IngestRequest{DeviceID: "box", Events: events}
+	two, err := json.Marshal(IngestRequest{DeviceID: "box", Events: events[:2]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := req.MarshalFitted(int64(len(two)))
+	if err != nil || string(first) != string(two) || len(req.Events) != 2 {
+		t.Fatal("incorrect initial batch limit")
+	}
+	raw, err := req.LegacyJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy IngestRequest
+	if err := json.Unmarshal(raw, &legacy); err != nil || len(legacy.Events) != 2 || legacy.DeviceID != "box" {
+		t.Fatal("incorrect legacy batch")
+	}
+	for i, ev := range legacy.Events {
+		if ev.ID != events[i].ID || ev.Routing.LANDetail != nil || events[i].Routing.LANDetail == nil {
+			t.Fatal("retry lost event identity or mutated source")
+		}
+	}
+}

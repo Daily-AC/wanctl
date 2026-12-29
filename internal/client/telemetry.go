@@ -208,6 +208,10 @@ func telemetryHTTPClient(hc *http.Client, timeout time.Duration) *http.Client {
 // GET /u/telemetry-pref, reconciles by newest updated_at, and pushes local state
 // back if local is strictly newer.
 func SyncTelemetryPref(ctx context.Context, hc *http.Client, relayURL, token string) (bool, error) {
+	return syncTelemetryPref(ctx, hc, relayURL, token, &relayhttp.LANMetricsSupport{})
+}
+
+func syncTelemetryPref(ctx context.Context, hc *http.Client, relayURL, token string, support *relayhttp.LANMetricsSupport) (bool, error) {
 	if env := os.Getenv("WANCTL_TELEMETRY"); env != "" {
 		return env == "on", nil
 	}
@@ -233,6 +237,7 @@ func SyncTelemetryPref(ctx context.Context, hc *http.Client, relayURL, token str
 	if resp.StatusCode != http.StatusOK {
 		return config.TelemetryEnabled(), fmt.Errorf("GET /u/telemetry-pref returned %s", resp.Status)
 	}
+	support.Observe(resp.Header)
 	var remote TelemetryPrefPayload
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&remote); err != nil {
 		return config.TelemetryEnabled(), err
@@ -287,10 +292,7 @@ func PushTelemetryPref(ctx context.Context, hc *http.Client, relayURL, token str
 	return nil
 }
 
-type metricsIngestRequest struct {
-	DeviceID string          `json:"device_id,omitempty"`
-	Events   []metrics.Event `json:"events"`
-}
+type metricsIngestRequest = metrics.IngestRequest
 
 // FlushMetrics reconciles telemetry preference (when WANCTL_TELEMETRY is unset)
 // and, only if effective telemetry is on, uploads pending events from
@@ -301,12 +303,13 @@ func FlushMetrics(ctx context.Context, hc *http.Client, relayURL, token, deviceI
 }
 
 func flushMetricsWithStore(ctx context.Context, hc *http.Client, relayURL, token, deviceID string, store *eventlog.MetricsStore) (int, error) {
+	var support relayhttp.LANMetricsSupport
 	if env := os.Getenv("WANCTL_TELEMETRY"); env != "" {
 		if env != "on" {
 			return 0, nil
 		}
 	} else {
-		enabled, _ := SyncTelemetryPref(ctx, hc, relayURL, token)
+		enabled, _ := syncTelemetryPref(ctx, hc, relayURL, token, &support)
 		if !enabled {
 			return 0, nil
 		}
@@ -339,29 +342,31 @@ func flushMetricsWithStore(ctx context.Context, hc *http.Client, relayURL, token
 		if len(batch) == 0 {
 			return uploaded, nil
 		}
-		body, fitted, err := encodeIngestBatch(deviceID, batch)
+		if err := metrics.ValidateBatch(batch); err != nil {
+			return uploaded, err
+		}
+		wire := metrics.ForIngest(batch, func() bool {
+			return support.Check(ctx, client, origin+"/metrics/ingest", admission.Header(token))
+		})
+		payload := metricsIngestRequest{DeviceID: deviceID, Events: wire}
+		raw, err := payload.MarshalFitted(limits.RelayMetricsBodyBytes)
 		if err != nil {
 			return uploaded, err
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, origin+"/metrics/ingest", bytes.NewReader(body))
+		resp, err := support.Post(reqCtx, client, origin+"/metrics/ingest", admission.Header(token), raw, payload.LegacyJSON)
 		if err != nil {
 			cancel()
 			return uploaded, err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		admission.SetBearer(req, token)
-		resp, err := client.Do(req)
-		cancel()
-		if err != nil {
-			return uploaded, err
-		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		resp.Body.Close()
+		cancel()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return uploaded, fmt.Errorf("POST /metrics/ingest returned %s", resp.Status)
 		}
 
+		fitted := payload.Events
 		ids := make([]string, len(fitted))
 		var maxTS time.Time
 		for i, ev := range fitted {
@@ -374,23 +379,6 @@ func flushMetricsWithStore(ctx context.Context, hc *http.Client, relayURL, token
 			return uploaded, err
 		}
 		uploaded += len(fitted)
-	}
-}
-
-func encodeIngestBatch(deviceID string, batch []metrics.Event) ([]byte, []metrics.Event, error) {
-	cur := batch
-	for {
-		raw, err := json.Marshal(metricsIngestRequest{DeviceID: deviceID, Events: cur})
-		if err != nil {
-			return nil, nil, err
-		}
-		if int64(len(raw)) <= limits.RelayMetricsBodyBytes || len(cur) <= 1 {
-			if int64(len(raw)) > limits.RelayMetricsBodyBytes {
-				return nil, nil, fmt.Errorf("single metric event exceeds %d bytes", limits.RelayMetricsBodyBytes)
-			}
-			return raw, cur, nil
-		}
-		cur = cur[:len(cur)/2]
 	}
 }
 
