@@ -748,7 +748,9 @@ func (c *Client) dialHTTPAt(ctx context.Context, relayURL, target string) (net.C
 		return nil, dialRelayError(resp, target)
 	}
 	var out struct{ Session string }
-	json.NewDecoder(resp.Body).Decode(&out)
+	if err := httpconn.DecodeControl(resp.Body, 16<<10, &out); err != nil {
+		return nil, fmt.Errorf("decode relay dial response: %w", err)
+	}
 	if out.Session == "" {
 		return nil, fmt.Errorf("relay did not assign a session")
 	}

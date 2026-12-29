@@ -35,6 +35,7 @@ import (
 	"wanctl/internal/elevate"
 	"wanctl/internal/eventlog"
 	"wanctl/internal/httpconn"
+	"wanctl/internal/limits"
 	"wanctl/internal/metrics"
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
@@ -1153,6 +1154,54 @@ func (a *Agent) deregisterHTTP(base string) {
 	}
 }
 
+type httpPollResult struct {
+	status            int
+	msg               sessionauth.Open
+	ordered, windowed bool
+}
+
+// pollHTTP owns one request, including its body. A node change or shutdown
+// must interrupt a stalled read, but receiving headers is not completion.
+func (a *Agent) pollHTTP(ctx context.Context, hc *http.Client, base string, q url.Values) (httpPollResult, error) {
+	var watcher sync.WaitGroup
+	defer watcher.Wait() // A retired poll must not consume the next switch.
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
+	req, err := http.NewRequestWithContext(pollCtx, http.MethodGet, base+"/h/poll?"+q.Encode(), nil)
+	if err != nil {
+		return httpPollResult{}, err
+	}
+	admission.SetBearer(req, a.opts.Token)
+	if a.pollWake != nil {
+		watcher.Go(func() {
+			select {
+			case <-a.pollWake:
+				cancelPoll()
+			case <-pollCtx.Done():
+			}
+		})
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return httpPollResult{}, err
+	}
+	defer resp.Body.Close()
+
+	result := httpPollResult{status: resp.StatusCode}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusNoContent {
+		return result, nil
+	}
+	if err := httpconn.DecodeControl(resp.Body, limits.RelayControlBodyBytes, &result.msg); err != nil {
+		return httpPollResult{}, err
+	}
+	if err := pollCtx.Err(); err != nil {
+		return httpPollResult{}, err
+	}
+	result.ordered = resp.Header.Get(httpconn.UpSeqCapabilityHeader) == "1"
+	result.windowed = resp.Header.Get(httpconn.DownWindowCapabilityHeader) == "4"
+	return result, nil
+}
+
 func (a *Agent) runHTTP(ctx context.Context) error {
 	defer a.closeAllLAN()
 	base := httpBase(a.currentRelayURL())
@@ -1172,6 +1221,12 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		}
 	}
 	for {
+		// Drain stale notifications before reading the current node. A switch
+		// after that read must wake this poll.
+		select {
+		case <-a.pollWake:
+		default:
+		}
 		nextBase := httpBase(a.currentRelayURL())
 		if nextBase != base {
 			a.deregisterHTTP(base)
@@ -1188,78 +1243,52 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 		for k, v := range a.versionFields() {
 			q.Set(k, v)
 		}
-		if a.pollWake != nil {
-			select {
-			case <-a.pollWake:
-			default:
-			}
+		poll, err := a.pollHTTP(ctx, hc, base, q)
+		if ctx.Err() != nil {
+			a.deregisterHTTP(base)
+			return nil
 		}
-		pollCtx, cancelPoll := context.WithCancel(ctx)
-		req, _ := http.NewRequestWithContext(pollCtx, "GET", base+"/h/poll?"+q.Encode(), nil)
-		admission.SetBearer(req, a.opts.Token)
-		watchDone := make(chan struct{})
-		if a.pollWake != nil {
-			go func() {
-				select {
-				case <-a.pollWake:
-					cancelPoll()
-				case <-watchDone:
-				case <-ctx.Done():
-				}
-			}()
+		if httpBase(a.currentRelayURL()) != base {
+			continue
 		}
-		resp, err := hc.Do(req)
-		close(watchDone)
-		cancelPoll()
 		if err != nil {
-			if ctx.Err() != nil {
-				a.deregisterHTTP(base)
-				return nil
-			}
-			if httpBase(a.currentRelayURL()) != base {
-				continue
-			}
 			if failures == 0 {
 				offlineSince = time.Now()
 				lastErrReason = classifyReconnectReason(err)
 			}
 			failures++
-			report("relay poll failed: %v", err)
+			report("relay poll failed: %s", classifyReconnectReason(err))
 			sleepCtx(ctx, backoff)
 			continue
 		}
-		if resp.StatusCode == http.StatusUnauthorized {
-			resp.Body.Close()
+		if poll.status == http.StatusUnauthorized {
 			a.closeAllLAN()
 			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "401"})
 			return fmt.Errorf("relay rejected token (401)")
 		}
-		if resp.StatusCode == http.StatusForbidden {
-			resp.Body.Close()
+		if poll.status == http.StatusForbidden {
 			a.closeAllLAN()
 			if failures == 0 {
 				offlineSince = time.Now()
 				lastErrReason = "http_403"
 			}
 			failures++
-			report("relay poll returned %s", resp.Status)
+			report("relay poll returned HTTP %d", poll.status)
 			sleepCtx(ctx, backoff)
 			continue
 		}
-		if resp.StatusCode == http.StatusConflict {
-			resp.Body.Close()
+		if poll.status == http.StatusConflict {
 			a.closeAllLAN()
 			a.RecordLifecycle(metrics.LifecycleEvent{ReconnectReason: "409"})
 			return fmt.Errorf("another wanctl agent instance registered this device name; this instance is standing down")
 		}
-		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			resp.Body.Close()
+		if poll.status < 200 || poll.status > 299 {
 			if failures == 0 {
 				offlineSince = time.Now()
-				lastErrReason = fmt.Sprintf("http_%d", resp.StatusCode)
+				lastErrReason = fmt.Sprintf("http_%d", poll.status)
 			}
 			failures++
-			report("relay poll returned %s", resp.Status)
+			report("relay poll returned HTTP %d", poll.status)
 			sleepCtx(ctx, backoff)
 			continue
 		}
@@ -1277,11 +1306,7 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 			offlineSince = time.Time{}
 			lastErrReason = ""
 		}
-		var msg sessionauth.Open
-		json.NewDecoder(resp.Body).Decode(&msg)
-		resp.Body.Close()
-		ordered := resp.Header.Get(httpconn.UpSeqCapabilityHeader) == "1"
-		windowed := resp.Header.Get(httpconn.DownWindowCapabilityHeader) == "4"
+		msg := poll.msg
 		sessionBase := base
 		switch msg.Op {
 		case "lan_open":
@@ -1290,7 +1315,7 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 			a.revokeLANDirect(msg)
 		default:
 			if msg.ValidFor(a.DeviceID()) {
-				a.spawn(func() { a.serveSessionHTTP(ctx, sessionBase, msg, ordered, windowed) })
+				a.spawn(func() { a.serveSessionHTTP(ctx, sessionBase, msg, poll.ordered, poll.windowed) })
 			}
 		}
 	}

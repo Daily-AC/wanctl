@@ -159,13 +159,25 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	t.demote(req.URL.Host)
-	// Only a request that cannot have changed anything is sent again. An
-	// /h/up body may already sit in the relay's queue, and repeating it would
-	// duplicate bytes in the middle of the end-to-end TLS stream.
-	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && req.Body == nil {
+	if safeToReplay(req) {
 		return t.h2.RoundTrip(req)
 	}
 	return nil, err
+}
+
+// GET alone is insufficient: /h/dial allocates a session and /h/poll
+// dequeues a control message. Only httpconn knows whether /h/down and /h/up
+// have negotiated the ACK and sequence guarantees needed to retry safely.
+// Demote the host on failure, but replay only known read-only endpoints.
+func safeToReplay(req *http.Request) bool {
+	if (req.Method != http.MethodGet && req.Method != http.MethodHead) || req.Body != nil {
+		return false
+	}
+	switch req.URL.Path {
+	case probePath, "/resolve", "/nodes", "/h/nodes", "/peers", "/h/peers", "/u/telemetry-pref":
+		return true
+	}
+	return false
 }
 
 // eligible reports whether HTTP/3 may be tried at all. A configured proxy is
