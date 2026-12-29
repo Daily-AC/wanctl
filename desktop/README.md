@@ -11,7 +11,9 @@ cargo test --locked
 cargo run --locked
 ```
 
-Run `wanctl clientd` separately, under the same login, environment and profile. An absent or incompatible daemon gets a reconnect screen. A v2 daemon implementing only `ping` shows connected with unknown counts and no devices. Device discovery and desktop dispatch still require the Phase 1A additions below.
+Run `wanctl clientd` separately, under the same login, environment and profile. The bridge uses wire v3. An absent or incompatible daemon gets a reconnect screen. A daemon that omits its optional gallery shows connected with unknown counts and no devices.
+
+Phase 2A supports **synthetic video and synthetic input on loopback only**. The authenticated signaling path works over both relay carriers. Real display capture and OS input remain disabled for this plugin pending native capture and physical-input stop monitoring. The existing native OpenCU and legacy commands retain their own approval policies.
 
 For an interactive test without an account, run `node desktop/tests/preview.mjs` from the repository root with Node 22 and Go. Open the printed loopback URL. The preview builds the real plugin into a temporary directory, supplies synthetic device metadata and simulates approval for synthetic grants only. Its test-only HTTP adapter replaces Tauri invoke and the host. Video and input use real WebRTC. The preview never loads a user profile or captures the screen. Stop it with Ctrl+C.
 
@@ -28,29 +30,31 @@ The only local main-window permissions are `gallery`, `desktop_open`, `desktop_s
 
 No operation is replayed after submitting `start`. A stop during opening waits for the bounded opening result. If accepted, the first outbound signal is stop. The session stays reserved while closing, even after hiding the window or timing out a waiter. Close callers share the result. Only a matching successful terminal acknowledgement confirms cleanup. A terminal error or disconnection also frees the slot and reports failure.
 
-Unix uses the same private UDS as clientd, with owner, mode, link and peer UID checks. On Windows package `wanctl.exe` beside the shell. The pipe client checks the server PID twice, the logon SID, user SID, session, token integrity, server image file identity and private key ACL. The current Go server also requires the caller to be the same executable as itself. Before shipping Windows, add an explicitly trusted, verified sibling desktop image to the server-side peer check. Keep the same logon, token, image and local-pipe restrictions. There is no fallback transport.
+Unix uses the private clientd UDS with owner, mode, link and peer UID checks. Windows uses a local-only named pipe. Both ends check the kernel-reported PID twice, logon SID, user SID, session, token integrity and executable identity. Keep the private launch key ACL and pipe ACL intact. There is no fallback transport.
 
-## Phase 1A integration
+### Windows packaging
 
-The existing `feat/tunnel-plugin-and-ext-stream` controller uses wire v2. Its agent only dispatches the built-in tunnel. These are the extra connections for the desktop MVP.
+Place `wanctl.exe`, `wanctl-desktop.exe` and `wanctl-desktop.exe.sig` together in the verified installation directory. The shell continues to require the exact sibling `wanctl.exe`. The Go server accepts its own image and, on the server side only, the exact signed desktop sibling. The signature is 64 raw Ed25519 bytes over the ASCII domain `wanctl/desktop/windows/v1`, one zero byte and the 32 raw SHA-256 bytes of the final desktop executable. Use the release signing process after all image changes. Verification uses the release public keys compiled into the daemon. A missing key or signature, different file, link, replaced image or different directory fails closed.
 
-1. Extend `internal/clientd/server.go`'s `ping` result with the optional `gallery` object below. Return only authorized, canonical device IDs and bounded display fields. Omit unknown counters. These are aggregate local values, never a request to dial every device. Limit responses to 64 KiB and 256 devices.
-2. In `internal/clientd/wire.go` validate a new `remote-desktop` start with target and exactly one `args.intent` from `view`, `human` or `ai`. The 32 lowercase hex characters in `start.id` come from 16 random bytes in Rust. Reuse that ID as the extension `request_id` and signaling session nonce. The desktop budget is 55 seconds. Each change of writer opens a fresh authorized call. The previous call must report successful cleanup first.
-3. In `dispatch` pass the input channel and `emit(Event{Kind:"data", Data:chunk})` to the stream in both directions. Each clientd type-5 payload is part of the [plugin's framed signaling stream](../plugins/remote-desktop/README.md). Preserve bytes across arbitrary chunk boundaries. The extension mux supplies SID, sequence and credit. After `stop` and clientd `fin`, close the write side, drain, quiesce and release the grant, then return `result` with `{"ok":true}` and the matching ID. Cancel or signal loss closes the stream and revokes the lease. Never reconnect or retry an uncertain handoff automatically.
-4. Use `Client.DialExtension` and `pluginhost.NewMux` on a fresh, pinned relay-only mTLS connection. Use `AcceptMux` and `Mux.Pending` in `internal/agent/extension.go`. Preserve the original owner-only `AuthenticatedPeer` checks including `ExtensionSource=controller`. No LAN upgrade, portal, delegated identity, workspace, scoped access or ordinary RPC pooling. Relay bytes carry signaling only.
-5. Route `remote-desktop` separately from `NewTunnelHost`, through the signed `NewHost` in an ordinary logged-in user helper. Keep privileged entrypoints inert. Recheck device trust, policy, capability, local consent and the exact resource in `Gate.Admit` and `Host.Open`. As in `tunnelHost.Open`, bind peer, SID and deadline as well as request ID, method and resource. **A pending stream has no credit.** The current external `userHost.Open` needs to call `wire.accept()` after successful child negotiation and final grant recheck, before `bridge`. A plain call to `bridge` on a pending stream will stall.
-6. One helper-owned `pluginhost.Arbiter` per device and active desktop must serialize legacy act, OpenCU and remote writers. Resolve the mode and next epoch in that helper. Verify that the admitted resource matches the locally issued epoch. Never treat a controller-supplied number, a remembered permission, a click in the viewer or a data message as approval. Revoke the stream on helper stop, physical input, lock, user switch, consent expiry or loss of trust. The isolated plugin has no access to a running OpenCU process.
+## Phase 2A operation
 
-This additive ping example uses a test device.
+1. Prepare a release-keyed agent with a valid host version and the [signed desktop bundle](../plugins/remote-desktop/README.md) installed through `pluginhost.Host.Install` in the active profile's private `plugins` directory. Start the agent in an ordinary user's interactive terminal. The built-in tunnel remains separate. Privileged identities cannot list, install or run either extension. A headless agent cannot grant a desktop session.
+2. Pair the controller and pin the canonical server certificate in that profile. Use the stored owner credential. The relay reports synthetic availability at registration. The gallery intersects those live owner routes with exact local pins and uses the warm peer metadata cache. No device is dialed to populate it. A fresh lookup, local generation check, pinned mTLS handshake and device-side trust check precede each open. Shared, Portal, delegated, scoped, workspace and LAN sessions cannot open this extension.
+3. Select a device and request `view`, `human` or `ai`. The local terminal shows the controller fingerprint and operation. Enter the displayed one-time code to approve that request. A saved rule, `--yes`, bypass mode and remote console decisions cannot approve the desktop. An outstanding prompt expires after 25 seconds or on cancellation. A viewer timeout requires a new selection or an explicit retry.
+4. A single helper-owned arbiter serializes control and native commands. View receives only `synthetic`. Control requests carry `synthetic/human` or `synthetic/ai`. Only the helper may append a new epoch after approval. The signed child can apply synthetic input only in human mode after a fresh frame. A synthetic AI grant cannot authorize native injection. An approved human takeover interrupts and drains the previous AI writer. Stopping invalidates observations and requires a fresh local decision before resuming native commands.
+
+### Wire contract
+
+The optional gallery contains at most 256 devices and fits the complete 64 KiB response. Unknown counters are omitted. Rust verifies the scope and configuration epoch against its own snapshot, including the sorted pin set. The WebView receives neither precondition. The identifiers below are illustrative. Live routes use canonical device IDs.
 
 ```json
 {
   "ok": true,
   "gallery": {
-    "pending_approvals": 2,
-    "active_tunnels": 1,
+    "scope": "<profile scope digest>",
+    "config_epoch": 42,
     "devices": [{
-      "id": "demo/studio",
+      "id": "demo/<device-id>",
       "name": "Studio",
       "platform": "macOS",
       "online": true,
@@ -62,9 +66,23 @@ This additive ping example uses a test device.
 }
 ```
 
+A `remote-desktop` start requires a target, exactly one `args.intent`, a positive budget up to 55 seconds and 32 lowercase hex characters generated by Rust. The same nonce binds `start.id`, extension `request_id` and signal `session`. Each call has a dedicated relay-only mTLS connection. The agent withholds credit until it has checked the original owner proof, peer, SID, deadline, capability and exact local resource, verified the signed child, completed the child's negotiation and rechecked the grant.
+
+Type-5 data chunks carry only nested type-1 JSON signals. Frames may split or coalesce. After `stop` and IPC `fin`, clientd half-closes and drains. The agent reaps the child, revokes the grant and finishes writer cleanup before it acknowledges the stream. Only the corresponding terminal close allows clientd to return `{"ok":true}` with the matching ID. Signal loss, pin replacement, trust loss and expiry cancel the grant. The helper probes silent desktop peers to detect a killed HTTP controller without waiting for a long-poll timeout. An uncertain close never starts a new writer automatically.
+
+### Multi-process acceptance
+
+On macOS or Linux, use an ordinary login with Go, Rust, the Tauri build prerequisites, Python 3 and FFmpeg. From the repository root run
+
+```sh
+go test -race -tags desktop_e2e -count=1 -run '^TestL3DesktopLoopback$' -v .
+```
+
+The test creates private profiles, ephemeral keys, a real loopback relay, an agent with its own pseudo-terminal, two clientd processes, the Rust command bridge and a signed Pion child. A headless Pion receiver drives the typed Rust commands in place of the WebView. It verifies DTLS-SRTP, decodes moving VP8 frames with FFmpeg and checks ordered DataChannel replies. It also tests stale handles, restricted credentials, artifact tampering, declined consent, emergency stop, takeover, trust changes and abrupt process death. Each carrier run exercises an actual 55-second grant, including input near expiry. No GUI, user profile, screen capture or input device is needed.
+
 ## Dependency boundary
 
-Use the committed lockfile. `python3 desktop/tests/licenses.py` (Python 3.11+) checks every locked package across all targets, Go license fingerprints including test-only transitives, and top-level license notices. Go downloads run against a temporary copy of the plugin module. Select MIT or Apache-2.0 when offered alternatives. The target parser's [LLVM exception](https://spdx.org/licenses/LLVM-exception.html) grants extra permissions under Apache-2.0.
+Use the committed lockfile. `python3 desktop/tests/licenses.py` (Python 3.11+) checks every locked package across all targets, plugin Go license fingerprints including test-only transitives, top-level license notices for both Go modules, and the core media dependency boundary. Go downloads run against temporary copies of module files. Select MIT or Apache-2.0 when offered alternatives. The target parser's [LLVM exception](https://spdx.org/licenses/LLVM-exception.html) grants extra permissions under Apache-2.0.
 
 The default Tauri graph includes packages outside this project's allowlist. Four small, original, unpublished Apache-2.0 adapters in `compat/` implement the APIs the pinned versions actually use. The package names in `[patch.crates-io]` are dependency resolution keys. The local versions carry `+wanctl` and contain no upstream implementation.
 

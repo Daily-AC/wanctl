@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit the entire locked Rust graph and the plugin's Go build list (Python 3.11+)."""
+"""Audit the entire locked Rust graph and both Go module build lists (Python 3.11+)."""
 import collections
 import hashlib
 import json
@@ -13,7 +13,7 @@ import tomllib
 DESKTOP = Path(__file__).resolve().parents[1]
 CARGO = DESKTOP / "src-tauri"
 PLUGIN = DESKTOP.parent / "plugins" / "remote-desktop"
-DENY = re.compile(r"\b(?:AGPL|Affero)\b", re.I)
+DENY = re.compile(r"\b(?:AGPL|Affero)", re.I)
 
 # Fingerprints of reviewed upstream license files. A changed license must
 # be read before updating this list, even when a package name is unchanged.
@@ -40,10 +40,13 @@ def run(cwd, *cmd):
 
 
 def inspect_notices(directory, name):
+    found = False
     for f in directory.iterdir():
-        if f.is_file() and f.name.lower().startswith(("licen", "copying", "notice")):
+        if f.is_file() and f.name.lower().startswith(("licen", "copying", "notice", "copyright")):
+            found = True
             if DENY.search(f.read_text(errors="replace")):
                 raise SystemExit(f"Review copyleft notice in {name}/{f.name}")
+    return found
 
 
 def rust():
@@ -79,11 +82,15 @@ def rust():
     print(f"Cargo: {len(packages)} locked ({local} local), {dict(counts)}")
 
 
-def go():
+def go(module):
+    core = module == DESKTOP.parent
+    media = re.compile(r"github\.com/pion/|webrtc", re.I)
     # Downloading test-only transitives can add sums. Work on a copy.
     with tempfile.TemporaryDirectory() as d:
         for f in ("go.mod", "go.sum"):
-            shutil.copy(PLUGIN / f, d)
+            if core and media.search((module / f).read_text()):
+                raise SystemExit(f"Media dependency in core {f}")
+            shutil.copy(module / f, d)
         declared = {r["Path"] for r in json.loads(run(d, "go", "mod", "edit", "-json"))["Require"]}
         data = run(d, "go", "mod", "download", "-json", "all").strip()
         run(d, "go", "mod", "verify")
@@ -94,18 +101,26 @@ def go():
         data = data[end:].lstrip()
         name = mod["Path"]
         directory = Path(mod["Dir"])
-        inspect_notices(directory, name)
-        digest = hashlib.sha256((directory / "LICENSE").read_bytes()).hexdigest()
-        if digest not in GO_LICENSES or "Replace" in mod:
+        if "Replace" in mod or not inspect_notices(directory, name):
             raise SystemExit(f"Review {name} {mod['Version']} license")
+        if core:
+            if media.search(name):
+                raise SystemExit(f"Transitive media dependency in core: {name}")
+        else:
+            digest = hashlib.sha256((directory / "LICENSE").read_bytes()).hexdigest()
+            if digest not in GO_LICENSES:
+                raise SystemExit(f"Review {name} {mod['Version']} license")
+            counts[GO_LICENSES[digest]] += 1
         seen.add(name)
-        counts[GO_LICENSES[digest]] += 1
     if not declared or not declared <= seen:
         raise SystemExit("Go audit did not cover every requirement")
-    print(f"Go: {len(declared)} required, {len(seen)} including test transitives, {dict(counts)}")
+    label = "core" if core else "plugin"
+    detail = "" if core else f", {dict(counts)}"
+    print(f"Go {label}: {len(declared)} required, {len(seen)} including test transitives{detail}")
 
 
 if __name__ == "__main__":
     rust()
-    go()
+    go(DESKTOP.parent)
+    go(PLUGIN)
     print("No AGPL found in package declarations or top-level license notices.")
