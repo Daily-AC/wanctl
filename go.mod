@@ -1,10 +1,10 @@
 module wanctl
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/coder/websocket v1.8.15
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.50.0
 )
 
 require (
@@ -15,8 +15,8 @@ require (
 	github.com/klauspost/compress v1.20.5
 	github.com/mark3labs/mcp-go v0.55.1
 	github.com/quic-go/quic-go v0.63.0
-	golang.org/x/crypto v0.58.0
-	golang.org/x/term v0.47.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/term v0.48.0
 	mvdan.cc/sh/v3 v3.13.1
 )
 
@@ -29,7 +29,7 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2 // indirect
 	github.com/spf13/cast v1.7.1 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
