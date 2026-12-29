@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"wanctl/internal/localuser"
+	"wanctl/internal/release"
 )
 
 func (ep *endpoint) locate() error {
@@ -63,7 +64,7 @@ func verifyPipe(h windows.Handle, server bool) error {
 	if windows.QueryFullProcessImageName(p, 0, &path[0], &n) != nil {
 		return ErrAuth
 	}
-	exe, err := os.Executable()
+	exe, err := localuser.Executable()
 	if err != nil {
 		return ErrAuth
 	}
@@ -71,9 +72,32 @@ func verifyPipe(h windows.Handle, server bool) error {
 	if err != nil {
 		return ErrAuth
 	}
-	got, err := os.Stat(windows.UTF16ToString(path[:n]))
-	if err != nil || !os.SameFile(want, got) {
+	actual := windows.UTF16ToString(path[:n])
+	got, err := os.Stat(actual)
+	if err != nil {
 		return ErrAuth
+	}
+	if !os.SameFile(want, got) {
+		if !server {
+			return ErrAuth
+		}
+		name, err := windows.UTF16PtrFromString(actual)
+		if err != nil {
+			return ErrAuth
+		}
+		fh, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			return ErrAuth
+		}
+		image := os.NewFile(uintptr(fh), actual)
+		defer image.Close()
+		var info windows.ByHandleFileInformation
+		pinned, err := image.Stat()
+		if err != nil || !os.SameFile(got, pinned) || windows.GetFileInformationByHandle(fh, &info) != nil ||
+			info.NumberOfLinks != 1 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			!signedPipeSibling(server, exe, actual, image, release.TrustedPublicKeys) {
+			return ErrAuth
+		}
 	}
 	var again uint32
 	if query(h, &again) != nil || again != pid {
