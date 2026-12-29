@@ -6,45 +6,37 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"wanctl/internal/localuser"
 )
 
-// The signed test artifact is this very test binary, copied and started
-// directly, with no flags, interpreter, PATH or inherited credentials.
-func TestMain(m *testing.M) {
-	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "remote-desktop" {
-		if len(os.Args) != 1 || os.Getenv("WANCTL_TOKEN") != "" || os.Getenv("PATH") != "" {
-			os.Exit(2)
-		}
-		rw := &pipes{ReadCloser: os.Stdin, WriteCloser: os.Stdout}
-		mux, err := newMux(context.Background(), rw, false, identity{"remote-desktop", "1.0.0", HostAPI})
-		if err != nil {
-			os.Exit(3)
-		}
-		for {
-			req, s, err := mux.Accept(context.Background())
-			if err != nil {
-				return
-			}
-			if req.Plugin != "remote-desktop" || req.Method != "view" || req.Resource != "display" {
-				os.Exit(4)
-			}
-			if _, err := io.Copy(s, s); err != nil {
-				return
-			}
-			if s.CloseWrite() != nil {
-				return
-			}
-		}
+// Build a small, independent stdio implementation once. In particular a
+// signed test child should not pay for test coverage or race instrumentation
+// on the real host's limited handshake budget.
+var childImage = sync.OnceValues(func() ([]byte, error) {
+	dir, err := os.MkdirTemp("", "wanctl-stdio-test-*")
+	if err != nil {
+		return nil, err
 	}
-	os.Exit(m.Run())
-}
+	defer os.RemoveAll(dir)
+	bin := filepath.Join(dir, "peer")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", bin, "./testdata/stdio")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(bin)
+})
 
 func userFixture(t *testing.T) (Host, Gate, string) {
 	t.Helper()
@@ -230,11 +222,7 @@ func signedChild(t *testing.T) (Host, Gate, string, signingFixture, []byte) {
 	t.Helper()
 	h, g, dir := userFixture(t)
 	s := signer(t)
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	image, err := os.ReadFile(self)
+	image, err := childImage()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +259,8 @@ func TestSignedProcessAndGrantBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	reply, err := io.ReadAll(caller)
+	// The peer may acknowledge both FINs before the bridge waiter runs.
+	_ = caller.Close()
 	if err != nil || string(reply) != "isolated" {
 		t.Fatalf("child reply %q: %v", reply, err)
 	}
@@ -340,8 +330,8 @@ func TestUpgradeStopsOldChildAndRejectsWrongIdentity(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("update left old child running")
 	}
-	if _, err := h.Start(t.Context(), m.ID); err == nil {
-		t.Fatal("child negotiated wrong identity")
+	if _, err := h.Start(t.Context(), m.ID); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected explicit child identity rejection, got %v", err)
 	}
 }
 
