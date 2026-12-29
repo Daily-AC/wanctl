@@ -468,6 +468,16 @@ var Commands = []Command{
 		CLIExample: "wanctl version",
 	},
 	{
+		Name:    "clientd",
+		Summary: "Keep controller sessions warm for one local profile",
+		Desc:    "Run in the foreground as a normal user. Only local clients under the same login and profile can connect. Set WANCTL_CLIENTD=1 to opt in for status --target. It starts the daemon on demand and uses a direct connection if the daemon is unavailable before submission. After submission, outcome_unknown means the result was lost. Requests are never replayed by clientd.",
+		Params: []Param{
+			{Name: "ping", CLI: "[ping]", Type: TypeString, CLIOnly: true, Desc: "Start if needed and check the local connection without contacting any device."},
+			{Name: "idle", CLI: "--idle", Type: TypeBool, CLIOnly: true, Desc: "Exit after two minutes of inactivity. Used for on-demand startup."},
+		},
+		CLIExample: "wanctl clientd ping",
+	},
+	{
 		Name:    "mcp",
 		Summary: "Run wanctl as an MCP server",
 		Desc:    "Serve the tools in this contract over the Model Context Protocol, on stdio: one process per AI host, single user, backed by this machine's wanctl config.\n\nThe multi-user endpoint is not a separate server: a relay with the portal serves it at /mcp and authenticates every request with OAuth.",

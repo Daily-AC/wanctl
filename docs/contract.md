@@ -81,6 +81,7 @@ REFUSALS — none of these mean retry as-is:
 | `agent` | — | Run the agent in the foreground |
 | `update` | — | Install the latest or a named signed release |
 | `version` | — | Print the release version |
+| `clientd` | — | Keep controller sessions warm for one local profile |
 | `mcp` | — | Run wanctl as an MCP server |
 | `docs` | — | Read and write the portal's documentation articles |
 | `friends` | — | List and manage friend relationships between namespaces |
@@ -880,6 +881,25 @@ local build.
 
 ```
 wanctl version
+```
+
+## `wanctl clientd`
+
+*Keep controller sessions warm for one local profile*
+
+Run in the foreground as a normal user. Only local clients under the same
+login and profile can connect. Set WANCTL_CLIENTD=1 to opt in for status
+--target. It starts the daemon on demand and uses a direct connection if the
+daemon is unavailable before submission. After submission, outcome_unknown
+means the result was lost. Requests are never replayed by clientd.
+
+| Parameter | CLI | Type | Required | Meaning |
+|---|---|---|---|---|
+| — | `[ping]` | string | no | Start if needed and check the local connection without contacting any device. |
+| — | `--idle` | boolean | no | Exit after two minutes of inactivity. Used for on-demand startup. |
+
+```
+wanctl clientd ping
 ```
 
 ## `wanctl mcp`

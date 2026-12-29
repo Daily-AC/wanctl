@@ -1,0 +1,253 @@
+package clientd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"wanctl/internal/apppaths"
+	"wanctl/internal/client"
+	"wanctl/internal/localuser"
+	"wanctl/internal/protocol"
+)
+
+type handler func(context.Context, *client.SessionPool, Start, <-chan []byte, func(Event) error) (json.RawMessage, error)
+
+type server struct {
+	pools     Pools
+	snapshot  func() (PoolKey, error)
+	refreshMu sync.Mutex
+	handle    handler
+}
+
+func (s *server) refresh() (PoolKey, error) {
+	// Order concurrent observations: a slow, older snapshot must not win.
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	key, err := s.snapshot()
+	if err != nil {
+		s.pools.Invalidate()
+		return key, err
+	}
+	s.pools.refresh(key)
+	return key, nil
+}
+
+// Serve is for a dedicated process. Pin the profile for its entire lifetime,
+// even if active-profile is later changed by another CLI.
+func Serve(ctx context.Context, idle time.Duration) error {
+	if os.Getenv("WANCTL_TOKEN") != "" {
+		return ErrUnavailable
+	}
+	ep, err := currentEndpoint()
+	if err != nil {
+		return err
+	}
+	if err := apppaths.SetActiveProfile(ep.profile); err != nil {
+		return err
+	}
+	s := &server{snapshot: ep.snapshot, handle: dispatch}
+	return s.serve(ctx, ep, idle)
+}
+
+func (s *server) serve(parent context.Context, ep endpoint, idle time.Duration) error {
+	root, err := localuser.PrivateDir(ep.dir, true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	lockFile, err := lock(root, "daemon.lock")
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	l, err := ep.listen(ctx)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	secret, err := newSecret(root)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(secretName)
+	defer s.pools.Close()
+
+	slots := make(chan struct{}, 32)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	var last atomic.Int64
+	started := time.Now()
+	wg.Go(func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if idle > 0 && len(slots) == 0 && time.Since(started)-time.Duration(last.Load()) >= idle {
+					cancel()
+					return
+				}
+				if _, err := s.refresh(); err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	})
+	for {
+		c, err := l.accept(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, ErrAuth) {
+				continue
+			}
+			return err
+		}
+		select {
+		case slots <- struct{}{}:
+			wg.Go(func() {
+				defer func() { last.Store(int64(time.Since(started))); <-slots }()
+				s.serveConn(ctx, c, ep.scope, secret)
+			})
+		default:
+			c.Close()
+		}
+	}
+}
+
+func (s *server) serveConn(parent context.Context, c connection, scope string, secret []byte) {
+	defer c.Close()
+	stop := context.AfterFunc(parent, func() { c.Close() })
+	defer stop()
+	if c.SetDeadline(time.Now().Add(handshakeTimeout)) != nil || serverHello(c, scope, secret) != nil {
+		return
+	}
+	var frame startFrame
+	if readJSON(c, &frame) != nil {
+		return
+	}
+	req := frame.Request
+	reject := func(code string) { _ = writeJSON(c, control{Kind: "error", ID: req.ID, Code: code}) }
+	if frame.Kind != "start" || !req.valid() {
+		reject(ErrProtocol.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, budget(parent, req.BudgetMS))
+	defer cancel()
+	key, err := s.refresh()
+	if err != nil || req.ConfigEpoch != key.ConfigEpoch || key.Profile != scope {
+		reject(ErrStale.Error())
+		return
+	}
+	l, err := s.pools.acquire(ctx, key)
+	if err != nil {
+		reject(ErrStale.Error())
+		return
+	}
+	defer l.release()
+	deadline, _ := ctx.Deadline()
+	if c.SetDeadline(deadline) != nil || writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil {
+		return
+	}
+	in := make(chan []byte, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer cancel()
+		readInput(l.ctx, c, req.ID, in)
+	}()
+	// A revoked lease must also unblock an output writer stalled on a peer.
+	stopWrite := context.AfterFunc(l.ctx, func() { c.SetWriteDeadline(time.Now()) })
+	result, err := s.handle(l.ctx, l.pool, req, in, func(e Event) error {
+		if err := l.ctx.Err(); err != nil {
+			return err
+		}
+		var t protocol.FrameType
+		switch e.Kind {
+		case "data":
+			t = protocol.FrameData
+		case "stdout":
+			t = protocol.FrameStdout
+		case "stderr":
+			t = protocol.FrameStderr
+		default:
+			return ErrProtocol
+		}
+		return protocol.WriteBoundedFrame(c, t, e.Data)
+	})
+	if stopWrite() && l.ctx.Err() == nil {
+		if err != nil || !json.Valid(result) {
+			reject("call_failed")
+		} else {
+			_ = writeJSON(c, control{Kind: "result", ID: req.ID, Result: result})
+		}
+	}
+	cancel()
+	c.Close()
+	<-done
+}
+
+func readInput(ctx context.Context, c connection, id string, in chan []byte) {
+	for {
+		t, data, err := protocol.ReadBoundedFrame(c)
+		if err != nil {
+			return
+		}
+		switch t {
+		case protocol.FrameData:
+			if in == nil {
+				return
+			}
+			select {
+			case in <- data:
+			case <-ctx.Done():
+				return
+			}
+		case protocol.FrameJSON:
+			var msg control
+			if protocol.DecodeStrict(data, &msg) != nil || msg.ID != id || msg.Code != "" || len(msg.Result) != 0 {
+				return
+			}
+			if msg.Kind == "cancel" {
+				return
+			}
+			if msg.Kind != "fin" || in == nil {
+				return
+			}
+			close(in)
+			in = nil
+		default:
+			return
+		}
+	}
+}
+
+func dispatch(ctx context.Context, pool *client.SessionPool, s Start, _ <-chan []byte, _ func(Event) error) (json.RawMessage, error) {
+	switch s.Op {
+	case "ping":
+		return json.RawMessage(`{"ok":true}`), nil
+	case "status":
+		c, err := client.New()
+		if err != nil {
+			return nil, err
+		}
+		c.UseSessionPool(pool)
+		status, err := c.Status(ctx, s.Target)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(status)
+	}
+	return nil, ErrProtocol
+}

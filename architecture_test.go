@@ -44,6 +44,7 @@ var archPackageLayers = map[string]int{
 	"internal/filecodec":      0,
 	"internal/httpstream":     0,
 	"internal/limits":         0,
+	"internal/localuser":      0,
 	"internal/mcpauth":        0,
 	"internal/metrics":        0,
 	"internal/protocol":       0,
@@ -86,6 +87,7 @@ var archPackageLayers = map[string]int{
 
 	// L3: Runtime daemons and channel adapters (depend ONLY on L0..L2; diagonal)
 	"internal/agent":    3,
+	"internal/clientd":  3,
 	"internal/mcp":      3,
 	"internal/relay":    3,
 	"internal/webfetch": 3,
