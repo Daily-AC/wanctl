@@ -14,7 +14,7 @@ func allow(context.Context, Peer, OpenRequest) bool { return true }
 func allowPolicy() Policy                           { return Policy{Host: allow, Relay: allow, Device: allow, Approve: allow} }
 
 func authFixture() sessionauth.Open {
-	return sessionauth.Open{Op: "open", OwnerNamespace: "test", CallerNamespace: "test", Device: "lab", Session: "session", Capabilities: sessionauth.FullCapabilities}
+	return sessionauth.Open{Op: "open", ExtensionSource: "controller", OwnerNamespace: "test", CallerNamespace: "test", Device: "lab", Session: "session", Capabilities: sessionauth.FullCapabilities}
 }
 
 func peerFixture(t *testing.T) Peer {
@@ -28,6 +28,8 @@ func peerFixture(t *testing.T) Peer {
 
 func TestOnlyAuthenticatedOwner(t *testing.T) {
 	for _, change := range []func(*sessionauth.Open){
+		func(a *sessionauth.Open) { a.ExtensionSource = "" },
+		func(a *sessionauth.Open) { a.LANTicket = "not-a-relay-session" },
 		func(a *sessionauth.Open) { a.CallerNamespace = "friend" },
 		func(a *sessionauth.Open) { a.CallerNamespace = "" },
 		func(a *sessionauth.Open) { a.Op = "lan_open" },

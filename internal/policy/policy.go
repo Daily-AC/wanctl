@@ -15,6 +15,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 
 	"wanctl/internal/apppaths"
+	"wanctl/internal/localuser"
 	"wanctl/internal/protocol"
 	"wanctl/internal/script"
 )
@@ -39,10 +40,11 @@ const (
 type Kind string
 
 const (
-	KindExec  Kind = "exec"
-	KindRead  Kind = "read"
-	KindWrite Kind = "write"
-	KindLogs  Kind = "logs"
+	KindExec           Kind = "exec"
+	KindRead           Kind = "read"
+	KindWrite          Kind = "write"
+	KindLogs           Kind = "logs"
+	KindNetworkConnect Kind = protocol.NetworkConnect
 
 	// KindExecElevated runs through an elevation channel (root/adbd); kept distinct
 	// from KindExec so plain rules never authorize elevated runs and bypass requires
@@ -125,17 +127,61 @@ func Open(name string, mode Mode) (*Engine, error) {
 		_ = e.saveMode()
 	}
 
-	data, err := os.ReadFile(e.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return e, nil
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(data, &e.rules); err != nil {
+	if e.rules, err = readRules(e.path); err != nil {
 		return nil, err
 	}
 	return e, nil
+}
+
+func readRules(path string) ([]Rule, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rules []Rule
+	if err := json.Unmarshal(data, &rules); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+// NetworkAllowed consults committed device rules on every check. Both a DNS
+// name and its selected numeric endpoint must have independent exact rules.
+// A missing or malformed file immediately invalidates existing authorizations.
+func (e *Engine) NetworkAllowed(targets ...string) bool {
+	return e.NetworkAllowedSince(time.Time{}, targets...)
+}
+
+// NetworkAllowedSince also rejects replacement rules, including a delete
+// and re-add of the same destination between two authorization checks.
+func (e *Engine) NetworkAllowedSince(since time.Time, targets ...string) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	rules, err := readRules(e.path)
+	if err != nil {
+		return false
+	}
+	for _, target := range targets {
+		if _, _, err := protocol.ParseTunnelTarget(target); err != nil {
+			return false
+		}
+		ok := false
+		for _, r := range rules {
+			if r.Kind == KindNetworkConnect && r.Scope == ScopeGlobal && r.Dir == "" && r.Pattern == target &&
+				(since.IsZero() || !r.Added.After(since)) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // loadMode reads the persisted mode, returning "" if absent or invalid.
@@ -208,7 +254,7 @@ func (e *Engine) AllowedFileRoot(req Request) (string, bool) {
 // Bypasses reports whether bypass mode authorizes kind. KindExecElevated
 // additionally requires elevationEnabled (two independent opt-ins).
 func (e *Engine) Bypasses(kind Kind, elevationEnabled bool) bool {
-	if e.Mode() != ModeBypass {
+	if kind == KindNetworkConnect || e.Mode() != ModeBypass {
 		return false
 	}
 	if kind == KindExecElevated {
@@ -372,19 +418,26 @@ func CommandLabel(cmd string) string {
 
 // Add appends a rule and persists.
 func (e *Engine) Add(r Rule) error {
-	e.mu.Lock()
-	if r.Added.IsZero() {
+	if r.Kind == KindNetworkConnect {
+		if _, _, err := protocol.ParseTunnelTarget(r.Pattern); err != nil || r.Dir != "" || r.Scope != ScopeGlobal {
+			return protocol.ErrTunnelTarget
+		}
+	}
+	if r.Kind == KindNetworkConnect || r.Added.IsZero() {
 		r.Added = time.Now()
 	}
-	e.rules = append(e.rules, r)
-	e.mu.Unlock()
-	return e.save()
+	return e.update(func(rules []Rule) ([]Rule, error) { return append(rules, r), nil })
 }
 
 // List returns a copy of the rules.
 func (e *Engine) List() []Rule {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.path != "" {
+		if fresh, err := readRules(e.path); err == nil {
+			e.rules = fresh
+		}
+	}
 	out := make([]Rule, len(e.rules))
 	copy(out, e.rules)
 	return out
@@ -392,27 +445,58 @@ func (e *Engine) List() []Rule {
 
 // Remove deletes the rule at a 0-based index and persists.
 func (e *Engine) Remove(i int) error {
-	e.mu.Lock()
-	if i < 0 || i >= len(e.rules) {
-		e.mu.Unlock()
-		return os.ErrInvalid
-	}
-	e.rules = append(e.rules[:i], e.rules[i+1:]...)
-	e.mu.Unlock()
-	return e.save()
+	return e.update(func(rules []Rule) ([]Rule, error) {
+		if i < 0 || i >= len(rules) || i >= len(e.rules) || !sameRule(rules[i], e.rules[i]) {
+			return nil, os.ErrInvalid
+		}
+		return append(rules[:i], rules[i+1:]...), nil
+	})
 }
 
-func (e *Engine) save() error {
+func sameRule(a, b Rule) bool {
+	return a.Kind == b.Kind && a.Pattern == b.Pattern && a.Dir == b.Dir && a.Scope == b.Scope && a.Added.Equal(b.Added)
+}
+
+// Reload while holding a cross-process lock. Otherwise an unrelated approval
+// in a long-running agent could silently restore a rule removed by the CLI.
+func (e *Engine) update(change func([]Rule) ([]Rule, error)) error {
 	e.mu.Lock()
-	data, err := json.MarshalIndent(e.rules, "", "  ")
-	path := e.path
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	lock, err := os.OpenFile(e.path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	defer lock.Close()
+	if err := localuser.TryLockFile(lock); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	current, err := readRules(e.path)
+	if err != nil {
+		return err
+	}
+	rules, err := change(current)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(rules, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(e.path), ".rules-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), e.path); err != nil {
+		return err
+	}
+	e.rules = rules
+	return nil
 }

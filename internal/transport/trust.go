@@ -97,6 +97,22 @@ func (s *Store) Has(fp string) bool {
 	return ok
 }
 
+// CurrentlyTrusted fails closed on unreadable or malformed live trust state.
+// Controllers also require a match to the exact canonical device name.
+func (s *Store) CurrentlyTrusted(name, fp string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.path != "" && s.load() != nil {
+		return false
+	}
+	if name != "" {
+		_, ok := s.m[peerKey(fp, name)]
+		return ok
+	}
+	_, ok := s.getByFingerprintLocked(fp)
+	return ok
+}
+
 // GetByName returns the remembered peer with the given name, if any. Used by the
 // client to pin a server's identity across IP changes.
 func (s *Store) GetByName(name string) (Peer, bool) {

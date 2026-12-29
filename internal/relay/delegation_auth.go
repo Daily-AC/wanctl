@@ -51,6 +51,8 @@ func (r *Relay) dialAccessAllowed(a delegation.Access, target string) (string, s
 		auth.CredentialID = a.CredentialID
 		auth.ControllerFingerprint = a.ControllerFingerprint
 		auth.ExpiresAt = a.ExpiresAt
+	} else if a.Namespace != "" && a.Namespace == auth.OwnerNamespace && a.Namespace != r.portalNS {
+		auth.ExtensionSource = "controller"
 	}
 	return key, auth, "", true
 }
@@ -181,6 +183,24 @@ func (r *Relay) closeLeasesByTokenHash(tokenHash string) {
 	r.leaseMu.Unlock()
 	for _, l := range held {
 		l.close()
+	}
+}
+
+// An admin revocation by row ID carries no token hash. Check the affected
+// namespace's live leases immediately on both primary and satellite nodes.
+func (r *Relay) closeRevokedTokenLeases(namespace string) {
+	var held []*accessLease
+	r.leaseMu.Lock()
+	for _, l := range r.leases {
+		if l.access.Namespace == namespace {
+			held = append(held, l)
+		}
+	}
+	r.leaseMu.Unlock()
+	for _, l := range held {
+		if a, ok := ResolveAccess(r.ts, l.token); !ok || a.Namespace != namespace || a.Delegated != l.access.Delegated {
+			l.close()
+		}
 	}
 }
 

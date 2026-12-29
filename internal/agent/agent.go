@@ -1418,6 +1418,9 @@ func (a *Agent) handleConsoleRPC(msg protocol.Message) protocol.Message {
 		return protocol.Message{Kind: protocol.KindDecide, Verdict: verdict}
 
 	case protocol.KindRuleAdd:
+		if policy.Kind(msg.RuleKind) == policy.KindNetworkConnect {
+			return consoleRPCResult(protocol.KindRuleAdd, errors.New("network.connect requires approval on the device"))
+		}
 		return consoleRPCResult(protocol.KindRuleAdd, a.console.AddRule(policy.Rule{
 			Kind: policy.Kind(msg.RuleKind), Pattern: msg.Pattern, Dir: msg.Dir, Scope: policy.Scope(msg.Scope),
 		}))

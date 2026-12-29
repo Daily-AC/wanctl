@@ -121,6 +121,17 @@ func (p *PortalAdmins) Contains(fp string) bool {
 	return ok
 }
 
+// NonPortal requires a successful read as well as absence from the admin set.
+func (p *PortalAdmins) NonPortal(fp string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.loadLocked() != nil {
+		return false
+	}
+	_, admin := p.set[fp]
+	return !admin
+}
+
 func (p *PortalAdmins) Add(fingerprints ...string) error {
 	parsed, err := ParsePortalFingerprints(strings.Join(fingerprints, ","))
 	if err != nil {

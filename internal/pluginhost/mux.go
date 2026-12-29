@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -46,7 +47,7 @@ type greeting struct {
 	HostAPI    int    `json:"host_api,omitempty"`
 }
 
-func exchange(rw io.ReadWriteCloser, initiator bool, id identity) error {
+func exchange(rw io.ReadWriteCloser, initiator bool, id identity, first []byte) error {
 	send := func(hello bool) error {
 		g := greeting{ID: id.id, Version: id.version, HostAPI: id.api}
 		if hello {
@@ -67,13 +68,31 @@ func exchange(rw io.ReadWriteCloser, initiator bool, id identity) error {
 			return err
 		}
 	}
-	t, b, err := protocol.ReadBoundedFrame(rw)
-	if err != nil {
-		return err
+	b := first
+	if b == nil {
+		t, body, err := protocol.ReadBoundedFrame(rw)
+		if err != nil {
+			return err
+		}
+		if t != protocol.FrameJSON {
+			return ErrUnsupported
+		}
+		b = body
 	}
 	var g greeting
-	if t != protocol.FrameJSON || protocol.DecodeStrict(b, &g) != nil || g.SID != 0 ||
+	if protocol.DecodeStrict(b, &g) != nil || g.SID != 0 ||
 		g.ID != id.id || g.Version != id.version || g.HostAPI != id.api {
+		if initiator && id.id == "" {
+			var reply protocol.Message
+			if protocol.DecodeStrict(b, &reply) == nil && reply.Kind == protocol.KindReject {
+				switch reply.Reason {
+				case ErrPrivilegedHostDisabled.Error():
+					return ErrPrivilegedHostDisabled
+				case ErrDenied.Error():
+					return ErrDenied
+				}
+			}
+		}
 		return ErrUnsupported
 	}
 	if initiator {
@@ -96,6 +115,7 @@ type envelope struct {
 	Plugin     string `json:"plugin,omitempty"`
 	Method     string `json:"method,omitempty"`
 	Resource   string `json:"resource,omitempty"`
+	Bind       string `json:"bind,omitempty"`
 	DeadlineMS uint32 `json:"deadline_ms,omitempty"`
 	Credit     uint32 `json:"credit,omitempty"`
 	Code       Code   `json:"code,omitempty"`
@@ -112,13 +132,15 @@ type packet struct {
 // negotiated connection back to the ordinary sequential RPC pool.
 type Mux struct {
 	rw             io.ReadWriteCloser
+	peer           Peer
 	mu             sync.Mutex
+	lastFrame      time.Time
 	streams        map[uint32]*muxStream
 	next, remote   uint32
 	hostSide       bool
 	incoming       chan *muxStream
 	controls, data chan packet
-	done           chan struct{}
+	done, closed   chan struct{}
 	stop           func() bool
 	err            error
 }
@@ -126,10 +148,21 @@ type Mux struct {
 // NewMux negotiates v1 on an already authenticated channel. ctx governs the
 // entire connection. Failure closes it, including an ordinary legacy OK.
 func NewMux(ctx context.Context, rw io.ReadWriteCloser, initiator bool) (*Mux, error) {
-	return newMux(ctx, rw, initiator, identity{})
+	return newMux(ctx, rw, initiator, identity{}, nil, Peer{})
 }
 
-func newMux(ctx context.Context, rw io.ReadWriteCloser, initiator bool, id identity) (*Mux, error) {
+// AcceptMux completes the negotiation when the agent's TLS dispatcher has
+// already consumed the first bounded JSON frame. No second reader or legacy
+// request loop ever runs on this connection.
+func AcceptMux(ctx context.Context, rw io.ReadWriteCloser, first []byte, peer Peer) (*Mux, error) {
+	if len(first) == 0 || len(first) > protocol.MaxControl || peer.fingerprint == "" {
+		rw.Close()
+		return nil, ErrDenied
+	}
+	return newMux(ctx, rw, false, identity{}, first, peer)
+}
+
+func newMux(ctx context.Context, rw io.ReadWriteCloser, initiator bool, id identity, first []byte, peer Peer) (*Mux, error) {
 	timeout := 3 * time.Second
 	if id.id != "" {
 		// A child also pays cold native image loading and initialization.
@@ -138,18 +171,26 @@ func newMux(ctx context.Context, rw io.ReadWriteCloser, initiator bool, id ident
 	hs, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stop := context.AfterFunc(hs, func() { rw.Close() })
-	err := exchange(rw, initiator, id)
+	err := exchange(rw, initiator, id, first)
 	if !stop() || err != nil || hs.Err() != nil {
 		rw.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if initiator && id.id == "" && err != ErrDenied && err != ErrPrivilegedHostDisabled {
+			// Legacy agents can silently close on an unknown first greeting.
+			// No operation has been submitted and there is no downgrade.
+			return nil, ErrUnsupported
+		}
 		if hs.Err() != nil {
 			return nil, hs.Err()
 		}
 		return nil, err
 	}
 	m := &Mux{
-		rw: rw, streams: make(map[uint32]*muxStream), next: 2, remote: 1, hostSide: initiator && id.id != "",
+		rw: rw, peer: peer, lastFrame: time.Now(), streams: make(map[uint32]*muxStream), next: 2, remote: 1, hostSide: initiator && id.id != "",
 		incoming: make(chan *muxStream, maxStreams), controls: make(chan packet, 8*maxStreams),
-		data: make(chan packet, maxStreams), done: make(chan struct{}),
+		data: make(chan packet, maxStreams), done: make(chan struct{}), closed: make(chan struct{}),
 	}
 	if initiator {
 		m.next, m.remote = 1, 2
@@ -159,10 +200,55 @@ func newMux(ctx context.Context, rw io.ReadWriteCloser, initiator bool, id ident
 	m.mu.Unlock()
 	go m.readLoop()
 	go m.writeLoop()
+	if id.id == "" && (initiator || peer.session != "") {
+		go m.watchPeer()
+	}
 	return m, nil
 }
 
-func (m *Mux) Close() error { m.shutdown(io.ErrClosedPipe); return nil }
+// A long-poll carrier can remain open after a process dies without sending
+// /h/close. Probe an otherwise silent mTLS peer using SID zero. Neither
+// probes nor replies refresh a forwarded socket's idle budget.
+func (m *Mux) watchPeer() {
+	const interval = time.Second
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-timer.C:
+		}
+		m.mu.Lock()
+		idle := time.Since(m.lastFrame)
+		next := interval
+		var err error
+		switch {
+		case idle >= 3*interval:
+			err = ErrUnknown
+		case idle >= interval:
+			err = m.controlLocked(envelope{Op: "ping"})
+		default:
+			next = interval - idle
+		}
+		m.mu.Unlock()
+		if err != nil {
+			m.shutdown(err)
+			return
+		}
+		timer.Reset(next)
+	}
+}
+
+// Done is the immediate cancellation signal. Close also joins the underlying
+// carrier close, so a short-lived CLI cannot exit before the relay sees EOF.
+func (m *Mux) Close() error {
+	m.shutdown(io.ErrClosedPipe)
+	<-m.closed
+	return nil
+}
+
+func (m *Mux) Done() <-chan struct{} { return m.done }
 
 func (m *Mux) shutdown(err error) {
 	m.mu.Lock()
@@ -179,6 +265,7 @@ func (m *Mux) shutdown(err error) {
 	clear(m.streams)
 	m.mu.Unlock()
 	m.rw.Close()
+	close(m.closed)
 }
 
 // Controls preempt the next data packet. Each stream has at most one data
@@ -251,6 +338,7 @@ func (m *Mux) readLoop() {
 			m.mu.Unlock()
 			return
 		}
+		m.lastFrame = time.Now()
 		switch t {
 		case protocol.FrameJSON:
 			var e envelope
@@ -313,8 +401,15 @@ func (m *Mux) receiveLocked(e envelope) error {
 			return ErrProtocol
 		}
 		m.remote += 2
-		r := OpenRequest{RequestID: e.RequestID, Plugin: e.Plugin, Method: e.Method, Resource: e.Resource,
+		r := OpenRequest{streamID: e.SID, RequestID: e.RequestID, Plugin: e.Plugin, Method: e.Method, Resource: e.Resource,
 			Deadline: time.Now().Add(time.Duration(e.DeadlineMS) * time.Millisecond)}
+		if e.Bind != "" {
+			bind, err := netip.ParseAddrPort(e.Bind)
+			if err != nil || bind.String() != e.Bind || r.Capability() != NetworkConnect {
+				return ErrProtocol
+			}
+			r.Forward = Forward{Mode: "-L", Network: "tcp", Bind: bind}
+		}
 		s := m.streamLocked(context.Background(), e.SID, r)
 		s.sendCredit = e.Credit
 		m.incoming <- s
@@ -355,6 +450,9 @@ func (m *Mux) receiveLocked(e envelope) error {
 				return ErrProtocol
 			}
 			shape.Code = e.Code
+			if e.Code == Denied {
+				terminal = errors.Join(ErrReset, ErrDenied)
+			}
 		}
 		if e != shape {
 			return ErrProtocol
@@ -396,6 +494,9 @@ func (m *Mux) Open(ctx context.Context, r OpenRequest) (Stream, error) {
 	if !validOpen(r.RequestID, r.Plugin, r.Method, r.Resource) || left < time.Millisecond || left > maxGrant {
 		return nil, ErrDenied
 	}
+	if r.Forward != (Forward{}) && (r.Capability() != NetworkConnect || !r.Forward.LocalTCP()) {
+		return nil, ErrDenied
+	}
 	m.mu.Lock()
 	if m.err != nil {
 		m.mu.Unlock()
@@ -408,7 +509,11 @@ func (m *Mux) Open(ctx context.Context, r OpenRequest) (Stream, error) {
 	sid := m.next
 	m.next += 2
 	s := m.streamLocked(ctx, sid, r)
-	err := m.controlLocked(envelope{Op: "open", SID: sid, Plugin: r.Plugin, Method: r.Method, RequestID: r.RequestID, Resource: r.Resource,
+	bind := ""
+	if r.Forward.Bind.IsValid() {
+		bind = r.Forward.Bind.String()
+	}
+	err := m.controlLocked(envelope{Op: "open", SID: sid, Plugin: r.Plugin, Method: r.Method, RequestID: r.RequestID, Resource: r.Resource, Bind: bind,
 		DeadlineMS: uint32(left / time.Millisecond), Credit: windowSize})
 	if err != nil {
 		m.mu.Unlock()
@@ -429,6 +534,19 @@ func (m *Mux) Open(ctx context.Context, r OpenRequest) (Stream, error) {
 // Accept releases the first byte of receive credit. The request still needs
 // a Gate grant before attaching a plugin or using any device capability.
 func (m *Mux) Accept(ctx context.Context) (OpenRequest, Stream, error) {
+	r, stream, err := m.Pending(ctx)
+	if err != nil {
+		return OpenRequest{}, nil, err
+	}
+	if err := stream.(*muxStream).accept(); err != nil {
+		return OpenRequest{}, nil, err
+	}
+	return r, stream, nil
+}
+
+// Pending withholds all receive credit. A tunnel must authorize and dial its
+// numeric destination before the controller can report a successful CONNECT.
+func (m *Mux) Pending(ctx context.Context) (OpenRequest, Stream, error) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -441,14 +559,24 @@ func (m *Mux) Accept(ctx context.Context) (OpenRequest, Stream, error) {
 				m.mu.Unlock()
 				continue
 			}
-			s.ready = true
-			err := m.controlLocked(envelope{SID: s.id, Op: "accepted", Credit: windowSize})
 			m.mu.Unlock()
-			if err != nil {
-				m.shutdown(err)
-				return OpenRequest{}, nil, err
-			}
 			return s.request, s, nil
 		}
 	}
+}
+
+func (s *muxStream) accept() error {
+	m := s.mux
+	m.mu.Lock()
+	if s.err != nil || s.ready || s.ctx.Err() != nil {
+		m.mu.Unlock()
+		return ErrReset
+	}
+	s.ready = true
+	err := m.controlLocked(envelope{SID: s.id, Op: "accepted", Credit: windowSize})
+	m.mu.Unlock()
+	if err != nil {
+		m.shutdown(err)
+	}
+	return err
 }
