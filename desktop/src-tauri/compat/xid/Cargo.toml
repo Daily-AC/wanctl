@@ -1,0 +1,10 @@
+[package]
+name = "unicode-ident"
+version = "1.0.27+wanctl"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Rust identifier checks through unicode-xid"
+
+[dependencies]
+unicode-xid = "0.2.6"

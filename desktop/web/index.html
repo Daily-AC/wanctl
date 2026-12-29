@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>wanctl</title>
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5.6 12.4 10.2 21.8 15.2 14.6 19.6 21.8 26.4 7.6" stroke-width="3.1"/></svg>wanctl
+    </div>
+    <span id="counts"></span>
+    <button id="refresh" hidden>刷新</button>
+  </header>
+  <main>
+    <section id="blank" aria-live="polite">
+      <img src="mark.svg" alt="" width="60" height="60">
+      <h1 id="blankTitle">正在连接桌面服务…</h1>
+      <p id="hint"></p>
+      <button class="primary" id="retry" hidden>重新连接</button>
+    </section>
+    <section id="gallery" aria-label="我的设备" hidden>
+      <div class="carousel">
+        <button id="prev" class="arrow" aria-label="上一台设备">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div id="track">
+          <div id="slide">
+            <div id="stage">
+              <div class="panel">
+                <span id="platform"></span>
+                <strong id="health"></strong>
+              </div>
+              <div class="sheet">
+                <strong id="access"></strong>
+                <span id="details"></span>
+              </div>
+              <div class="sleep" hidden>
+                <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5.6 12.4 10.2 21.8 15.2 14.6 19.6 21.8 26.4 7.6" stroke-width="3.1"/></svg>
+              </div>
+            </div>
+            <div class="side" aria-live="polite" aria-atomic="true">
+              <h1 id="name"></h1>
+              <p id="identity"></p>
+              <button class="primary" id="enter" aria-haspopup="dialog">进入桌面</button>
+              <p id="policy"></p>
+            </div>
+          </div>
+        </div>
+        <button id="next" class="arrow" aria-label="下一台设备">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <nav id="dock" aria-label="切换设备"></nav>
+    </section>
+  </main>
+
+  <dialog id="viewer" aria-labelledby="viewerName">
+    <header class="viewer-top">
+      <button id="back">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        返回
+      </button>
+      <h2 id="viewerName"></h2>
+      <span id="source"></span>
+    </header>
+    <div class="screen">
+      <video id="video" autoplay muted playsinline tabindex="-1" hidden aria-label="远程桌面"></video>
+      <div id="message" role="status"></div>
+    </div>
+    <footer class="guard">
+      <div class="ownership" aria-live="polite" aria-atomic="true">
+        <strong id="owner">仅查看</strong>
+        <span id="notice"></span>
+      </div>
+      <button id="take" class="primary" hidden>接管控制</button>
+      <button id="give" class="primary" hidden>交回给 AI</button>
+      <button id="resume" class="primary" hidden>重新查看</button>
+      <button id="stop" aria-keyshortcuts="Escape">紧急停止 <kbd>Esc</kbd></button>
+    </footer>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,11 @@
+[package]
+name = "dom_query"
+version = "0.30.1+wanctl"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "HTML5 edits for the local Tauri asset compiler"
+
+[dependencies]
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"

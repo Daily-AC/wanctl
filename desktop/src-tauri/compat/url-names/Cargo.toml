@@ -1,0 +1,10 @@
+[package]
+name = "icu_properties"
+version = "2.4.0+wanctl"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "URLPattern identifier properties through regex"
+
+[dependencies]
+regex = "1"
