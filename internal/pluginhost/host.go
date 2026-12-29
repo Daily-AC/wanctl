@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 
 	"wanctl/internal/localuser"
 )
@@ -93,80 +94,121 @@ func (h *userHost) Open(ctx context.Context, v VerifiedGrant, remote Stream) err
 	if disabled() {
 		return ErrPrivilegedHostDisabled
 	}
+	wire, ok := remote.(*muxStream)
 	gate := h.opts.Gate
-	if gate == nil || v.g == nil || remote == nil || gate.Recheck(ctx, v) != nil || !v.g.used.CompareAndSwap(false, true) {
+	if !ok || gate == nil || v.g == nil || gate.Recheck(ctx, v) != nil || !v.g.used.CompareAndSwap(false, true) {
 		return ErrDenied
 	}
 	defer gate.Revoke(v.ID())
 	r := v.g.request
-	ctx, cancel := context.WithDeadline(ctx, r.Deadline)
-	defer cancel()
-	stop := context.AfterFunc(v.g.ctx, cancel)
-	defer stop()
-	if wire, ok := remote.(*muxStream); ok {
-		// Bind the grant to the exact operation and resource accepted on the
-		// authenticated connection. A reset also interrupts child startup.
-		req := wire.request
-		if req.RequestID != r.RequestID || req.Plugin != r.Plugin || req.Method != r.Method || req.Resource != r.Resource || wire.ctx.Err() != nil {
-			_ = remote.Reset(Denied)
+	// The only legal rewrite is the local arbiter appending its own epoch.
+	// Even an identical request on another SID, peer or deadline is distinct.
+	expected := r
+	if r.Plugin == "remote-desktop" {
+		if !r.DesktopAuthorized(v.g.peer) {
+			_ = wire.Reset(Denied)
 			return ErrDenied
 		}
-		stopWire := context.AfterFunc(wire.ctx, cancel)
-		defer stopWire()
+		expected = r.desktop.wire
+	}
+	if wire.mux.peer != v.g.peer || wire.id != r.streamID || wire.request != expected ||
+		wire.ctx.Err() != nil || r.Plugin == "tunnel" {
+		_ = wire.Reset(Denied)
+		return ErrDenied
+	}
+
+	err := h.runChild(ctx, v, wire)
+	// FIN is a cleanup barrier. Never let the controller observe a clean
+	// end while the process, grant or writer can still be used.
+	gate.Revoke(v.ID())
+	if r.desktop != nil {
+		if releaseErr := r.ReleaseDesktop(); err == nil {
+			err = releaseErr
+		}
+	}
+	if err != nil {
+		_ = wire.Reset(Failed)
+		return err
+	}
+	if err := wire.CloseWrite(); err != nil {
+		return err
+	}
+	return wire.Close()
+}
+
+func (h *userHost) runChild(parent context.Context, v VerifiedGrant, wire *muxStream) error {
+	r := v.g.request
+	ctx, cancel := context.WithDeadline(parent, r.Deadline)
+	defer cancel()
+	defer context.AfterFunc(v.g.ctx, cancel)()
+	defer context.AfterFunc(wire.ctx, cancel)()
+	if r.desktop != nil {
+		defer context.AfterFunc(r.desktop.ctx, cancel)()
 	}
 	p, err := h.start(ctx, r.Plugin, r.Method)
 	if err != nil {
-		remote.Reset(Failed)
 		return err
 	}
 	defer p.Close()
-	if gate.Recheck(ctx, v) != nil {
-		remote.Reset(Revoked)
+	gate := h.opts.Gate
+	if disabled() || gate.Recheck(ctx, v) != nil {
 		return ErrDenied
 	}
 	local, err := p.mux.Open(ctx, r)
 	if err != nil {
-		remote.Reset(Failed)
 		return err
 	}
 	defer local.Close()
-	if gate.Recheck(ctx, v) != nil {
-		remote.Reset(Revoked)
+	if disabled() || gate.Recheck(ctx, v) != nil {
 		return ErrDenied
 	}
-	return bridge(ctx, remote, local)
+	if err := wire.accept(); err != nil {
+		return err
+	}
+	accepted := time.Now()
+	return bridge(ctx, wire, local, func() bool {
+		return !disabled() && (r.desktop == nil || wire.desktopAlive(accepted)) && gate.Recheck(ctx, v) == nil
+	})
 }
 
-func bridge(ctx context.Context, a, b Stream) error {
+func bridge(ctx context.Context, remote, child Stream, current func() bool) error {
 	results := make(chan error, 2)
-	pump := func(dst, src Stream) {
-		_, err := io.Copy(dst, src)
+	go func() {
+		_, err := io.Copy(child, remote)
 		if err == nil {
-			err = dst.CloseWrite()
+			err = child.CloseWrite()
 		}
 		results <- err
-	}
-	go pump(a, b)
-	go pump(b, a)
+	}()
+	go func() {
+		_, err := io.Copy(remote, child)
+		results <- err
+	}()
+	tick := time.NewTicker(ruleCheckPeriod)
+	defer tick.Stop()
 	var result error
 	for completed := 0; completed < 2; {
 		select {
-		case err := <-results:
+		case result = <-results:
 			completed++
-			if err != nil {
-				result = err
-			}
 		case <-ctx.Done():
 			result = ctx.Err()
+		case <-tick.C:
+			if !current() {
+				result = ErrDenied
+			}
 		}
 		if result != nil {
-			_ = a.Reset(Cancelled)
-			_ = b.Reset(Cancelled)
+			_ = remote.Reset(Cancelled)
+			_ = child.Reset(Cancelled)
 			for ; completed < 2; completed++ {
 				<-results
 			}
 			return result
 		}
 	}
-	return a.Close()
+	if !current() {
+		return ErrDenied
+	}
+	return ctx.Err()
 }

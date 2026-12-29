@@ -62,8 +62,13 @@ func TestOnlyAuthenticatedOwner(t *testing.T) {
 
 func TestGateRechecksDecisionAndRevokes(t *testing.T) {
 	p := peerFixture(t)
-	r := openRequest()
 	ctx := t.Context()
+	a := NewControl(p.device, "console", DesktopTTL, stopped)
+	r, err := a.BindDesktop(ctx, p, desktopRequest("view"), a.Epoch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.ReleaseDesktop()
 	if _, err := NewGate(Policy{}).Admit(ctx, p, r); !errors.Is(err, ErrDenied) {
 		t.Fatal("default allow")
 	}
@@ -98,6 +103,14 @@ func TestGateRechecksDecisionAndRevokes(t *testing.T) {
 	default:
 		t.Fatal("grant still active")
 	}
+	if _, err := g.Admit(ctx, p, r); !errors.Is(err, ErrDenied) {
+		t.Fatal("one local decision minted multiple grants")
+	}
+	r, err = a.BindDesktop(ctx, p, desktopRequest("view"), a.Epoch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.ReleaseDesktop()
 	session, cancel := context.WithCancel(ctx)
 	v, err = g.Admit(session, p, r)
 	if err != nil {
@@ -174,6 +187,7 @@ func TestGateBoundsApprovalAndRecheck(t *testing.T) {
 		return true
 	}
 	r := openRequest()
+	r.Plugin, r.Method = "opencu", "discover"
 	r.Deadline = time.Now().Add(25 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
@@ -183,7 +197,8 @@ func TestGateBoundsApprovalAndRecheck(t *testing.T) {
 	p = allowPolicy()
 	p.Device = func(_ context.Context, _ Peer, _ OpenRequest) bool { return true }
 	g := NewGate(p)
-	v, err := g.Admit(ctx, peerFixture(t), openRequest())
+	r.Deadline = time.Now().Add(10 * time.Second)
+	v, err := g.Admit(ctx, peerFixture(t), r)
 	if err != nil {
 		t.Fatal(err)
 	}

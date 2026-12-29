@@ -22,6 +22,7 @@ type muxStream struct {
 	sendCredit, recvCredit     uint32
 	sendSeq, recvSeq           uint64
 	ready, localFin, remoteFin bool
+	peerClosed                 bool
 	changed, done              chan struct{}
 	stop                       func() bool
 	cancel                     context.CancelFunc
@@ -187,4 +188,25 @@ func (s *muxStream) Reset(code Code) error {
 		return ErrProtocol
 	}
 	return s.end("reset", code, ErrReset)
+}
+
+// WaitClosed distinguishes the peer's terminal close from a directional
+// FIN or a broken carrier. The caller must first half-close and drain. A
+// local Close is not evidence of remote cleanup.
+func WaitClosed(ctx context.Context, stream Stream) error {
+	s, ok := stream.(*muxStream)
+	if !ok {
+		return ErrDenied
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+	}
+	s.mux.mu.Lock()
+	defer s.mux.mu.Unlock()
+	if s.err == io.EOF && s.peerClosed && s.buf.Len() == 0 {
+		return nil
+	}
+	return ErrUnknown
 }

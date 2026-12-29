@@ -88,6 +88,8 @@ type Arbiter struct {
 	stopping, failed, observed bool
 	seq                        uint64
 	inFlight                   chan struct{}
+	actionCancel               context.CancelFunc
+	resumeRequired             bool
 }
 
 var _ Control = (*Arbiter)(nil)
@@ -125,7 +127,7 @@ func (a *Arbiter) TryAcquire(ctx context.Context, p Principal, mode Mode) (Lease
 	if a.failed {
 		return Lease{}, ErrStopped
 	}
-	if a.stopping || a.active.done != nil {
+	if a.stopping || a.active.done != nil || a.inFlight != nil {
 		return Lease{}, ErrBusy
 	}
 	d := a.pending.decision
@@ -137,7 +139,7 @@ func (a *Arbiter) TryAcquire(ctx context.Context, p Principal, mode Mode) (Lease
 
 func (a *Arbiter) issueLocked(ctx context.Context, d *decision) (Lease, error) {
 	a.pending = Approval{}
-	if ctx.Err() != nil || !time.Now().Before(d.expires) {
+	if ctx.Err() != nil || !time.Now().Before(d.expires) || a.epoch >= 1<<53-1 {
 		return Lease{}, ErrDenied
 	}
 	a.epoch++
@@ -217,6 +219,10 @@ func (a *Arbiter) Handoff(ctx context.Context, old Lease, p Principal, approval 
 		a.mu.Unlock()
 		return Lease{}, ErrDenied
 	}
+	return a.transferLocked(ctx, old, d)
+}
+
+func (a *Arbiter) transferLocked(ctx context.Context, old Lease, d *decision) (Lease, error) {
 	marker, wait := a.stopLocked()
 	a.mu.Unlock()
 	err := a.drain(old, Transfer, wait)
@@ -245,11 +251,16 @@ func (a *Arbiter) revoke(cause Cause, expected uint64) {
 		a.mu.Unlock()
 		return
 	}
+	alreadyStopping := a.stopping
 	_, wait := a.stopLocked()
 	a.mu.Unlock()
-	if old.done == nil {
+	if alreadyStopping || old.done == nil && wait == nil {
 		return
 	}
+	a.finishRevoke(old, cause, wait)
+}
+
+func (a *Arbiter) finishRevoke(old Lease, cause Cause, wait <-chan struct{}) {
 	err := a.drain(old, cause, wait)
 	a.mu.Lock()
 	a.stopping = false
@@ -261,6 +272,11 @@ func (a *Arbiter) stopLocked() (uint64, <-chan struct{}) {
 	a.epoch++
 	a.pending = Approval{}
 	a.observed = false
+	if a.actionCancel != nil {
+		a.stopping = true
+		a.actionCancel()
+		a.resumeRequired = true
+	}
 	if a.active.done != nil {
 		a.stopping = true
 		a.active = Lease{}

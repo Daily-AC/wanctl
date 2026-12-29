@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"wanctl/internal/localuser"
 	"wanctl/internal/release"
@@ -71,7 +72,10 @@ func (h *userHost) start(ctx context.Context, id, method string) (_ *process, er
 		return nil, err
 	}
 	defer entry.file.Close()
-	if method != "" && !entry.manifest.permits(method) {
+	// A desktop control grant necessarily includes observation. A signed
+	// input-only artifact cannot silently acquire the viewing capability.
+	if method != "" && (!entry.manifest.permits(method) ||
+		id == "remote-desktop" && !entry.manifest.permits("view")) {
 		return nil, ErrDenied
 	}
 
@@ -145,6 +149,13 @@ func spawn(parent context.Context, dir *os.Root, entry installed) (*process, err
 		return nil, err
 	}
 	pair := &pipes{ReadCloser: stdout, WriteCloser: stdin}
+	if entry.manifest.ID == "remote-desktop" {
+		// EOF immediately disarms a desktop child and lets Pion send a DTLS
+		// close. A hard kill alone leaves the peer waiting for ICE timeout.
+		// A wedged or non-cooperative child is still killed and joined.
+		cmd.Cancel = stdin.Close
+		cmd.WaitDelay = 250 * time.Millisecond
+	}
 	if err := startImage(cmd, file); err != nil {
 		cancel()
 		pair.Close()

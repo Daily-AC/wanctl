@@ -240,6 +240,25 @@ func (m *Mux) watchPeer() {
 	}
 }
 
+// A desktop's media transport is independent of signaling. In particular,
+// a crashed HTTP controller cannot send /h/close. Probe only live desktop
+// sessions at the policy check cadence. The probe never carries input or
+// media and a missed deadline cannot extend an input lease.
+func (s *muxStream) desktopAlive(accepted time.Time) bool {
+	m := s.mux
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last := m.lastFrame
+	if last.Before(accepted) {
+		last = accepted
+	}
+	silent := time.Since(last)
+	if s.err != nil || silent >= 5*ruleCheckPeriod {
+		return false
+	}
+	return silent < ruleCheckPeriod || m.controlLocked(envelope{Op: "ping"}) == nil
+}
+
 // Done is the immediate cancellation signal. Close also joins the underlying
 // carrier close, so a short-lived CLI cannot exit before the relay sees EOF.
 func (m *Mux) Close() error {
@@ -427,6 +446,10 @@ func (m *Mux) receiveLocked(e envelope) error {
 		}
 		s.ready = true
 		s.sendCredit = e.Credit
+	case "input_stopped":
+		if !m.hostSide || e != shape || !s.ready || s.remoteFin || !s.request.desktop.inputStopped() {
+			return ErrProtocol
+		}
 	case "window":
 		shape.Credit = e.Credit
 		if e != shape || !s.ready || e.Credit == 0 || e.Credit > windowSize-s.sendCredit {
@@ -461,6 +484,7 @@ func (m *Mux) receiveLocked(e envelope) error {
 		// then permits only already-in-flight data, within the original grant.
 		delete(m.streams, e.SID)
 		if s.err == nil {
+			s.peerClosed = e.Op == "close"
 			s.finishLocked(terminal)
 			return m.controlLocked(envelope{SID: e.SID, Op: "close"})
 		}

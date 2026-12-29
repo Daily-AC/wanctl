@@ -356,6 +356,11 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 	ctx, cancel := context.WithCancel(parent)
 	in := make(chan Signal, 8)
 	out := make(chan Signal, maxCandidates+2)
+	var stopped chan struct{}
+	if s.approved != nil {
+		stopped = make(chan struct{}, 1)
+		s.inputStopped = sync.OnceFunc(func() { stopped <- struct{}{} })
+	}
 	done := make(chan struct{})
 	var sessionErr error
 	go func() {
@@ -385,6 +390,12 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 			continue
 		}
 		select {
+		case <-stopped:
+			// Notify only the local host. No input data, epoch or new
+			// permission is carried by this irrevocable downgrade.
+			if err := w.write(parent, jsonPacket(envelope{V: 1, SID: 1, Op: "input_stopped"})); err != nil {
+				return err
+			}
 		case <-done:
 			if sessionErr == nil {
 				if rx.pending.Len() != 0 {
