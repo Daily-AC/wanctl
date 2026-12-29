@@ -84,6 +84,7 @@ var archPackageLayers = map[string]int{
 	"internal/console":     2,
 	"internal/desktop":     2,
 	"internal/notify":      2,
+	"internal/pluginhost":  2,
 
 	// L3: Runtime daemons and channel adapters (depend ONLY on L0..L2; diagonal)
 	"internal/agent":    3,

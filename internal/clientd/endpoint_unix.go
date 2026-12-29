@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"wanctl/internal/localuser"
 )
 
@@ -31,14 +30,6 @@ func (ep *endpoint) locate() error {
 }
 
 func detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
-
-func tryLock(f *os.File) error {
-	err := unix.Flock(int(f.Fd()), unix.LOCK_NB|unix.LOCK_EX)
-	if errors.Is(err, unix.EWOULDBLOCK) {
-		return ErrAlreadyRunning
-	}
-	return err
-}
 
 func verifyPeer(c *net.UnixConn) error {
 	raw, err := c.SyscallConn()

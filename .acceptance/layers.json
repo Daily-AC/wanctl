@@ -22,7 +22,7 @@
     },
     {
       "name": "integration",
-      "cmd": "go test -json -count=1 . ./cmd/release-manifest ./internal/agent ./internal/client ./internal/clientd ./internal/desktop ./internal/elevate ./internal/httpconn ./internal/mcp ./internal/opencu ./internal/relay ./internal/server ./internal/transport ./internal/wsconn",
+      "cmd": "go test -json -count=1 . ./cmd/release-manifest ./internal/agent ./internal/client ./internal/clientd ./internal/desktop ./internal/elevate ./internal/httpconn ./internal/mcp ./internal/opencu ./internal/pluginhost ./internal/relay ./internal/server ./internal/transport ./internal/wsconn",
       "count": "go-json"
     }
   ],

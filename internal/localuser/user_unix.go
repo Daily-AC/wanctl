@@ -3,6 +3,7 @@
 package localuser
 
 import (
+	"errors"
 	"os"
 	"syscall"
 
@@ -26,3 +27,11 @@ func Private(_ string, info os.FileInfo, mode os.FileMode) bool {
 }
 
 func privateHandle(*os.File) bool { return true }
+
+func tryLock(f *os.File) error {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_NB|unix.LOCK_EX)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return ErrLocked
+	}
+	return err
+}

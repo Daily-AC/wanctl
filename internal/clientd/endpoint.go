@@ -68,21 +68,12 @@ func currentEndpoint() (endpoint, error) {
 	return ep, err
 }
 
-// The lifetime lock is independent of the short-lived launcher lock. Never
-// unlink a lock file because another process may already hold its inode.
 func lock(root *os.Root, name string) (*os.File, error) {
-	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if errors.Is(err, os.ErrExist) {
-		f, err = localuser.OpenFile(root, name, os.O_RDWR, 0600)
+	f, err := localuser.TryLock(root, name)
+	if errors.Is(err, localuser.ErrLocked) {
+		return nil, ErrAlreadyRunning
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := tryLock(f); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return f, err
 }
 
 func readSecret(root *os.Root) ([]byte, error) {
@@ -208,12 +199,8 @@ func (ep endpoint) start(ctx context.Context, root *os.Root) (connection, error)
 }
 
 func (ep endpoint) launch() error {
-	exe, err := os.Executable()
-	if err != nil || !filepath.IsAbs(exe) {
-		return ErrUnavailable
-	}
-	st, err := os.Lstat(exe)
-	if err != nil || !st.Mode().IsRegular() || st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+	exe, err := localuser.Executable()
+	if err != nil {
 		return ErrAuth
 	}
 	cmd := exec.Command(exe, "--profile", ep.profile, "clientd", "--idle")

@@ -98,3 +98,50 @@ func OpenFile(root *os.Root, name string, flags int, mode os.FileMode) (*os.File
 	}
 	return f, nil
 }
+
+var ErrLocked = errors.New("local state locked")
+
+// TryLock takes an exclusive nonblocking lock until the returned file closes.
+// Never unlink a lock file because another process may already hold its inode.
+func TryLock(root *os.Root, name string) (*os.File, error) {
+	if filepath.Base(name) != name || !filepath.IsLocal(name) {
+		return nil, ErrUnsafe
+	}
+	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		f, err = OpenFile(root, name, os.O_RDWR, 0600)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tryLock(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Executable resolves only the running image. Do not search PATH or launch
+// from a writable or linked directory. On Linux also compare the running inode.
+func Executable() (string, error) {
+	path, err := os.Executable()
+	if err != nil || !filepath.IsAbs(path) {
+		return "", ErrUnsafe
+	}
+	parent, err := CanonicalDir(filepath.Dir(path))
+	if err != nil {
+		return "", ErrUnsafe
+	}
+	path = filepath.Join(parent, filepath.Base(path))
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || !safeComponent(st) {
+		return "", ErrUnsafe
+	}
+	if runtime.GOOS == "linux" {
+		self, err := os.Stat("/proc/self/exe")
+		if err != nil || !os.SameFile(st, self) {
+			return "", ErrUnsafe
+		}
+	}
+	return path, nil
+}

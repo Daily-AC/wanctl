@@ -12,3 +12,5 @@ func safeComponent(os.FileInfo) bool                { return false }
 func Private(string, os.FileInfo, os.FileMode) bool { return false }
 
 func privateHandle(*os.File) bool { return false }
+
+func tryLock(*os.File) error { return ErrUnsafe }
