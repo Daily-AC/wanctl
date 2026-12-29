@@ -68,15 +68,16 @@ func (a *Agent) doDesktopUsing(conn io.ReadWriter, fp, peerName string, m protoc
 	}
 	command := desktop.Summary(m.Action, m.Desktop, false)
 	detail := desktop.Summary(m.Action, m.Desktop, true)
-	ok, decision := a.gateContext(ctx, policy.Request{Kind: policy.KindExec, Cmd: command, Peer: fp}, checks...)
-	if ok && (!checksPass(checks) || ctx.Err() != nil) {
-		ok, decision = false, "delegation inactive"
-	}
-	if !ok {
-		release()
-		a.logSessionEvent(audit, eventlog.Event{Type: "exec", PeerFP: fp, PeerName: peerName, Detail: detail, Decision: decision})
-		_ = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindReject, Reason: "command denied by device policy: " + command})
-		return pending
+	decision := "not-executed"
+	denied := false
+	approve := func(call context.Context) bool {
+		var ok bool
+		ok, decision = a.gateContext(call, policy.Request{Kind: policy.KindExec, Cmd: command, Peer: fp}, checks...)
+		if ok && (!checksPass(checks) || call.Err() != nil) {
+			ok, decision = false, "delegation inactive"
+		}
+		denied = !ok
+		return ok
 	}
 	label := peerName
 	if a.known != nil {
@@ -87,9 +88,14 @@ func (a *Agent) doDesktopUsing(conn io.ReadWriter, fp, peerName string, m protoc
 	label = fp[:min(len(fp), 20)] + " · " + label
 	var session *uint32
 	ctx = desktop.WithSessionObserver(ctx, func(id uint32) { session = &id })
-	res, data := a.desktop.Do(ctx, fp, label, m.Action, m.RequestID, m.Desktop, run)
+	res, data := a.desktop.DoWithApproval(ctx, fp, label, m.Action, m.RequestID, m.Desktop, approve, run)
 	// Only device work belongs under the writer reservation.
 	release()
+	if denied {
+		a.logSessionEvent(audit, eventlog.Event{Type: "exec", PeerFP: fp, PeerName: peerName, Detail: detail, Decision: decision})
+		_ = protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindReject, Reason: "command denied by device policy: " + command})
+		return pending
+	}
 	code := 0
 	if res.Status != "completed" {
 		code = 1
