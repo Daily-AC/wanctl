@@ -1632,45 +1632,6 @@ func (a *Agent) serveConsole(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// runConsolePrompt is a local CLI front-end for approval requests. It runs in a
-// goroutine when the agent is launched in an interactive terminal. Only
-// ordinary console decisions are shared with Portal. Desktop consent stays
-// on the separate one-shot local channel on both carriers.
-func (a *Agent) runConsolePrompt(ctx context.Context) {
-	var ch <-chan struct{}
-	if a.opts.Transport != "http" {
-		changes, unsub := a.console.Subscribe()
-		defer unsub()
-		ch = changes
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case p := <-a.extensions.desktop.prompts:
-			p.ask(os.Stdin, os.Stdout)
-			continue
-		case _, ok := <-ch:
-			if !ok {
-				return
-			}
-		}
-		snap := a.console.State()
-		for _, p := range snap.Pending {
-			fmt.Print(approvalPrompt(p))
-			var line string
-			fmt.Scanln(&line)
-			// console.Decide speaks the y/a/g/n vocabulary directly; anything
-			// else (incl. empty) maps to deny.
-			verdict := strings.TrimSpace(strings.ToLower(line))
-			if verdict == "" {
-				verdict = "n"
-			}
-			a.console.Decide(p.ID, verdict)
-		}
-	}
-}
-
 // approvalPrompt is what the device's own terminal shows for a pending request.
 // The command is the controller's text, and a terminal would act on control
 // characters in it — enough to show one command while the owner approves

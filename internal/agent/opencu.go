@@ -70,8 +70,8 @@ func (a *Agent) PrepareDesktopUpdate() func() {
 	return func() { resume(); a.installMu.Unlock() }
 }
 
-// CloseDesktop is bounded cleanup for the production exit/re-exec path, which
-// must not wait for an unrelated terminal prompt blocked in Scanln.
+// CloseDesktop is bounded cleanup for the production exit/re-exec path, independent
+// of any unanswered local approval.
 func (a *Agent) CloseDesktop() {
 	if stop := a.extensions.desktop.stop; stop != nil {
 		// View-only and still-pending grants do not have a writer lease.

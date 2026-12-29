@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -35,10 +33,8 @@ func TestDesktopConsentNeverUsesSavedOrRemoteDecisions(t *testing.T) {
 		}
 	}
 	for _, line := range []string{"y", "a", "g", "yes", "\n", ""} {
-		reply := make(chan bool, 1)
-		p := desktopPrompt{t.Context(), "test", "test", reply}
-		p.ask(strings.NewReader(line+"\n"), io.Discard)
-		if <-reply {
+		p := terminalPrompt{id: "ABCDEF", local: &desktopPrompt{}}
+		if _, matched := p.consume([]byte(line + "\n")); matched {
 			t.Fatal("generic approval accepted")
 		}
 	}

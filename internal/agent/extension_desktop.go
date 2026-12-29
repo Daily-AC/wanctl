@@ -2,8 +2,6 @@ package agent
 
 import (
 	"context"
-	"crypto/rand"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -95,19 +93,6 @@ type desktopPrompt struct {
 	decision      chan bool
 }
 
-func (p desktopPrompt) ask(in io.Reader, out io.Writer) {
-	if p.ctx.Err() != nil {
-		return
-	}
-	code := rand.Text()[:6]
-	_, err := fmt.Fprintf(out, "\nLocal desktop approval\nController: %s\nOperation: %s\nType %s to approve once, or n to deny: ", p.fp, p.operation, code)
-	var line string
-	if err == nil {
-		_, err = fmt.Fscanln(in, &line)
-	}
-	p.decision <- err == nil && line == code && p.ctx.Err() == nil
-}
-
 func (d *desktopExtensions) confirm(ctx context.Context, fp, op string) bool {
 	if d.prompts == nil || !localuser.Ordinary() || ctx.Err() != nil {
 		return false
@@ -115,15 +100,24 @@ func (d *desktopExtensions) confirm(ctx context.Context, fp, op string) bool {
 	wait, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	prompt := desktopPrompt{wait, fp, op, make(chan bool, 1)}
+	// Let the single reader atomically retire an expired ID or refuse
+	// a concurrent request. Never queue behind another live approval.
+	var stopped <-chan struct{}
+	if d.ctx != nil {
+		stopped = d.ctx.Done()
+	}
 	select {
 	case d.prompts <- prompt:
-	default:
-		// Never queue behind another controller or consent dialog.
+	case <-stopped:
+		return false
+	case <-wait.Done():
 		return false
 	}
 	select {
 	case ok := <-prompt.decision:
-		return ok && wait.Err() == nil
+		return ok && wait.Err() == nil && (d.ctx == nil || d.ctx.Err() == nil)
+	case <-stopped:
+		return false
 	case <-wait.Done():
 		return false
 	}
