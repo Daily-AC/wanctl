@@ -600,7 +600,7 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 			}
 			dialURL := entry.dialRelay(baseRelay)
 			dialStart := time.Now()
-			tc, derr := c.raceRelayAndLAN(ctx, dialURL, entry.target, 0, func() (net.Conn, int64, error) {
+			tc, derr := c.raceRelayAndLAN(ctx, dialURL, entry.target, entry.nodeID, 0, func() (net.Conn, int64, error) {
 				nc, err := c.dialAt(ctx, dialURL, entry.target)
 				return nc, time.Since(dialStart).Milliseconds(), err
 			})
@@ -629,7 +629,7 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 		}
 		resolveMS = time.Since(resStart).Milliseconds()
 		dialURL = res.dialRelay(baseRelay)
-		tc, err := c.raceRelayAndLAN(ctx, dialURL, res.target, resolveMS, func() (net.Conn, int64, error) {
+		tc, err := c.raceRelayAndLAN(ctx, dialURL, res.target, res.nodeID, resolveMS, func() (net.Conn, int64, error) {
 			dStart := time.Now()
 			nc, derr := c.dialAt(ctx, dialURL, res.target)
 			return nc, time.Since(dStart).Milliseconds(), derr
@@ -677,7 +677,7 @@ func (c *Client) dialTargetWithRelay(ctx context.Context, target string) (net.Co
 	res = r.res
 	dialURL = res.dialRelay(baseRelay)
 	crossNode := res.nodeURL != "" && !sameRelayOrigin(res.nodeURL, baseRelay)
-	tc, err := c.raceRelayAndLAN(ctx, dialURL, res.target, resolveMS, func() (net.Conn, int64, error) {
+	tc, err := c.raceRelayAndLAN(ctx, dialURL, res.target, res.nodeID, resolveMS, func() (net.Conn, int64, error) {
 		if crossNode {
 			go func() {
 				if d := <-dc; d.nc != nil {

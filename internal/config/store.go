@@ -203,7 +203,11 @@ func writeAtomicInConfig(name, value string) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), name+".*.tmp")
+	return writeAtomicConfigFile(p, value)
+}
+
+func writeAtomicConfigFile(p, value string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".*.tmp")
 	if err != nil {
 		return err
 	}
