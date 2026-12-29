@@ -22,7 +22,8 @@ export async function checkGallery(cdp, base, out) {
   };
   const key = async (key, modifiers = 0) => {
     const code = key === 'k' ? 'KeyK' : key;
-    for (const type of ['rawKeyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code, modifiers });
+    const windowsVirtualKeyCode = key === 'Tab' ? 9 : undefined;
+    for (const type of ['rawKeyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code, modifiers, windowsVirtualKeyCode });
   };
   const point = async selector => {
     const result = await cdp.eval(`
@@ -201,7 +202,8 @@ export async function checkGallery(cdp, base, out) {
   const fp = 'SHA256:Lq7WdEr2ZmXc4Nv8TbKiA1YpHs6UoJf3RgQeSxCwPaB=';
   const pair = '#pair?device=quarry&fp=' + encodeURIComponent(fp);
   await send('Page.navigate', {url:base + '/login.html' + pair});
-  await until("!!document.querySelector('a.btn.go')");
+  // The link is parsed before auth.js appends the fragment to its next URL.
+  await until("document.readyState==='complete' && !!document.querySelector('a.btn.go')");
   assert.equal(await read("new URL(document.querySelector('a.btn.go').href).searchParams.get('next')"), '/' + pair);
   await navigate('lang=en&slow=200', pair);
   await until("!!document.querySelector('#pair.show #pairYes:not(:disabled):not([hidden])')");
@@ -213,4 +215,116 @@ export async function checkGallery(cdp, base, out) {
   assert.equal(await read("window.previewRequests.some(r=>r.device==='slate' && r.path.endsWith('/console'))"),false);
   assert.deepEqual(cdp.takeErrors(), []);
   console.log('PASS: late console and log responses, login hash preservation, managed and use-only pairing gates.');
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+
+  // Switching to a share hides owner actions. Stepping to the last device
+  // disables the arrow. Both transitions must keep keyboard focus in the gallery.
+  await navigate('lang=en', '#device/orchard');
+  await current('orchard', 'sleep');
+  const focus = async id => {
+    await cdp.eval(`document.getElementById('${id}').focus()`);
+    assert.equal(await read('document.activeElement.id'), id);
+  };
+  const focusedDevice = () => read("document.activeElement.matches('#grid [aria-current=true]') && document.activeElement.dataset.dev");
+  await focus('dGear');
+  await key('ArrowRight');
+  await current('slate', 'server');
+  assert.equal(await focusedDevice(), 'slate', 'focus after hiding device settings');
+  await focus('nextDevice');
+  await key('ArrowRight');
+  await current('quarry', 'server');
+  assert.equal(await focusedDevice(), 'quarry', 'focus after disabling the next arrow');
+  await click('[data-tab=trust]');
+  await settled();
+  await click('#dMode');
+  await key('Tab');
+  assert.equal(await read('document.activeElement.id'), 'rAdd', 'Tab from the open mode menu');
+  await click('#dMode');
+  await key('Tab', 8);
+  assert.equal(await read('document.activeElement.id'), 'dsClose', 'Shift+Tab from the open mode menu');
+  assert.ok(await read("document.querySelector('#dModeList').hidden && !!document.querySelector('#deviceSheet.show')"));
+  assert.equal(await read("window.previewRequests.some(r=>r.path.endsWith('/mode'))"), false);
+
+  // Capture the OFF snapshot before releasing the first read. A second open
+  // and a successful POST to the same device must supersede it.
+  await navigate('lang=en', '#device/kestrel');
+  await current('kestrel', 'desktop');
+  await cdp.eval(`
+    const original = window.fetch;
+    window.fetch = async (url, opts) => {
+      const reply = await original(url, opts);
+      if (url.endsWith('/notify?device=kestrel') && !window.releaseNotify) {
+        await new Promise(resolve => window.releaseNotify = resolve);
+      }
+      return reply;
+    };
+  `);
+  await click('#dGear');
+  await until("typeof window.releaseNotify === 'function'");
+  await key('Escape');
+  await click('#dGear');
+  await until("!!document.querySelector('#dsNotifySw').getClientRects().length");
+  await settled();
+  await click('#dsNotifySw');
+  await until("document.querySelector('#dsNotifySw').getAttribute('aria-checked') === 'true'");
+  await cdp.eval('window.releaseNotify()');
+  await settled();
+  assert.ok(await read("!!document.querySelector('#dsNotify:not([hidden]) #dsNotifySw.on[aria-checked=true]')"),
+    'stale notification GET overwrote the saved setting');
+
+  // The reverse ordering matters too. Reopening while the write is in
+  // flight must not start another GET until the server has saved the change.
+  await cdp.eval(`
+    const original = window.fetch;
+    window.fetch = async (url, opts) => {
+      if (url === '/api/devices/notify' && opts?.method === 'POST') {
+        await new Promise(resolve => window.commitNotify = resolve);
+      }
+      return original(url, opts);
+    };
+  `);
+  await click('#dsNotifySw');
+  await until("typeof window.commitNotify === 'function'");
+  await key('Escape');
+  await click('#dGear');
+  await settled();
+  assert.equal(await read("window.previewRequests.filter(r=>r.path==='/api/devices/notify' && r.method==='GET').length"), 2,
+    'a reopened sheet must wait for its pending save');
+  await cdp.eval('window.commitNotify()');
+  await until("!!document.querySelector('#dsNotify:not([hidden]) #dsNotifySw[aria-checked=false]')");
+
+  // Keep the requested route until the user's permissions can be resolved.
+  const failIdentity = async (params, hash) => {
+    await send('Page.navigate', { url: 'about:blank' });
+    await send('Page.navigate', { url: base + '/?avatar=off&scene=me-retry&' + params + hash });
+    await until("window.previewRequests?.some(r=>r.path==='/api/me') && document.querySelector('#obGo, #grid [aria-current=true]')");
+  };
+  await failIdentity('lang=en', '#device/bench-02/settings');
+  assert.equal(await read("document.querySelector('#dShared').getClientRects().length"), 0);
+  assert.equal(await read("window.previewRequests.some(r=>r.path.startsWith('/api/devices/'))"), false);
+  await cdp.eval("document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('online'))");
+  await until("!!document.querySelector('#deviceSheet.show [data-pane=settings].show') && !!document.querySelector('.phone-screen')");
+  await settled();
+  const account = await cdp.eval(`
+    return {
+      identityReads: window.previewRequests.filter(r=>r.path==='/api/me').length,
+      owner: !document.querySelector('#dGear').hidden && document.querySelector('#dShared').hidden,
+      originalRoute: location.hash === '#device/bench-02/settings',
+      privileges: !document.querySelector('#sInvites').hidden && !document.querySelector('#sEmail').hidden
+    };
+  `);
+  assert.deepEqual(account, { identityReads: 2, owner: true, originalRoute: true, privileges: true });
+
+  await failIdentity('lang=zh&role=user', '#device/slate/settings');
+  assert.equal(await read("document.querySelector('#obGo').textContent"), '重试');
+  await click('#obGo');
+  await current('slate', 'server');
+  assert.equal(await read('location.hash'), '#device/slate');
+  assert.ok(await read("['dGear','dPackages','sInvites'].every(id=>document.getElementById(id).hidden)"));
+  assert.ok(await read("!document.querySelector('#dShared').hidden && document.querySelector('#dMode').disabled"));
+  assert.equal(await read("window.previewRequests.some(r=>r.device==='slate' && r.path!=='/api/devices/logs')"), false);
+  assert.deepEqual(cdp.takeErrors(), []);
+  console.log('PASS: focus after device changes, mode menu Tab order, stale notification read, identity retry and owner settings recovery.');
 }

@@ -53,6 +53,7 @@
       noneOnDevice: 'Nothing waiting on this device.',
       cantReach: 'Cannot reach this device — it may be offline.',
       cantList: 'Cannot reach the relay, so the device list is unavailable. Nothing has been removed.',
+      cantIdentify: 'Account details unavailable', identityRetry: 'We’ll try again automatically.',
       kind: { exec: 'command', 'exec-elevated': 'ELEVATED command', read: 'read a file', write: 'write a file', logs: 'read the event log' },
       wantsTo: function (d) { return d; },
       from: 'from', cwd: 'in',
@@ -231,6 +232,7 @@
       noneOnDevice: '这台设备没有待审批。',
       cantReach: '连不上这台设备，它可能不在线。',
       cantList: '连不上中继，暂时列不出设备。什么都没有丢。',
+      cantIdentify: '暂时无法读取账号信息', identityRetry: '稍后会自动重试。',
       kind: { exec: '命令', 'exec-elevated': '提权命令', read: '读取文件', write: '写入文件', logs: '读取事件日志' },
       wantsTo: function (d) { return d; },
       from: '来自', cwd: '工作目录',
@@ -603,8 +605,8 @@
     syncLayers();
     if (i !== layers.length) return;
     var from = item.from;
-    if (!from || !from.isConnected || !from.getClientRects().length) {
-      from = activeLayer() ? activeLayer().el : $('#grid [aria-current="true"]') || $('#home');
+    if (!from || from === document.body || from.disabled || !from.isConnected || !from.getClientRects().length) {
+      from = activeLayer() ? activeLayer().el : galleryFocusTarget();
     }
     from.focus({ preventScroll: true });
   }
@@ -778,6 +780,7 @@
   // A display name is never a route. The relay resolves a bare name to our
   // own device first, and rejects multiple shares with the same name.
   var devices = [], me = null, ready = false;
+  var starting = false, identityError = '';
   var routes = new Map(), duplicates = new Set(), labels = new Map(), platforms = new Map();
   var latestWanctlVersion = '', deviceListVersion = 0, devLoadFailed = false, listing = false;
   var cur = null, selected = null, lastKey = '', pollGen = 0;
@@ -874,20 +877,24 @@
   }
 
   function renderDevices() {
-    var empty = !devices.length, board = $('#onboard');
+    var empty = !me || !devices.length, board = $('#onboard');
     $('#gallery').hidden = empty;
     $('#jump').hidden = !galleryVisible() || devices.length < 2;
     board.hidden = !empty;
     if (empty) {
       $('#grid').replaceChildren();
-      board.innerHTML = '<div class="onboard"><h1>' + esc(devLoadFailed ? t().cantList : t().noDevices) +
-        '</h1>' + (devLoadFailed ? '' : '<p>' + esc(t().firstDevice) + '</p>') +
-        '<button class="btn" id="obGo">' + esc(devLoadFailed ? t().retry : t().install) + '</button></div>';
+      var retry = !me || devLoadFailed;
+      var title = !me ? t()[identityError] : devLoadFailed ? t().cantList : t().noDevices;
+      var hint = !retry ? t().firstDevice : !me && identityError === 'cantIdentify' ? t().identityRetry : '';
+      board.innerHTML = '<div class="onboard"><h1>' + esc(title) +
+        '</h1>' + (hint ? '<p>' + esc(hint) + '</p>' : '') +
+        '<button class="btn" id="obGo">' + esc(retry ? t().retry : t().install) + '</button></div>';
       $('#obGo').onclick = function () {
-        if (!devLoadFailed) return go('settings/downloads');
+        if (!retry) return go('settings/downloads');
         this.disabled = true;
         this.textContent = t().loading;
-        loadDevices();
+        if (!me) startPortal();
+        else loadDevices();
       };
       return;
     }
@@ -950,9 +957,14 @@
     if (d === selected && lastState) return (lastState.pending || []).length + (lastState.pending_pairings || []).length;
     return isOwner(d) && d.online ? waitCount.get(d.name) || 0 : 0;
   }
+  function galleryFocusTarget() {
+    var current = $('#grid [aria-current="true"]');
+    if (current && current.getClientRects().length) return current;
+    return $('#dInfo').getClientRects().length ? $('#dInfo') : $('#home');
+  }
   function paintDock() {
     var dock = $('#grid'), index = devices.indexOf(selected);
-    var focus = dock.contains(document.activeElement);
+    var focused = document.activeElement, inDock = dock.contains(focused);
     devices.forEach(function (d, i) {
       var b = dock.children[i];
       if (!b) {
@@ -977,10 +989,12 @@
       $('.dock-count', b).textContent = n ? String(n) : '';
     });
     while (dock.children.length > devices.length) dock.lastElementChild.remove();
-    if (focus && dock.children[index]) dock.children[index].focus({ preventScroll: true });
     $('#prevDevice').disabled = index <= 0;
     $('#nextDevice').disabled = index >= devices.length - 1;
     $('#prevDevice').hidden = $('#nextDevice').hidden = devices.length < 2;
+    if (inDock || (focused && focused.disabled && focused.matches('.arrow'))) {
+      galleryFocusTarget().focus({ preventScroll: true });
+    }
   }
 
   // A stage visualizes the information the agent actually reports. There is
@@ -1064,6 +1078,7 @@
   var actionOrder = $$('#dActions .tab');
   function paintDevice() {
     var d = selected, dn = devName(cur, d);
+    var focused = document.activeElement, inSlide = slide.contains(focused);
     var owner = isOwner(d), usable = !ambiguous(d), admin = usable && mayAdminister(cur);
     var live = d.online && usable, n = deviceWait(d), type = archetype(d);
     if ($('#dName').textContent !== dn.label) $('#dName').textContent = dn.label;
@@ -1101,12 +1116,14 @@
     // Keep keyboard and visual order identical, even when the active task changes.
     var actions = $('#dActions');
     if (primary && actions.firstElementChild !== primary) {
-      var focused = document.activeElement;
       actions.replaceChildren(primary, ...actionOrder.filter(function (b) { return b !== primary; }));
-      if (actions.contains(focused)) focused.focus({ preventScroll: true });
     }
     paintDeviceVersions(d);
     paintStage();
+    if (inSlide) {
+      var target = focused.disabled || !focused.getClientRects().length ? galleryFocusTarget() : focused;
+      if (document.activeElement !== target) target.focus({ preventScroll: true });
+    }
   }
 
   // Keep one live slide regardless of fleet size. During the transition only,
@@ -1138,7 +1155,6 @@
   }
   function choose(index, offset) {
     var d = devices[index], dir = Math.sign(index - devices.indexOf(selected));
-    var focus = dock.contains(document.activeElement);
     resetMotion();
     offset = offset || 0;
     if (!d || d === selected) {
@@ -1159,7 +1175,6 @@
     history.replaceState(null, '', ambiguous(d) ? '#devices' : '#device/' + encodeURIComponent(d.name));
     openDevice(d);
     centerDock();
-    if (focus) dock.children[index].focus({ preventScroll: true });
     if (outgoing) {
       var width = dir * track.clientWidth;
       animateSlide(outgoing, offset, -width).onfinish = function () { outgoing.remove(); };
@@ -1428,6 +1443,7 @@
 
   function closeDevice() {
     pollGen++;
+    notifySequence++;
     clearTimeout(consoleTimer);
     if (deviceRequests) deviceRequests.abort();
     cur = selected = lastState = identityChange = shownLog = phone = null;
@@ -1602,6 +1618,7 @@
     dismiss($('#deviceSheet'));
     panel = '';
     if (settings) {
+      notifySequence++;
       $('#dsAdbForm').reset();
       adbFormFor = null;
       if (navigating !== true && cur && location.hash.endsWith('/settings')) history.replaceState(null, '', '#device/' + encodeURIComponent(cur));
@@ -1733,7 +1750,11 @@
     else if (e.key === 'End') { e.preventDefault(); modeFocus(modeOpts.length - 1); }
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickMode(modeOpts[modeIx].dataset.v); }
     else if (e.key === 'Escape') { e.preventDefault(); modeMenu(false); modeBtn.focus(); }
-    else if (e.key === 'Tab') modeMenu(false);
+    else if (e.key === 'Tab') {
+      // Resume the sheet's Tab order from the trigger as the option disappears.
+      modeMenu(false);
+      modeBtn.focus({ preventScroll: true });
+    }
   };
   modeOpts.forEach(function (o) {
     o.onclick = function () { pickMode(o.dataset.v); };
@@ -1821,7 +1842,7 @@
   $('#logReload').onclick = loadLog;
 
   /* ── 设备设置（齿轮在哪一层就是哪一层的设置） ─────────────────────── */
-  var devNotify = {};
+  var devNotify = {}, notifySequence = 0, notifyWrites = new Map();
 
   function health(el, h, empty) {
     if (!h) { el.className = 'note'; el.textContent = empty || t().noAttempts; return; }
@@ -1836,7 +1857,7 @@
   }
 
   function loadDeviceSettings(name) {
-    var gen = pollGen;
+    var seq = ++notifySequence;
     $('#dsNotify').hidden = true;
     $('#dsAdb').hidden = !(lastState && lastState.info && lastState.info.adb_pair);
     paintAdb(lastState && lastState.adb);
@@ -1845,10 +1866,15 @@
     $('#dsAliasIn').value = aliasOf(name);
     $('#dsAliasIn').placeholder = t().aliasNone;
 
-    jget('/api/devices/notify?device=' + encodeURIComponent(name), deviceRequests.signal).then(function (c) {
-      if (gen !== pollGen) return;
+    // Reopening the same device does not change pollGen. Wait for its pending
+    // save before reading, and only let the latest request update this sheet.
+    Promise.resolve(notifyWrites.get(name)).then(function () {
+      if (seq !== notifySequence) return;
+      return jget('/api/devices/notify?device=' + encodeURIComponent(name), deviceRequests.signal);
+    }).then(function (c) {
+      if (seq !== notifySequence) return;
       devNotify = c; $('#dsNotify').hidden = false; paintDevNotify();
-    }).catch(function () { if (gen === pollGen) $('#dsNotify').hidden = true; });
+    }).catch(function () { if (seq === notifySequence) $('#dsNotify').hidden = true; });
     loadPhone();
   }
 
@@ -1964,12 +1990,19 @@
     health($('#dsNotifyHealth'), devNotify.health);
   }
   $('#dsNotifySw').onclick = function () {
-    if (roGuard(cur)) return;
-    var gen = pollGen;
-    jpost('/api/devices/notify', { device: cur, enabled: !devNotify.enabled })
+    if (roGuard(cur) || $('#dsNotify').hidden || notifyWrites.has(cur)) return;
+    var name = cur, seq = ++notifySequence;
+    var write = jpost('/api/devices/notify', { device: name, enabled: !devNotify.enabled })
       .then(function (r) { return r.json(); })
-      .then(function (saved) { if (gen !== pollGen) return; saved.health = devNotify.health; devNotify = saved; paintDevNotify(); })
-      .catch(oops);
+      .then(function (saved) {
+        if (seq !== notifySequence) return;
+        saved.health = devNotify.health;
+        devNotify = saved;
+        paintDevNotify();
+      })
+      .catch(function (e) { if (seq === notifySequence) oops(e); })
+      .finally(function () { notifyWrites.delete(name); });
+    notifyWrites.set(name, write);
   };
 
   // 中继把这三种拒绝写成裸 token；照着翻成一句人话，其余错误照常走 oops。
@@ -2829,7 +2862,10 @@
   $('#home').onclick = function () { go('devices'); };
 
   function repaint() {
-    if (!ready) return;
+    if (!ready) {
+      if (!me && identityError) renderDevices();
+      return;
+    }
     if (galleryVisible()) {
       renderDevices();
       applyPending(pending);
@@ -2851,23 +2887,33 @@
   applyLang(saved === 'zh' || saved === 'en' ? saved
     : (navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
 
-  // 路由要等身份到手：allowedSet 靠 me.role 判断，me 还是 null 时
-  // #settings/invites 会被放行，那正是 issue #10 那个洞。
-  var whoami = jget('/api/me').then(function (m) {
-    me = m;
-    paintWho(m);
-    if (m.role === 'admin') $('#sInvites').hidden = false;
-    if (m.mail) $('#sEmail').hidden = false;
-  }).catch(function (e) {
-    // 页面本身是门后面的，正常走不到这里；开着的旧标签页在门立起来之后
-    // 刷新数据时会碰到，送它去门页。
-    if (e && e.status === 403 && ('' + e.message).trim() === 'email-required') {
-      location.href = '/auth/email?next=' + encodeURIComponent('/' + (location.hash.startsWith('#pair?') ? location.hash : ''));
-      return;
-    }
-    $('#who').hidden = false;
-    $('#whoName').textContent = t().notSignedIn;
-  });
+  // Keep owner settings and pairing links intact until the account is known.
+  // Retrying both reads also resolves duplicate device names in the right namespace.
+  function startPortal() {
+    if (ready || starting) return;
+    starting = true;
+    $('#gear').disabled = true;
+    var whoami = jget('/api/me').then(function (m) {
+      if (!m || !m.namespace) { identityError = 'cantIdentify'; return; }
+      me = m;
+      paintWho(m);
+      $('#sInvites').hidden = m.role !== 'admin';
+      $('#sEmail').hidden = !m.mail;
+    }, function (e) {
+      if (e.status === 403 && ('' + e.message).trim() === 'email-required') {
+        location.href = '/auth/email?next=' + encodeURIComponent('/' + (location.hash.startsWith('#pair?') ? location.hash : ''));
+      }
+      identityError = e.status === 401 || e.status === 403 ? 'notSignedIn' : 'cantIdentify';
+    });
+    Promise.all([loadDevices(), whoami]).then(function () {
+      starting = false;
+      if (!me) return renderDevices();
+      noteDevices(devices);
+      ready = true;
+      $('#gear').disabled = false;
+      route();
+    });
+  }
 
   function paintWho(m) {
     var login = m.login || m.identity || '';
@@ -2902,18 +2948,17 @@
     if (d && d.current) { $('#ver').textContent = d.current; $('#ver').hidden = false; }
   }).catch(function () {});
 
-  Promise.all([loadDevices(), whoami]).then(function () {
-    noteDevices(devices);
-    ready = true;
-    route();
-  });
+  startPortal();
   setInterval(function () { if (!document.hidden) refreshPending(); }, 4000);
   function refreshGallery() {
-    if (!galleryVisible() || document.hidden) return;
+    if (document.hidden) return;
+    if (!ready) return startPortal();
+    if (!galleryVisible()) return;
     if (!listing) loadDevices(true);
     if (panel !== 'settings') loadPhone();
     if (selected && (archetype(selected) === 'server' || !mayAdminister(cur))) loadLog();
   }
   setInterval(refreshGallery, 15000);
   document.addEventListener('visibilitychange', refreshGallery);
+  window.addEventListener('online', refreshGallery);
 })();

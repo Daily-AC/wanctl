@@ -136,6 +136,7 @@ a:hover{text-decoration:underline}
    这里随手写一句 display:block 就会把它盖掉，图没加载出来时留下一个碎图标。 */
 .ava img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .top .tools{display:flex;align-items:center;gap:6px;flex:none}
+.top .who[hidden]+.tools{margin-left:auto}
 /* 头部的三个次级控件（版本号 / 语言 / 齿轮）共用一个形状。
    圆角 999 在这套语法里本来只给主 CTA 和 pill —— 它们是 pill。 */
 .chip{

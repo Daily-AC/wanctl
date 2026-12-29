@@ -20,6 +20,8 @@
   //   ?scene=oddcode /api/devices 返回一个字典里没有的裸错误码 → 未知码那一路
   //   ?scene=emptylists 令牌/邀请/好友/共享授权四张表全空 → 四处空态那一行
   var scene = new URLSearchParams(location.search).get('scene') || '';
+  var failFirstIdentity = scene === 'me-retry';
+  var deviceNotify = new Map();
 
   // 头像三态。真实端点只对 GitHub 会话返回 avatar_url，header(SSO) 模式不返回，
   // 而图片本身还可能加载失败 —— 三条路在界面上是两种样子，工装要两种都摆得出来。
@@ -330,7 +332,7 @@
     if (p === '/api/devices/install') return device === installDevice ? installState : {};
     if (p === '/api/devices/logs') return { logs: scene === 'nolog' ? [] : logs.slice().reverse() };
     if (p === '/api/devices/decide' || p === '/api/devices/identity/accept') return {};
-    if (p === '/api/devices/notify') return { enabled: false };
+    if (p === '/api/devices/notify') return deviceNotify.get(device) || { device: device, enabled: false };
     if (p === '/api/users/lookup') return {};
     // POST-only endpoints still need an entry here: match() returning undefined
     // is what produces the preview's 404, before the write branch is reached.
@@ -352,6 +354,10 @@
 
     var parsed = new URL(url, location.origin);
     window.previewRequests.push({ path: parsed.pathname, device: parsed.searchParams.get('device'), method: opts && opts.method || 'GET' });
+    if (failFirstIdentity && parsed.pathname === '/api/me') {
+      failFirstIdentity = false;
+      return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
+    }
     if (scene === 'down' && url.split('?')[0] === '/api/devices') {
       // 形状照抄真代码：门户拿不到中继时走的是 http.Error(w, "relay unreachable: …", 502)
       // —— 纯文本、502、末尾带换行。这里原来编了一个 {"error":"relay_unreachable"} 的
@@ -386,6 +392,11 @@
       // 写操作一律成功。工装不模拟状态机 —— 它是给眼睛看的，
       // 真正的裁决路径由 go test 覆盖。
       var out = { ok: true };
+      if (url === '/api/devices/notify') {
+        var notification = JSON.parse(opts.body);
+        out = { device: notification.device, enabled: notification.enabled, updated_at: ago(0) };
+        deviceNotify.set(out.device, out);
+      }
       if (url.indexOf('/api/devices/install?') === 0) {
         var ir = JSON.parse(opts.body);
         installDevice = new URLSearchParams(url.split('?')[1]).get('device');
