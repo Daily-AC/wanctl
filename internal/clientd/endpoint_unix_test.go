@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -63,8 +64,23 @@ func TestPrivateSocketLockAndStaleRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lockFile.Close()
-	if _, err := lock(root, "daemon.lock"); !errors.Is(err, ErrAlreadyRunning) {
-		t.Fatalf("second lock: %v", err)
+	checkServing := func(l listener) {
+		t.Helper()
+		if _, err := lock(root, "daemon.lock"); !errors.Is(err, ErrAlreadyRunning) {
+			t.Fatalf("second lock: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		c, err := ep.dial(ctx)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.Close()
+		server, err := l.accept(ctx)
+		if err != nil {
+			t.Fatalf("accept: %v", err)
+		}
+		server.Close()
 	}
 	ln, err := ep.listen(t.Context())
 	if err != nil {
@@ -77,32 +93,30 @@ func TestPrivateSocketLockAndStaleRecovery(t *testing.T) {
 			t.Fatalf("mode %s: %v", path, err)
 		}
 	}
-	c, err := ep.dial(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := ln.accept(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.Close()
-	server.Close()
+	checkServing(ln)
 	if _, err := ep.listen(t.Context()); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatal("live listener replaced")
 	}
-	original, err := ep.socket()
-	if err != nil {
+
+	// Leave the socket path behind as a crashed daemon would. A rebind can
+	// reuse its inode immediately, so check for refusal followed by service.
+	if err := ln.(*unixListener).UnixListener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ln.(*unixListener).UnixListener.Close()
+	c, err := net.DialTimeout("unix", ep.address, time.Second)
+	if err == nil {
+		c.Close()
+		t.Fatal("closed listener still reachable")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("expected connection refused on stale socket, got %v", err)
+	}
 	fresh, err := ep.listen(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fresh.Close()
-	if onDisk, err := ep.socket(); err != nil || os.SameFile(original, onDisk) {
-		t.Fatal("stale socket not replaced")
-	}
+	checkServing(fresh)
 	if _, err := newSecret(root); err != nil {
 		t.Fatal(err)
 	}
