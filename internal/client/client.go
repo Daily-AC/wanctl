@@ -84,6 +84,7 @@ type Client struct {
 	workspaceLink      *WorkspaceLink
 	pool               *SessionPool
 	singleAttempt      bool
+	storedToken        bool
 	version            string
 	recordLocalMetrics bool
 	metricsStore       *eventlog.MetricsStore
@@ -137,6 +138,7 @@ func New() (*Client, error) {
 		tr = config.Transport()
 	}
 	c := NewWith(id, known, relayURL, token, tr)
+	c.storedToken = os.Getenv("WANCTL_TOKEN") == ""
 	c.label = config.EnvOr("WANCTL_LABEL", config.StoredLabel())
 	c.recordLocalMetrics = true
 	c.lanDirect = config.LANDirectEnabled()

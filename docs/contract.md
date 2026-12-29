@@ -61,6 +61,7 @@ REFUSALS — none of these mean retry as-is:
 | `peers` | `wanctl_peers` | List reachable devices and whether their identity is pinned |
 | `pair` | `wanctl_pair` | Check a device's trust state, or get the URL to pair with it |
 | `exec` | `wanctl_exec` | Run a command, or a whole script, on a device |
+| `tunnel` | — | Forward TCP through a paired device over end-to-end mTLS |
 | `shell` | — | Type commands on a device at a prompt, as over ssh |
 | `read` | `wanctl_read` | Read a range of lines from a text file on a device |
 | `edit` | `wanctl_edit` | Replace a string inside a file on a device, atomically |
@@ -299,6 +300,41 @@ wanctl_exec{"target":"home-pc","command":"uname -a"}
 | `could not reach adbd on this device` | The adb elevation channel could not complete a usable connection, and the fix is on the phone. If every port says `connection refused`, ask the owner to turn on Developer options → Wireless debugging; Android turns it off on every reboot, when Wi-Fi drops and when the phone joins a different access point. If the app has no current port, ask the owner to tap 停用 and then 启用 so it discovers the port again. If a port says `adbd is running, but this connection was closed`, retry; if it keeps happening, pair the device again in the portal (Device settings → ADB pairing). A port whose own failure reads `remote error: tls` or `TLS handshake with adbd` likewise needs pairing again. |
 | `adbd is running, but this connection was closed` | TCP reached adbd but this connection ended during its handshake or read. Retry the command once; if it keeps happening, pair the device again in the portal (Device settings → ADB pairing). Wireless-debugging advice is not the fix for this failure. |
 | `TLS handshake with adbd` | adbd is running but does not accept wanctl's key (an app up to v0.14.0 prints `remote error: tls: …` after the port number instead). The pairing lapsed — Android revokes one that has not connected for 7 days unless Developer options → Disable adb authorization timeout is on — or the owner used Revoke USB debugging authorizations. Ask the owner to pair again in the portal (Device settings → ADB pairing); retrying will not help. |
+
+## `wanctl tunnel`
+
+*Forward TCP through a paired device over end-to-end mTLS*
+
+Choose one of -L or -D. The foreground listener binds only to 127.0.0.1. Stop
+it with Ctrl-C. Each TCP connection opens a separate stream. Only the device
+owner can use a tunnel through a previously paired controller. The relay and
+agent must support extensions and the agent must run as an ordinary user.
+
+**On the command line.**
+
+On the device, approve each exact destination with `wanctl rules add --kind
+network.connect --pattern HOST:PORT`. A DNS name also needs a separate rule
+for the resolved IP and port. Bypass mode grants no network access. Each
+stream lasts up to 60 seconds, with a 30-second idle timeout and a 64 MiB
+total transfer limit. The device accepts at most 16 concurrent streams.
+
+| Parameter | CLI | Type | Required | Meaning |
+|---|---|---|---|---|
+| — | `--target DEVICE` | string | **yes** | Your own paired device. Shared, delegated, scoped, Portal and workspace sessions are ineligible. |
+| — | `-L [127.0.0.1:]PORT:HOST:PORT` | string | no | Forward a local port to an exact destination from the device. Use brackets around IPv6 destinations. |
+| — | `-D [127.0.0.1:]PORT` | string | no | Serve authenticated SOCKS5 CONNECT locally. Set WANCTL_SOCKS_PASSWORD in the controller environment. Credentials stay local. BIND, UDP and reverse listeners are unsupported. |
+| — | `--socks-user NAME` | string | no | SOCKS5 username, default wanctl. Both credentials must be 1-255 bytes. |
+
+```
+wanctl tunnel --target lab -L 8080:127.0.0.1:8000
+  wanctl tunnel --target lab -D 1080
+```
+
+| Error | What to do |
+|---|---|
+| `extension_unsupported` | The device did not negotiate extension v1. Check the agent version. |
+| `extension_denied` | Check pairing, ownership and relay support for extension authorization. |
+| `privileged_host_disabled` | Run the device agent in an ordinary user session. |
 
 ## `wanctl shell`
 
@@ -749,7 +785,7 @@ mean anything where a device runs.
 
 | Parameter | CLI | Type | Required | Meaning |
 |---|---|---|---|---|
-| — | `--kind exec\|exec-elevated\|read\|write\|logs` | string | no | What the rule governs. `exec-elevated` is its own class: an `exec` rule never authorizes the elevated form of the same command, and on a device where bypass mode is on but the elevation channel is off this is the only way to pre-authorize one. `wanctl rules add` only. |
+| — | `--kind exec\|exec-elevated\|read\|write\|logs\|network.connect` | string | no | What the rule governs. `exec-elevated` requires its own rule or approval unless both bypass and elevation are enabled. `network.connect` always requires an exact host:port. Approve DNS names and their numeric endpoints separately. Wildcards and --dir are refused for network rules. |
 | — | `--pattern P` | string | no | For exec and exec-elevated, a command prefix with an optional trailing *; for a command sent with --script, the `script:<interp>:<sha256>` token the device names it by (a refusal prints it in full; approval cards abbreviate it). For file kinds, a directory. `wanctl rules add` only. |
 | — | `--dir D` | string | no | For an exec or exec-elevated rule scoped to a working directory. `wanctl rules add` only. |
 
@@ -757,6 +793,7 @@ mean anything where a device runs.
 wanctl rules
   wanctl rules add --kind exec --pattern "git *"
   wanctl rules add --kind exec-elevated --pattern "pm install *"
+  wanctl rules add --kind network.connect --pattern 127.0.0.1:8000
 ```
 
 ## `wanctl start`
@@ -888,10 +925,12 @@ wanctl version
 *Keep controller sessions warm for one local profile*
 
 Run in the foreground as a normal user. Only local clients under the same
-login and profile can connect. Set WANCTL_CLIENTD=1 to opt in for status
---target. It starts the daemon on demand and uses a direct connection if the
-daemon is unavailable before submission. After submission, outcome_unknown
-means the result was lost. Requests are never replayed by clientd.
+login and profile can connect. Set WANCTL_CLIENTD=1 or run `wanctl config set
+clientd=on` to share warm sessions for exec and status --target.
+WANCTL_CLIENTD=0 disables sharing. Workspace and tunnel connections remain
+separate. The CLI starts the daemon on demand and can use a direct connection
+before submission. After submission, outcome_unknown means the result was
+lost. Never replay the operation automatically.
 
 | Parameter | CLI | Type | Required | Meaning |
 |---|---|---|---|---|
@@ -1149,6 +1188,7 @@ remove the file-backed ones.
 wanctl config
   wanctl config set relay=https://relay.example.com
   wanctl config set telemetry=on
+  wanctl config set clientd=on
   wanctl config unset portal
 ```
 

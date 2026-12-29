@@ -58,14 +58,78 @@ second. Local logout and server pin changes also send a best-effort
 `invalidate` to an existing daemon. Changes to trust-store timestamps alone
 leave the pool warm.
 
-## Signed extensions
+## TCP forwarding
 
-`internal/pluginhost` is an internal user-session API. No plugin command,
-remote extension listener, forwarding service, desktop engine or agent
-integration is enabled by this foundation. Keep the package out of privileged
-service entrypoints. `NewHost` and every live operation enforce OS identity
-before accessing plugin state. Unknown, service or elevated identities receive
-`privileged_host_disabled` and an empty listing.
+The only remote extension in v1 is the built-in `tunnel.connect` operation.
+It ships in the agent binary and cannot install or start a separate executable.
+The agent needs an ordinary user session on macOS, Linux or Windows. Root,
+SYSTEM, Session 0, elevated and unverified identities get an inert
+`DisabledHost`, an empty listing and `privileged_host_disabled`. No flag,
+environment variable or policy mode enables extensions for these identities.
+
+Upgrade the relay and agent first. Pin the device and complete `wanctl pair`
+before starting a tunnel. Even an agent running with `--yes` requires an
+existing pairing. The relay must attest to an own-device controller session.
+The device also checks the authenticated controller fingerprint and excludes
+Portal administrators, shares, delegated and scoped credentials, workspace
+connections and LAN tickets. An older relay lacks this attestation and the
+agent returns `extension_denied`. An older agent that cannot negotiate v1
+produces `extension_unsupported`. The CLI never downgrades to a shell.
+
+For a service on the device's loopback port 8000, run this on the device.
+
+```sh
+wanctl rules add --kind network.connect --pattern 127.0.0.1:8000
+```
+
+Run either command on the controller. Each command stays in the foreground
+until interrupted or disconnected. The first example lets local applications
+reach the service at `127.0.0.1:8080`. Other processes on the controller can
+also reach this local port. Use the second form when local authentication is
+needed.
+
+```sh
+wanctl tunnel --target lab -L 8080:127.0.0.1:8000
+wanctl tunnel --target lab -D 1080
+```
+
+For `-D`, supply a private `WANCTL_SOCKS_PASSWORD` in the controller's
+environment and configure the application with that password and the username
+`wanctl` (or set `--socks-user`). Each field must contain 1–255 bytes.
+The local [SOCKS5](https://www.rfc-editor.org/rfc/rfc1928) listener requires
+[username and password authentication](https://www.rfc-editor.org/rfc/rfc1929).
+The credentials travel in cleartext on loopback only. They never enter the
+relay stream. Only TCP CONNECT is accepted. Both modes bind to `127.0.0.1`.
+Public binds, reverse forwarding, BIND and UDP ASSOCIATE are unavailable.
+
+Listening locally grants no access to a destination. Every connection needs
+an exact device rule, even in bypass mode. To request `db.example:5432`,
+approve both `db.example:5432` and the intended numeric endpoint, for example
+`192.0.2.10:5432`. Use lowercase DNS names and bracket IPv6 literals.
+The agent checks the name before DNS, picks only an approved address, then
+dials that numeric address once. A different DNS answer cannot expand access.
+Each numeric rule also permits direct requests for that exact IP and port.
+Run `wanctl rules list` and `wanctl rules rm INDEX` on the device to revoke.
+
+The device allows 16 simultaneous streams across all tunnel connections.
+Each stream has a 64 MiB combined byte budget, a 30-second idle timeout and
+a one-minute lifetime. Active streams recheck device rules and trust every
+100 ms. Removing a rule drops its streams without restarting the agent.
+Re-adding the same rule authorizes new streams only. Every 250 ms the
+controller checks the pinned device and any stored token used to connect.
+Local logout, pin changes, relay lease revocation or a broken transport close
+the affected session and sockets. A TCP half-close still allows the other
+direction to drain. A process killed without a final close can leave an HTTP
+poll pending. The mux probes a quiet peer once per second and closes the
+channel after three seconds without a valid frame. These control frames do
+not extend the TCP idle budget.
+
+## Signed external extensions
+
+`internal/pluginhost` also provides an internal API for signed external
+bundles. This API remains separate from the agent's built-in tunnel host.
+The remote wire exposes no installation or arbitrary launch operation.
+`NewHost` and every live operation check OS identity before accessing state.
 
 A bundle supplies the exact bytes of `plugin.json`, the detached binary
 `plugin.json.sig` and an artifact reader. Sign the concatenation of the ASCII
@@ -103,7 +167,9 @@ before enabling a capability.
   session, device, controller TLS fingerprint and trusted connection role.
   Reject portal, workspace and delegated contexts. Independently supply all
   four policy callbacks. Relay exec permission grants no network authority.
-* Negotiate a dedicated connection with `NewMux`. The handshake requires
+* Negotiate a fresh relay-only mTLS connection with `Client.DialExtension`,
+  `NewMux` on the controller and `AcceptMux` on the agent. The first frame
+  goes directly to extension negotiation. The handshake requires
   `ext_hello` and `ext_ok` with extension version 1. Never return the
   connection to the sequential RPC pool. SID zero carries connection
   controls. Initiator streams use odd IDs and responder streams even IDs.
@@ -111,15 +177,17 @@ before enabling a capability.
   64-bit sequence number in big-endian order. The first sequence is 1.
   Each side grants byte credit and replenishes it as reads consume data.
   There are at most 16 streams, each with a 256 KiB receive window.
-* An accepted transport stream still needs a grant. Bind it to one peer,
+* A pending transport stream still needs a grant. Bind it to one peer, SID,
   request, plugin, method, resource and deadline. Call `Gate.Admit` before
   `Host.Open`. Grants are single-use and expire within one minute. Cancel
   the session context on disconnect and call `Gate.Revoke` on policy changes.
-* For a local TCP `-L` forward, supply the exact approved name, port and
-  resolved IP to `TunnelPolicy.Validate`. Pass the returned numeric address
-  as the grant resource and dial that exact endpoint. Bind only to loopback.
-  Each connection needs its own authorization. A future forwarding adapter
-  must enforce concurrency, byte and idle limits.
+* Both `-L` and authenticated `-D` become one exact TCP forward per local
+  socket. The wire `open` includes the requested host and port in `resource`
+  and the loopback listener in `bind`. Only the agent supplies the resolution
+  to `TunnelPolicy.Validate`. Bind its numeric endpoint to the grant.
+  `Mux.Pending` withholds credit until the device has approved the operation,
+  connected and rechecked the grant. Only then send `accepted` and acknowledge
+  the local CONNECT.
 * Use one `Arbiter` per device and active desktop in the user helper. Route
   all writers through it. Only a fresh local consent prompt can call
   `Approve` with the observed epoch. Call `Observed` after a fresh frame,

@@ -14,6 +14,7 @@ USAGE: wanctl <command> [flags]   ·   wanctl help <command>  explains one
   rules       show or change this machine's local policy rules
  CONTROL
   exec        run a command or script on a device (persistent shell)
+  tunnel      forward loopback TCP or authenticated SOCKS5 to your device
   shell       type commands on a device as if logged in (bypass mode)
   logs        read a device's activity log, or portal/relay server logs
   screenshot  look at a device screen, with Windows coordinates
@@ -25,5 +26,4 @@ USAGE: wanctl <command> [flags]   ·   wanctl help <command>  explains one
   pull        copy a file from a device to this machine
  MORE id agent update version clientd mcp docs friends scoped-token share act
   config profile doctor stats label admin portal-admins relay portal workspace
-Defaults: relay=https://wanctl-relay.z10.dev
-          portal=https://wanctl.z10.dev  ('wanctl config set' to change)
+Defaults: relay=https://wanctl-relay.z10.dev portal=https://wanctl.z10.dev

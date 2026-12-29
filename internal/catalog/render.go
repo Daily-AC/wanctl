@@ -66,8 +66,8 @@ func moreCommands() []string {
 	return out
 }
 
-// defaultsLines prints where this binary connects, wrapping rather than
-// overflowing when a self-hosted deployment has long URLs.
+// defaultsLines fits both addresses on the last line or directs readers
+// to the full configuration for long self-hosted URLs.
 func defaultsLines(relay, portal string) []string {
 	if relay == "" {
 		relay = "(not set)"
@@ -79,18 +79,12 @@ func defaultsLines(relay, portal string) []string {
 	if len([]rune(one)) <= Width {
 		return []string{one}
 	}
-	split := []string{
-		fmt.Sprintf("Defaults: relay=%s", relay),
-		fmt.Sprintf("          portal=%s  ('wanctl config set' to change)", portal),
+	compact := fmt.Sprintf("Defaults: relay=%s portal=%s", relay, portal)
+	if len([]rune(compact)) <= Width {
+		return []string{compact}
 	}
-	for _, line := range split {
-		if len([]rune(line)) > Width {
-			// A URL long enough to overflow is not worth truncating into
-			// something that reads like an address but is not one.
-			return []string{"Defaults: run 'wanctl config' to see the relay and portal in use"}
-		}
-	}
-	return split
+	// Leave room for every command and never truncate a self-hosted URL.
+	return []string{"Defaults: run 'wanctl config' to see the relay and portal in use"}
 }
 
 // Entry renders one command for a terminal: what it is, the description both

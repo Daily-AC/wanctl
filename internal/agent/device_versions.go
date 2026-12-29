@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"wanctl/internal/localuser"
 	"wanctl/internal/opencu"
 	"wanctl/internal/versionmeta"
 )
@@ -21,10 +22,15 @@ type installedVersionCache struct {
 }
 
 func newInstalledVersionCache() *installedVersionCache {
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" || !localuser.Ordinary() {
 		return nil
 	}
-	return &installedVersionCache{read: opencu.InstalledVersion}
+	return &installedVersionCache{read: func() string {
+		if !localuser.Ordinary() {
+			return ""
+		}
+		return opencu.InstalledVersion()
+	}}
 }
 
 func (c *installedVersionCache) start(ctx context.Context) {

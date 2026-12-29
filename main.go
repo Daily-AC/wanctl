@@ -246,6 +246,7 @@ func main() {
 		"agent":             func() error { return cmdAgent(ctx, rest) },
 		"clientd":           func() error { return cmdClientd(ctx, rest) },
 		"exec":              func() error { return cmdExec(ctx, rest) },
+		"tunnel":            func() error { return cmdTunnel(ctx, rest) },
 		"workspace":         func() error { return cmdWorkspace(ctx, rest) },
 		"shell":             func() error { return cmdShell(ctx, rest) },
 		"screenshot":        func() error { return cmdScreenshot(ctx, rest) },
@@ -306,7 +307,7 @@ var relayCommands = map[string]bool{
 	"exec": true, "screenshot": true, "act": true, "push": true, "pull": true,
 	"read": true, "edit": true, "write": true, "workspace": true, "shell": true,
 	"peers": true, "pair": true, "friends": true, "share": true, "scoped-token": true,
-	"docs": true, "admin": true,
+	"docs": true, "admin": true, "tunnel": true,
 }
 
 func validateAdminSecret(secret string) error {
@@ -965,7 +966,7 @@ func fetchServerLogs(ctx context.Context, hc *http.Client, adminURL, secret stri
 }
 
 func cmdRules(args []string) error {
-	eng, err := policy.Open("rules.json", policy.ModeNormal)
+	eng, err := policy.Open("rules.json", "")
 	if err != nil {
 		return err
 	}
@@ -990,8 +991,8 @@ func cmdRules(args []string) error {
 		return nil
 	case "add":
 		fs := exitFlagSet("rules add")
-		kind := fs.String("kind", "exec", "exec | exec-elevated | read | write | logs")
-		pattern := fs.String("pattern", "", "exec: command (single-command arg prefix, trailing * ok); file: directory")
+		kind := fs.String("kind", "exec", "exec | exec-elevated | read | write | logs | network.connect")
+		pattern := fs.String("pattern", "", "exec: command prefix; file: directory; network.connect: exact host:port")
 		dir := fs.String("dir", "", "for exec dir-scope: the working directory")
 		fs.Parse(args)
 		r := policy.Rule{Kind: policy.Kind(*kind), Pattern: *pattern, Scope: policy.ScopeGlobal}
@@ -1014,8 +1015,12 @@ func cmdRules(args []string) error {
 				return fmt.Errorf("logs rules do not take --pattern or --dir")
 			}
 			r.Pattern = "*"
+		case policy.KindNetworkConnect:
+			if *dir != "" || fs.NArg() != 0 {
+				return fmt.Errorf("network.connect requires only --pattern host:port")
+			}
 		default:
-			return fmt.Errorf("invalid --kind %q (want exec|exec-elevated|read|write|logs)", *kind)
+			return fmt.Errorf("invalid --kind %q (want exec|exec-elevated|read|write|logs|network.connect)", *kind)
 		}
 		if err := eng.Add(r); err != nil {
 			return err
