@@ -1164,25 +1164,36 @@ type ExecRequest struct {
 
 // ExecOutcome reports exit status and optional device-side spill metadata.
 type ExecOutcome struct {
+	Executed   bool // a terminal exit arrived, even if requested elevation was missing
 	Code       int
 	SpillPath  string
 	SpillBytes int64
 	SpillKept  int64
 }
 
-// elevationHonoured detects pre-elevation agents that ignored Elevate and ran unprivileged.
+// UnelevatedExitError accompanies a confirmed exit. The command already ran,
+// so callers must keep its exit code and must not retry it as a failed RPC.
+type UnelevatedExitError struct {
+	Target string
+	Code   int
+}
+
+func (e *UnelevatedExitError) Error() string {
+	target := e.Target
+	if target == "" {
+		target = "<device>"
+	}
+	return fmt.Sprintf(
+		"device did not elevate this command: it ran with the agent's own privileges (exit %d).\n"+
+			"That agent predates elevation support. Check the command's effects before running it again.\n"+
+			"  wanctl status --target %s", e.Code, target)
+}
+
 func elevationHonoured(req ExecRequest, m protocol.Message) error {
 	if !req.Elevate || req.ElevateOptional || m.ElevatedVia != "" {
 		return nil
 	}
-	target := req.Target
-	if target == "" {
-		target = "<device>"
-	}
-	return fmt.Errorf(
-		"device did not elevate this command: it ran with the agent's own privileges (exit %d).\n"+
-			"That agent predates elevation support — update the device, then retry.\n"+
-			"  wanctl status --target %s", m.Code, target)
+	return &UnelevatedExitError{Target: req.Target, Code: m.Code}
 }
 
 // Exec runs a command on target, streaming output to os.Stdout/Stderr.
@@ -1239,10 +1250,10 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 		if cancelled {
 			<-cancelDone
 		}
-		if err == nil && !cancelled && ctx.Err() == nil {
+		if out.Executed {
 			c.recordLeaseSession(lease, rpcStart, nil)
-			lease.release(true)
-			return out, nil
+			lease.release(!cancelled && ctx.Err() == nil)
+			return out, err
 		}
 		closeErr := lease.release(false)
 		recErr := err
@@ -1251,7 +1262,7 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 		}
 		c.recordLeaseSession(lease, rpcStart, recErr)
 		if c.singleAttempt {
-			if out.Code == -1 && isRetryableStaleErr(err) {
+			if isRetryableStaleErr(err) {
 				return failed, ErrOutcomeUnknown
 			}
 			return out, err
@@ -1292,7 +1303,7 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 			switch m.Kind {
 			case protocol.KindExit:
 				return ExecOutcome{
-					Code: m.Code, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept,
+					Executed: true, Code: m.Code, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept,
 				}, elevationHonoured(req, m)
 			case protocol.KindError:
 				lost := ExecOutcome{Code: -1, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept}

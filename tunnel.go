@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
@@ -28,15 +29,24 @@ type tunnelSpec struct {
 	target      string
 	bind        netip.AddrPort
 	destination string // empty only for local authenticated SOCKS5
-	user        string
-	password    string
+	auth        socksCredentials
+}
+
+// Hash the configured values once, outside the per-connection path. Both
+// comparisons then operate on fixed-size inputs even for different lengths.
+type socksCredentials struct {
+	user, password [sha256.Size]byte
+}
+
+func socksDigests(user, password []byte) socksCredentials {
+	return socksCredentials{sha256.Sum256(user), sha256.Sum256(password)}
 }
 
 func parseTunnel(args []string) (tunnelSpec, error) {
 	var spec tunnelSpec
 	fs := quietFlagSet("tunnel")
 	fs.StringVar(&spec.target, "target", "", "paired device")
-	fs.StringVar(&spec.user, "socks-user", "wanctl", "local SOCKS5 user")
+	user := fs.String("socks-user", "wanctl", "local SOCKS5 user")
 	var mode, value string
 	for _, option := range []string{"L", "D"} {
 		fs.Func(option, "local TCP forward", func(s string) error {
@@ -73,10 +83,11 @@ func parseTunnel(args []string) (tunnelSpec, error) {
 	}
 	spec.bind = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(n))
 	if mode == "D" {
-		spec.password = os.Getenv("WANCTL_SOCKS_PASSWORD")
-		if len(spec.user) == 0 || len(spec.user) > 255 || len(spec.password) == 0 || len(spec.password) > 255 {
+		password := os.Getenv("WANCTL_SOCKS_PASSWORD")
+		if len(*user) == 0 || len(*user) > 255 || len(password) == 0 || len(password) > 255 {
 			return tunnelSpec{}, errors.New("-D requires WANCTL_SOCKS_PASSWORD and a SOCKS user of 1-255 bytes each")
 		}
+		spec.auth = socksDigests([]byte(*user), []byte(password))
 	}
 	return spec, nil
 }
@@ -161,7 +172,7 @@ func (spec tunnelSpec) forward(ctx context.Context, socket *net.TCPConn, mux *pl
 			return err
 		}
 		var err error
-		destination, err = socksConnect(socket, spec.user, spec.password)
+		destination, err = socksConnect(socket, spec.auth)
 		if err != nil {
 			return err
 		}
@@ -201,7 +212,7 @@ func (spec tunnelSpec) forward(ctx context.Context, socket *net.TCPConn, mux *pl
 
 // RFC 1928/1929. Read exactly the negotiation bytes so an immediately
 // pipelined application request stays on the socket for the TCP pump.
-func socksConnect(c io.ReadWriter, user, password string) (string, error) {
+func socksConnect(c io.ReadWriter, want socksCredentials) (string, error) {
 	var head [4]byte
 	read := func(b []byte) bool {
 		_, err := io.ReadFull(c, b)
@@ -225,12 +236,12 @@ func socksConnect(c io.ReadWriter, user, password string) (string, error) {
 	if _, err := c.Write([]byte{5, 2}); err != nil {
 		return "", err
 	}
-	if !read(head[:1]) || head[0] != 1 || user == "" || password == "" {
+	if !read(head[:1]) || head[0] != 1 {
 		_, _ = c.Write([]byte{1, 1})
 		return "", errSOCKS
 	}
-	u, p := field(), field()
-	if subtle.ConstantTimeCompare(u, []byte(user))&subtle.ConstantTimeCompare(p, []byte(password)) != 1 {
+	got := socksDigests(field(), field())
+	if subtle.ConstantTimeCompare(got.user[:], want.user[:])&subtle.ConstantTimeCompare(got.password[:], want.password[:]) != 1 {
 		_, _ = c.Write([]byte{1, 1})
 		return "", errSOCKS
 	}

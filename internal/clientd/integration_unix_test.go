@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -95,6 +96,22 @@ func TestCLIWarmStatusAndLogout(t *testing.T) {
 					commands.Add(1)
 					if msg.Command == "disconnect" {
 						return // request reached the device, with no terminal frame
+					}
+					if msg.Command == "legacy" || msg.Command == "legacy-zero" {
+						if !msg.Elevate || !msg.OneShot {
+							t.Error("elevated request changed in transit")
+							return
+						}
+						code := 17
+						if msg.Command == "legacy-zero" {
+							code = 0
+						}
+						// Older agents run the command and omit elevated_via.
+						if protocol.WriteFrame(conn, protocol.FrameStdout, []byte("ran once")) != nil ||
+							protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindExit, Code: code}) != nil {
+							return
+						}
+						continue
 					}
 					if msg.Command != "fixture" || !msg.OneShot || msg.Cwd != "/lab" {
 						t.Error("exec arguments changed in transit")
@@ -247,6 +264,49 @@ func TestCLIWarmStatusAndLogout(t *testing.T) {
 	_, err = (Local{}).Open(ctx, Start{Op: "ping", ConfigEpoch: 1})
 	if !errors.Is(err, ErrStale) {
 		t.Fatal("stale config epoch accepted")
+	}
+	for _, tc := range []struct {
+		command             string
+		deviceCode, cliCode int
+	}{
+		{"legacy", 17, 17},
+		{"legacy-zero", 0, 1}, // Do not claim that the requested elevation succeeded.
+	} {
+		t.Run(fmt.Sprintf("legacy-elevation-exit-%d", tc.deviceCode), func(t *testing.T) {
+			before := commands.Load()
+			// Call the daemon without a direct fallback first. The subsequent
+			// enabled CLI must reuse this known session, including after a warning.
+			req := client.ExecRequest{Target: target, Command: tc.command, OneShot: true, Elevate: true}
+			var output bytes.Buffer
+			code, err := (Local{}).ExecTo(ctx, req, &output, &output)
+			var confirmed *client.UnelevatedExitError
+			if code != tc.deviceCode || !errors.As(err, &confirmed) || confirmed.Code != code || confirmed.Target != target || output.String() != "ran once" {
+				t.Fatalf("daemon lost confirmed exit: code=%d err=%v output=%q", code, err, output.String())
+			}
+			dialCount := dials.Load()
+			expected := fmt.Sprintf("it ran with the agent's own privileges (exit %d)", tc.deviceCode)
+			var direct string
+			for _, enabled := range []string{"0", "1"} {
+				cmd := exec.CommandContext(ctx, bin, "exec", "--target", target, "--oneshot", "--elevate", tc.command)
+				cmd.Env = append(os.Environ(), "WANCTL_CLIENTD="+enabled)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				err := cmd.Run()
+				warning := stderr.String()
+				if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.cliCode || stdout.String() != "ran once" ||
+					!strings.Contains(warning, expected) || !strings.Contains(warning, target) {
+					t.Errorf("clientd=%s: %v, stdout=%q stderr=%q", enabled, err, stdout.String(), warning)
+				}
+				if enabled == "0" {
+					direct = warning
+				} else if warning != direct {
+					t.Error("clientd lost the warning from direct exec")
+				}
+			}
+			if delta := commands.Load() - before; delta != 3 || dials.Load()-dialCount != 1 {
+				t.Errorf("expected three operations and only one extra direct dial, got %d operations and %d extra dials", delta, dials.Load()-dialCount)
+			}
+		})
 	}
 }
 

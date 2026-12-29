@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"time"
 	"unicode"
@@ -17,9 +18,10 @@ import (
 )
 
 const (
-	// A v1 daemon has no exec handler. Detect it before sending start.
-	version          = 2
-	maxBudget        = 5 * time.Minute
+	// Older daemons cap exec at five minutes and lose completed warnings.
+	// Reject a version mismatch during authentication, before start.
+	version          = 3
+	maxControlBudget = 5 * time.Minute
 	handshakeTimeout = 3 * time.Second
 )
 
@@ -33,19 +35,21 @@ type Start struct {
 	Target      string          `json:"target,omitempty"`
 	Op          string          `json:"op"`
 	ConfigEpoch uint64          `json:"config_epoch"`
-	BudgetMS    uint32          `json:"budget_ms"`
+	BudgetMS    uint32          `json:"budget_ms"` // zero means no deadline for exec only
 	Args        json.RawMessage `json:"args,omitempty"`
 }
 
 func (s Start) valid() bool {
 	if s.ID == "" || len(s.ID) > 128 || strings.IndexFunc(s.ID, unicode.IsControl) >= 0 ||
-		s.BudgetMS == 0 || time.Duration(s.BudgetMS)*time.Millisecond > maxBudget ||
 		len(s.Target) > 512 || strings.TrimSpace(s.Target) != s.Target || strings.IndexFunc(s.Target, unicode.IsControl) >= 0 {
 		return false
 	}
 	if s.Op == "exec" {
 		_, err := s.execRequest()
 		return err == nil
+	}
+	if s.BudgetMS == 0 || time.Duration(s.BudgetMS)*time.Millisecond > maxControlBudget {
+		return false
 	}
 	if len(s.Args) > 0 && protocol.DecodeStrict(s.Args, &struct{}{}) != nil {
 		return false
@@ -177,13 +181,41 @@ func serverHello(c connection, scope string, secret []byte) error {
 	return writeJSON(c, control{Kind: "ready"})
 }
 
-func budget(ctx context.Context, ms uint32) time.Duration {
-	d := maxBudget
-	if ms != 0 {
-		d = min(d, time.Duration(ms)*time.Millisecond)
+func capDeadline(deadline time.Time, limit time.Duration) time.Time {
+	end := time.Now().Add(limit)
+	if !deadline.IsZero() && deadline.Before(end) {
+		return deadline
 	}
-	if until, ok := ctx.Deadline(); ok {
-		d = min(d, time.Until(until))
+	return end
+}
+
+// A zero time clears the IPC deadline after authentication. Only ordinary
+// control requests have a default wall-clock limit.
+func (s Start) deadline(ctx context.Context) time.Time {
+	end, _ := ctx.Deadline()
+	d := time.Duration(s.BudgetMS) * time.Millisecond
+	if s.Op != "exec" && (d == 0 || d > maxControlBudget) {
+		d = maxControlBudget
 	}
-	return d
+	if d == 0 {
+		return end
+	}
+	return capDeadline(end, d)
+}
+
+func (s *Start) setRemaining(end time.Time) error {
+	s.BudgetMS = 0
+	if end.IsZero() {
+		return nil
+	}
+	ms := time.Until(end).Milliseconds()
+	if ms < 1 {
+		return context.DeadlineExceeded
+	}
+	// A caller deadline beyond the wire range remains enforced locally.
+	// Never wrap it into an earlier timeout on the daemon.
+	if ms <= math.MaxUint32 {
+		s.BudgetMS = uint32(ms)
+	}
+	return nil
 }

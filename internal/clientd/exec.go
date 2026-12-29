@@ -22,6 +22,16 @@ type execArgs struct {
 	Via     string `json:"via,omitempty"`
 }
 
+// Only a closed warning code crosses IPC. Both frontends render the same
+// typed warning from the original target and confirmed device exit code.
+const warningUnelevated = "not_elevated"
+
+type execResult struct {
+	Executed bool   `json:"executed"`
+	Code     *int   `json:"code"`
+	Warning  string `json:"warning,omitempty"`
+}
+
 func (s Start) execRequest() (client.ExecRequest, error) {
 	var a execArgs
 	if protocol.DecodeStrict(s.Args, &a) != nil || strings.TrimSpace(a.Command) == "" ||
@@ -77,13 +87,17 @@ func (l Local) ExecTo(ctx context.Context, req client.ExecRequest, stdout, stder
 		case "error":
 			return -1, errors.New(string(e.Data))
 		case "result":
-			var exit struct {
-				Code *int `json:"code"`
-			}
-			if protocol.DecodeStrict(e.Data, &exit) != nil || exit.Code == nil {
+			var exit execResult
+			if protocol.DecodeStrict(e.Data, &exit) != nil || !exit.Executed || exit.Code == nil {
 				return -1, ErrOutcomeUnknown
 			}
-			return *exit.Code, nil
+			if exit.Warning == "" {
+				return *exit.Code, nil
+			}
+			if exit.Warning == warningUnelevated && req.Elevate {
+				return *exit.Code, &client.UnelevatedExitError{Target: req.Target, Code: *exit.Code}
+			}
+			return -1, ErrOutcomeUnknown
 		default:
 			call.Cancel()
 			return -1, ErrOutcomeUnknown

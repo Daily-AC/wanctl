@@ -47,12 +47,10 @@ func (l Local) Open(ctx context.Context, s Start) (Call, error) {
 	if s.ID == "" {
 		s.ID = rand.Text()
 	}
-	started := time.Now()
-	d := budget(ctx, s.BudgetMS)
-	if d < time.Millisecond {
-		return nil, context.DeadlineExceeded
+	end := s.deadline(ctx)
+	if err := s.setRemaining(end); err != nil {
+		return nil, err
 	}
-	s.BudgetMS = uint32(d / time.Millisecond)
 	if !s.valid() {
 		return nil, ErrProtocol
 	}
@@ -73,7 +71,7 @@ func (l Local) Open(ctx context.Context, s Start) (Call, error) {
 	if key.ConfigEpoch != s.ConfigEpoch {
 		return nil, ErrStale
 	}
-	connectCtx, cancel := context.WithDeadline(ctx, started.Add(min(d, handshakeTimeout)))
+	connectCtx, cancel := context.WithDeadline(ctx, capDeadline(end, handshakeTimeout))
 	defer cancel()
 	c, err := ep.connect(connectCtx, l.AutoStart)
 	if err != nil {
@@ -82,12 +80,10 @@ func (l Local) Open(ctx context.Context, s Start) (Call, error) {
 		}
 		return l.fallback(ctx, s, err)
 	}
-	remain := d - time.Since(started)
-	if remain < time.Millisecond {
+	if err := s.setRemaining(end); err != nil {
 		c.Close()
-		return nil, context.DeadlineExceeded
+		return nil, err
 	}
-	s.BudgetMS = uint32(remain / time.Millisecond)
 	return l.openConnected(ctx, s, c, ep.scope, ep.secret)
 }
 
@@ -108,21 +104,15 @@ func (l Local) openConnected(ctx context.Context, s Start, c connection, scope s
 		c.Close()
 		return nil, err
 	}
-	started := time.Now()
-	limit := budget(ctx, s.BudgetMS)
-	if err := c.SetDeadline(started.Add(min(limit, handshakeTimeout))); err != nil {
+	end := s.deadline(ctx)
+	if err := c.SetDeadline(capDeadline(end, handshakeTimeout)); err != nil {
 		return fail(err)
 	}
 	if err := clientHello(c, scope, secret); err != nil {
 		fail(err)
 		return l.fallback(ctx, s, err)
 	}
-	d := limit - time.Since(started)
-	if d < time.Millisecond {
-		return fail(context.DeadlineExceeded)
-	}
-	s.BudgetMS = uint32(d / time.Millisecond)
-	if err := c.SetDeadline(time.Now().Add(d)); err != nil {
+	if err := s.setRemaining(end); err != nil {
 		return fail(err)
 	}
 	b, err := json.Marshal(startFrame{"start", s})
@@ -146,7 +136,7 @@ func (l Local) openConnected(ctx context.Context, s Start, c connection, scope s
 	if ack.Kind == "error" && ack.Code != "" {
 		return fail(remoteError(ack.Code))
 	}
-	if ack.Kind != "accepted" || ack.Code != "" {
+	if ack.Kind != "accepted" || ack.Code != "" || c.SetDeadline(end) != nil {
 		return fail(ErrOutcomeUnknown)
 	}
 	return &remoteCall{c: c, id: s.ID, stop: stop}, nil

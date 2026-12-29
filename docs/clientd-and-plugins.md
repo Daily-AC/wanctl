@@ -31,15 +31,22 @@ and executable checks. Each launch publishes a fresh private key file. The
 daemon has no TCP listener. Software already running as the same user can
 access that user's state. Protect the entire login accordingly.
 
-Local protocol v2 adds typed exec arguments, separate stdout and stderr
-frames and a terminal exit code. The CLI reads scripts locally before
-submission. Oversized commands take the direct path before writing `start`.
+Local protocol v3 carries typed exec arguments and separate stdout and stderr
+frames. A confirmed exit carries `executed`, the device exit code and an
+optional warning code. An older agent can run a command without honoring
+elevation. Both CLI paths report that it ran and preserve its nonzero exit
+code. A zero device exit still fails the CLI's elevation requirement.
+The CLI reads scripts locally before submission. Oversized commands take the
+direct path before writing `start`.
 Each connection carries one call. Frames use a type byte, big-endian 32-bit
 payload length and payload. JSON is limited to 64 KiB, binary chunks to
 256 KiB. Both sides authenticate with separate HMAC-SHA256 proofs covering
 their nonces, versions, scope and environment digests before any request.
 `start` names the request ID, operation, target, configuration epoch and time
-budget. After `accepted`, independent read and write directions carry binary
+budget. Only `exec` accepts `budget_ms=0`, which leaves the stream running
+until completion, cancellation, lease revocation or IPC disconnect. Explicit
+caller deadlines still apply. Other operations retain their five-minute
+maximum. After `accepted`, independent read and write directions carry binary
 chunks and control messages. `fin` ends input. A terminal `result` or `error`
 ends the call. Abandoning a call requires `Cancel` or context cancellation.
 

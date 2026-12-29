@@ -63,6 +63,8 @@ func TestSOCKSConnectOnly(t *testing.T) {
 	}{
 		{"no-auth", []byte{5, 1, 0}, []byte{5, 255}, ""},
 		{"bad-password", []byte{5, 1, 2, 1, 1, 'u', 1, 'x'}, []byte{5, 2, 1, 1}, ""},
+		{"longer-password", []byte{5, 1, 2, 1, 1, 'u', 2, 'p', 'x'}, []byte{5, 2, 1, 1}, ""},
+		{"empty-password", []byte{5, 1, 2, 1, 1, 'u', 0}, []byte{5, 2, 1, 1}, ""},
 		{"bad-user", []byte{5, 1, 2, 1, 1, 'x', 1, 'p'}, []byte{5, 2, 1, 1}, ""},
 		{"bind", withAuth(5, 2, 0, 1), []byte{5, 2, 1, 0, 5, 7}, ""},
 		{"udp", withAuth(5, 3, 0, 1), []byte{5, 2, 1, 0, 5, 7}, ""},
@@ -80,7 +82,7 @@ func TestSOCKSConnectOnly(t *testing.T) {
 			got, err := socksConnect(struct {
 				io.Reader
 				io.Writer
-			}{in, &reply}, "u", "p")
+			}{in, &reply}, socksDigests([]byte("u"), []byte("p")))
 			if (err == nil) != (tc.target != "") || got != tc.target || !bytes.HasPrefix(reply.Bytes(), tc.reply) {
 				t.Fatalf("target=%q err=%v response=%x", got, err, reply.Bytes())
 			}

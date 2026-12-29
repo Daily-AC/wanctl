@@ -144,7 +144,13 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		reject(ErrProtocol.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, budget(parent, req.BudgetMS))
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if req.BudgetMS == 0 { // valid only for an exec with no wire deadline
+		ctx, cancel = context.WithCancel(parent)
+	} else {
+		ctx, cancel = context.WithTimeout(parent, time.Duration(req.BudgetMS)*time.Millisecond)
+	}
 	defer cancel()
 	key, err := s.refresh()
 	if err != nil || req.ConfigEpoch != key.ConfigEpoch || key.Profile != scope {
@@ -167,12 +173,10 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 	}
 	defer l.release()
 	deadline, _ := ctx.Deadline()
-	if c.SetDeadline(deadline) != nil {
-		return
-	}
-	// A revoked lease must also interrupt a blocked acknowledgement.
+	// Keep the handshake deadline through accepted, then switch to the
+	// caller's deadline (possibly none). Lease cancellation still wakes I/O.
 	stopWrite := context.AfterFunc(l.ctx, func() { c.SetWriteDeadline(time.Now()) })
-	if writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil || l.ctx.Err() != nil {
+	if writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil || c.SetDeadline(deadline) != nil || l.ctx.Err() != nil {
 		stopWrite()
 		return
 	}
@@ -278,13 +282,19 @@ func dispatch(ctx context.Context, pool *client.SessionPool, s Start, _ <-chan [
 			if err != nil {
 				return nil, err
 			}
-			code, err := c.ExecTo(ctx, req, outputWriter{"stdout", emit}, outputWriter{"stderr", emit})
-			if err != nil {
+			out, err := c.ExecOut(ctx, req, outputWriter{"stdout", emit}, outputWriter{"stderr", emit})
+			if !out.Executed {
 				return nil, err
 			}
-			return json.Marshal(struct {
-				Code int `json:"code"`
-			}{code})
+			exit := execResult{Executed: true, Code: &out.Code}
+			if err != nil {
+				var warning *client.UnelevatedExitError
+				if !errors.As(err, &warning) {
+					return nil, err
+				}
+				exit.Warning = warningUnelevated
+			}
+			return json.Marshal(exit)
 		}
 		status, err := c.Status(ctx, s.Target)
 		if err != nil {

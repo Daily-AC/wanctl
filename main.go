@@ -547,6 +547,12 @@ func cmdExec(ctx context.Context, args []string) error {
 	flushOut()
 	flushErr()
 	if err != nil {
+		// A legacy agent can report a real nonzero exit without honoring
+		// elevation. Preserve it. A zero exit still fails closed for elevation.
+		if _, ok := err.(*client.UnelevatedExitError); ok && code > 0 {
+			fmt.Fprintln(os.Stderr, "wanctl: "+errorText(err))
+			os.Exit(code)
+		}
 		if ctx.Err() != nil {
 			fmt.Fprintln(os.Stderr, "wanctl: interrupted — sent a cancel to the device")
 			os.Exit(130)
