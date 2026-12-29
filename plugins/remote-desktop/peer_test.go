@@ -240,7 +240,13 @@ func TestWebRTCLoopback(t *testing.T) {
 func TestPhysicalInputAndDisconnect(t *testing.T) {
 	v := connect(t, Human)
 	r := v.state(t, Human)
-	p := Input{Type: "pointerdown", X: 0.5, Y: 0.8, Epoch: r.Epoch, Seq: 1}
+	// Missing button used to act as a primary click. Keep the same
+	// sequence number for the valid event that follows.
+	v.send(t, Input{Type: "pointerdown", X: new(0.0), Y: new(0.0), Epoch: r.Epoch, Seq: 1}, "rejected")
+	if v.applied.Load() != 0 {
+		t.Fatal("incomplete pointer event reached the sink")
+	}
+	p := Input{Type: "pointerdown", X: new(0.5), Y: new(0.8), Button: new(0), Epoch: r.Epoch, Seq: 1}
 	v.send(t, p, "ack")
 	v.arbiter.Revoke(PhysicalInput)
 	p.Seq++
@@ -299,12 +305,55 @@ func TestInputOnlyOfferIsRejectedBeforeGrant(t *testing.T) {
 	}
 }
 
+func TestRequiredInputFields(t *testing.T) {
+	for _, kind := range []string{"pointerdown", "pointermove", "pointerup", "keydown", "keyup"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			s, err := openSession(ctx, openRequest{RequestID: sessionID, Method: "control", Resource: "synthetic/human/17"})
+			must(t, err)
+			lease, err := s.control.TryAcquire(ctx, s.approved)
+			must(t, err)
+			s.control.observedFrame(lease)
+			applied := 0
+			s.apply = func(context.Context, *Lease, Input) error { applied++; return nil }
+			fields := map[string]any{"type": kind, "epoch": lease.Epoch, "seq": 1}
+			if strings.HasPrefix(kind, "pointer") {
+				fields["x"], fields["y"], fields["button"] = 0, 0, 0
+			} else {
+				fields["code"] = "KeyA"
+			}
+			feed := func() string {
+				raw, err := json.Marshal(fields)
+				must(t, err)
+				return s.input(lease, webrtc.DataChannelMessage{IsString: true, Data: raw}).Type
+			}
+			for name, v := range fields {
+				delete(fields, name)
+				if feed() != "rejected" || applied != 0 {
+					t.Fatalf("accepted missing %s", name)
+				}
+				fields[name] = nil
+				if feed() != "rejected" || applied != 0 {
+					t.Fatalf("accepted null %s", name)
+				}
+				fields[name] = v
+			}
+			// Invalid messages must not consume sequence 1. Explicit zero is
+			// a valid coordinate and a valid primary button.
+			if feed() != "ack" || applied != 1 {
+				t.Fatal("rejected complete event")
+			}
+		})
+	}
+}
+
 func TestViewAndAIGrantsDoNotAuthorizeChannelInput(t *testing.T) {
 	for _, mode := range []Mode{ViewOnly, AI} {
 		t.Run(string(mode), func(t *testing.T) {
 			v := connect(t, mode)
 			s := v.state(t, mode)
-			v.send(t, Input{Type: "pointermove", X: 0.2, Y: 0.3, Epoch: s.Epoch, Seq: 1}, "rejected")
+			v.send(t, Input{Type: "pointermove", X: new(0.2), Y: new(0.3), Button: new(0), Epoch: s.Epoch, Seq: 1}, "rejected")
 			must(t, v.dc.SendText(`{"type":"takeover","mode":"human","approved":true}`))
 			v.wait(t, "rejected")
 			if v.applied.Load() != 0 || v.arbiter.status().Mode != mode {

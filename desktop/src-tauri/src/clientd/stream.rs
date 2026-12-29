@@ -1,5 +1,5 @@
 use super::{
-    open, read_frame, request_id, valid_target, write_frame, write_json, Error, Result, DATA, JSON,
+    open, read_frame, request_id, write_frame, write_json, Error, Result, Target, DATA, JSON,
     MAX_CONTROL, SESSION,
 };
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot, Mutex as AsyncMutex},
+    sync::{mpsc, watch, Mutex as AsyncMutex},
     time::timeout,
 };
 
@@ -107,114 +107,162 @@ impl Signal {
     }
 }
 
-type Inbox = Arc<AsyncMutex<mpsc::Receiver<Result<Signal>>>>;
+type Inbox = Arc<AsyncMutex<mpsc::Receiver<Signal>>>;
+type Completion = watch::Receiver<Option<Result<()>>>;
 
 struct Active {
     id: String,
     tx: mpsc::Sender<Signal>,
     rx: Inbox,
-    stop: oneshot::Sender<()>,
-    finished: oneshot::Receiver<Result<()>>,
+    closing: watch::Sender<bool>,
+    finished: Completion,
 }
 
-// Exactly one viewer per main window. Neither a late callback nor a
-// cancelled old open can operate on a replacement session.
-#[derive(Default)]
-pub struct Sessions(Mutex<Option<Active>>);
-
-impl Sessions {
-    pub fn start(&self, target: String, intent: Intent, binding: super::Binding) -> Result<String> {
-        if !valid_target(&target) {
-            return Err(Error::Invalid);
-        }
-        let mut slot = self.0.lock().map_err(|_| Error::Closed)?;
-        if slot.as_ref().is_some_and(|s| !s.tx.is_closed()) {
-            return Err(Error::Busy);
-        }
-        let id = request_id()?;
-        let (tx, input) = mpsc::channel(16);
-        let (output, rx) = mpsc::channel(16);
-        let (stop, mut stopped) = oneshot::channel();
-        let (finish, finished) = oneshot::channel();
-        *slot = Some(Active {
-            id: id.clone(),
-            tx,
-            rx: Arc::new(AsyncMutex::new(rx)),
-            stop,
-            finished,
-        });
-        let call = id.clone();
-        tauri::async_runtime::spawn(async move {
-            let pending = async {
-                let socket = tokio::select! {
-                    biased;
-                    _=&mut stopped=>return Ok(()),
-                    conn=open(&call,Some((&target,intent,&binding)))=>conn?.0,
-                };
-                timeout(SESSION, pump(socket, &call, input, &output, stopped))
-                    .await
-                    .map_err(|_| Error::Closed)?
-            };
-            let result = pending.await;
-            if let Err(err) = result {
-                let _ = output.try_send(Err(err));
-            }
-            let _ = finish.send(result);
-        });
-        Ok(id)
+impl Active {
+    fn terminal(&self) -> Option<Result<()>> {
+        // A task failure also drops the transport. Never turn it into a
+        // successful cleanup. Check sender loss before reading the result.
+        let gone = self.finished.has_changed().is_err();
+        (*self.finished.borrow()).or_else(|| gone.then_some(Err(Error::Closed)))
     }
 
-    pub fn send(&self, signal: Signal) -> Result<()> {
-        let mut slot = self.0.lock().map_err(|_| Error::Closed)?;
-        let active = slot
-            .as_ref()
-            .filter(|s| s.id == signal.session)
-            .ok_or(Error::Stale)?;
-        if signal.generation != 1 {
-            return Err(Error::Stale);
+    fn live(&self) -> Result<()> {
+        if let Some(result) = self.terminal() {
+            return result.and(Err(Error::Closed));
         }
-        if active.tx.try_send(signal).is_err() {
-            // No replay, reordering or silent ICE loss when saturated.
-            slot.take();
+        if *self.closing.borrow() {
             return Err(Error::Closed);
         }
         Ok(())
     }
 
-    pub async fn receive(&self, id: &str) -> Result<Signal> {
-        let inbox = {
-            let slot = self.0.lock().map_err(|_| Error::Closed)?;
-            slot.as_ref()
-                .filter(|s| s.id == id)
-                .map(|s| s.rx.clone())
-                .ok_or(Error::Stale)?
-        };
-        let mut reader = inbox.try_lock().map_err(|_| Error::Busy)?;
-        reader.recv().await.ok_or(Error::Closed)?
+    fn stop(&self) {
+        self.closing.send_replace(true);
+    }
+}
+
+// Keep the slot through opening, streaming and closing. Only worker
+// completion (after the socket has been dropped) permits replacement.
+// A terminal result remains available to late or concurrent close callers.
+#[derive(Default)]
+pub struct Sessions(Mutex<Option<Active>>);
+
+impl Sessions {
+    fn vacant(&self) -> Result<std::sync::MutexGuard<'_, Option<Active>>> {
+        let slot = self.0.lock().map_err(|_| Error::Closed)?;
+        if slot.as_ref().is_some_and(|s| s.terminal().is_none()) {
+            return Err(Error::Busy);
+        }
+        Ok(slot)
     }
 
-    fn stop(&self, id: Option<&str>) -> Option<oneshot::Receiver<Result<()>>> {
-        let mut slot = self.0.lock().ok()?;
-        if id.is_some_and(|id| slot.as_ref().is_none_or(|s| s.id != id)) {
-            return None;
+    // Fail before any async gallery probe, then check again atomically
+    // when installing the new worker.
+    pub fn ensure_idle(&self) -> Result<()> {
+        self.vacant().map(drop)
+    }
+
+    pub fn start(&self, target: Target, intent: Intent) -> Result<String> {
+        self.start_with(move |id, stopping| async move {
+            Ok(open(&id, Some((&target, intent, &stopping))).await?.0)
+        })
+    }
+
+    fn start_with<S, F>(
+        &self,
+        connect: impl FnOnce(String, watch::Receiver<bool>) -> F,
+    ) -> Result<String>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: std::future::Future<Output = Result<S>> + Send + 'static,
+    {
+        let mut slot = self.vacant()?;
+        let id = request_id()?;
+        let (tx, input) = mpsc::channel(16);
+        let (output, rx) = mpsc::channel(16);
+        let (closing, stopped) = watch::channel(false);
+        let (finish, finished) = watch::channel(None);
+        let opening = connect(id.clone(), stopped.clone());
+        *slot = Some(Active {
+            id: id.clone(),
+            tx,
+            rx: Arc::new(AsyncMutex::new(rx)),
+            closing,
+            finished,
+        });
+        let call = id.clone();
+        tauri::async_runtime::spawn(async move {
+            // Once start may have reached clientd, keep awaiting its
+            // bounded reply. A pending stop is the first action on accept.
+            let result = async {
+                let socket = opening.await?;
+                timeout(SESSION, pump(socket, &call, input, &output, stopped))
+                    .await
+                    .map_err(|_| Error::Closed)?
+            }
+            .await;
+            finish.send_replace(Some(result));
+        });
+        Ok(id)
+    }
+
+    fn with_call<T>(&self, id: &str, f: impl FnOnce(&Active) -> Result<T>) -> Result<T> {
+        let slot = self.0.lock().map_err(|_| Error::Closed)?;
+        let call = slot
+            .as_ref()
+            .filter(|call| call.id == id)
+            .ok_or(Error::Stale)?;
+        f(call)
+    }
+
+    pub fn send(&self, signal: Signal) -> Result<()> {
+        if signal.generation != 1 {
+            return Err(Error::Stale);
         }
-        let call = slot.take()?;
-        let _ = call.stop.send(());
-        Some(call.finished)
+        let id = signal.session.clone();
+        self.with_call(&id, |call| {
+            call.live()?;
+            if call.tx.try_send(signal).is_err() {
+                // Even backpressure must go through the closing state.
+                call.stop();
+                return Err(Error::Closed);
+            }
+            Ok(())
+        })
+    }
+
+    pub async fn receive(&self, id: &str) -> Result<Signal> {
+        let inbox = self.with_call(id, |call| {
+            call.live()?;
+            Ok(call.rx.clone())
+        })?;
+        let mut reader = inbox.try_lock().map_err(|_| Error::Busy)?;
+        let signal = reader.recv().await;
+        self.with_call(id, |call| {
+            call.live()?;
+            signal.ok_or(Error::Closed)
+        })
     }
 
     pub fn hide(&self) {
-        drop(self.stop(None));
+        if let Ok(slot) = self.0.lock() {
+            if let Some(call) = slot.as_ref() {
+                call.stop()
+            }
+        }
     }
 
     pub async fn close(&self, id: &str) -> Result<()> {
-        if let Some(finished) = self.stop(Some(id)) {
-            timeout(Duration::from_secs(1), finished)
-                .await
-                .map_err(|_| Error::OutcomeUnknown)?
-                .map_err(|_| Error::Closed)??;
-        }
-        Ok(())
+        let mut finished = self.with_call(id, |call| {
+            call.stop();
+            Ok(call.finished.clone())
+        })?;
+        // Timing out a caller does not abandon the worker or its slot.
+        let result = timeout(Duration::from_secs(1), finished.wait_for(Option::is_some))
+            .await
+            .map_err(|_| Error::OutcomeUnknown)?
+            .map_err(|_| Error::Closed)?;
+        (*result).unwrap_or(Err(Error::Closed))
     }
 }
 
@@ -222,8 +270,8 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
     id: &str,
     mut input: mpsc::Receiver<Signal>,
-    output: &mpsc::Sender<Result<Signal>>,
-    mut stopped: oneshot::Receiver<()>,
+    output: &mpsc::Sender<Signal>,
+    mut stopped: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(io);
     let write = async {
@@ -231,7 +279,7 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
         let mut ended = false;
         while let Some(signal) = tokio::select! {
             biased;
-            _=&mut stopped=>None,
+            _=stopped.changed()=>None,
             signal=input.recv()=>signal,
         } {
             if ended {
@@ -245,7 +293,7 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
             // frame was partial, discard the socket instead of appending.
             tokio::select! {
                 biased;
-                _=&mut stopped=>return Err(Error::OutcomeUnknown),
+                _=stopped.changed()=>return Err(Error::OutcomeUnknown),
                 r=timeout(Duration::from_secs(2),write_frame(&mut writer,DATA,&bytes))=>r.map_err(|_|Error::Closed)??,
             }
         }
@@ -294,7 +342,7 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
                 first = false;
                 ended = s.op == Op::End;
                 buf.drain(..5 + n);
-                output.send(Ok(s)).await.map_err(|_| Error::Closed)?;
+                output.send(s).await.map_err(|_| Error::Closed)?;
             }
         }
     };
@@ -314,13 +362,180 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{duplex, DuplexStream},
+        sync::oneshot,
+    };
+
+    fn busy(sessions: &Sessions) {
+        assert_eq!(sessions.ensure_idle(), Err(Error::Busy));
+        assert_eq!(
+            sessions.start_with(|_, _| async { Ok(duplex(8).0) }),
+            Err(Error::Busy)
+        );
+    }
+
+    async fn expect_stop(server: &mut DuplexStream, id: &str) {
+        let (kind, body) = timeout(Duration::from_secs(1), read_frame(server))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, DATA);
+        assert_eq!(body, Signal::stop(id).encode().unwrap());
+        let (kind, body) = read_frame(server).await.unwrap();
+        assert_eq!(kind, JSON);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"kind":"fin","id":id})
+        );
+    }
+
+    // Poll exactly once so these tests don't rely on sleeps or task order.
+    async fn pending<F: std::future::Future<Output = Result<()>>>(
+        mut closing: std::pin::Pin<&mut F>,
+    ) {
+        tokio::select! {
+            biased;
+            r=&mut closing=>panic!("unconfirmed stop returned {r:?}"),
+            _=std::future::ready(())=>{}
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_open_waits_for_accept_then_matching_cleanup() {
+        use super::super::{submit, Arguments, Request};
+        let sessions = Sessions::default();
+        let (mut client, mut server) = duplex(512);
+        let id = sessions
+            .start_with(|id, _| async move {
+                submit(
+                    &mut client,
+                    Request {
+                        id: &id,
+                        op: "remote-desktop",
+                        target: Some("demo/lab"),
+                        args: Some(Arguments {
+                            intent: Intent::Human,
+                        }),
+                        config_epoch: 17,
+                        budget_ms: 5000,
+                    },
+                )
+                .await?;
+                Ok(client)
+            })
+            .unwrap();
+        let (kind, body) = read_frame(&mut server).await.unwrap();
+        assert_eq!(kind, JSON);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["request"]["id"],
+            id
+        );
+        // The daemon has received start but has not acknowledged it yet.
+        let mut closing = std::pin::pin!(sessions.close(&id));
+        pending(closing.as_mut()).await;
+        busy(&sessions);
+        assert_eq!(sessions.send(Signal::stop(&id)), Err(Error::Closed));
+        write_json(&mut server, &serde_json::json!({"kind":"accepted","id":id}))
+            .await
+            .unwrap();
+        expect_stop(&mut server, &id).await;
+        let mut second = std::pin::pin!(sessions.close(&id));
+        pending(second.as_mut()).await;
+        pending(closing.as_mut()).await;
+        busy(&sessions);
+        write_json(
+            &mut server,
+            &serde_json::json!({"kind":"result","id":id,"result":{"ok":true}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closing.await, Ok(()));
+        assert_eq!(second.await, Ok(()));
+        assert_eq!(sessions.close(&id).await, Ok(()));
+        let next = sessions
+            .start_with(|_, _| async { Ok(duplex(8).0) })
+            .unwrap();
+        assert_ne!(id, next);
+        assert_eq!(sessions.close(&id).await, Err(Error::Stale));
+    }
+
+    #[tokio::test]
+    async fn hidden_window_holds_slot_and_preserves_terminal_disconnect() {
+        let sessions = Sessions::default();
+        let (client, mut server) = duplex(512);
+        let id = sessions
+            .start_with(|_, _| async move { Ok(client) })
+            .unwrap();
+        sessions.hide();
+        expect_stop(&mut server, &id).await;
+        busy(&sessions);
+        let mut closing = std::pin::pin!(sessions.close(&id));
+        pending(closing.as_mut()).await;
+        drop(server);
+        assert_eq!(closing.await, Err(Error::Closed));
+        assert_eq!(sessions.close(&id).await, Err(Error::Closed));
+        assert!(sessions
+            .start_with(|_, _| async { Ok(duplex(8).0) })
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn wrong_id_is_a_terminal_error_for_all_close_waiters() {
+        let sessions = Sessions::default();
+        let (client, mut server) = duplex(512);
+        let id = sessions
+            .start_with(|_, _| async move { Ok(client) })
+            .unwrap();
+        let mut first = std::pin::pin!(sessions.close(&id));
+        pending(first.as_mut()).await;
+        expect_stop(&mut server, &id).await;
+        assert_eq!(sessions.close("other").await, Err(Error::Stale));
+        busy(&sessions);
+        write_json(
+            &mut server,
+            &serde_json::json!({"kind":"result","id":"other","result":{"ok":true}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.await, Err(Error::Closed));
+        assert_eq!(sessions.close(&id).await, Err(Error::Closed));
+        assert!(
+            read_frame(&mut server).await.is_err(),
+            "transport left open"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_and_backpressure_cannot_free_an_unconfirmed_open() {
+        let sessions = Sessions::default();
+        let (release, opening) = oneshot::channel();
+        let id = sessions
+            .start_with(|_, _| async move {
+                opening.await.unwrap();
+                Err::<DuplexStream, _>(Error::Untrusted)
+            })
+            .unwrap();
+        for _ in 0..16 {
+            sessions.send(Signal::stop(&id)).unwrap();
+        }
+        assert_eq!(sessions.send(Signal::stop(&id)), Err(Error::Closed));
+        busy(&sessions);
+        assert_eq!(sessions.close(&id).await, Err(Error::OutcomeUnknown));
+        busy(&sessions);
+        release.send(()).unwrap();
+        assert_eq!(sessions.close(&id).await, Err(Error::Untrusted));
+        assert!(sessions
+            .start_with(|_, _| async { Ok(duplex(8).0) })
+            .is_ok());
+    }
 
     #[tokio::test]
     async fn fragmented_and_coalesced_signals_stop_during_receive() {
         let (client, mut server) = tokio::io::duplex(512);
         let (tx, input) = mpsc::channel(4);
         let (output, mut rx) = mpsc::channel(4);
-        let (close, stopped) = oneshot::channel();
+        let (close, stopped) = watch::channel(false);
         let pump = tokio::spawn(async move { pump(client, "one", input, &output, stopped).await });
         let mut offer = Signal::stop("one");
         offer.op = Op::Offer;
@@ -346,9 +561,9 @@ mod tests {
         write_frame(&mut server, DATA, &buf[..3]).await.unwrap();
         write_frame(&mut server, DATA, &buf[3..]).await.unwrap();
         for expected in [Op::Answer, Op::TrickleIce, Op::End] {
-            assert_eq!(rx.recv().await.unwrap().unwrap().op, expected);
+            assert_eq!(rx.recv().await.unwrap().op, expected);
         }
-        close.send(()).unwrap();
+        close.send(true).unwrap();
         let (_, stop) = read_frame(&mut server).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Signal>(&stop[5..]).unwrap().op,
@@ -374,7 +589,7 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(4);
         let (tx, input) = mpsc::channel(1);
         let (output, _rx) = mpsc::channel(1);
-        let (close, stopped) = oneshot::channel();
+        let (close, stopped) = watch::channel(false);
         let worker =
             tokio::spawn(async move { pump(client, "one", input, &output, stopped).await });
         let mut offer = Signal::stop("one");
@@ -382,7 +597,7 @@ mod tests {
         offer.sdp = "v=0\r\n".into();
         tx.send(offer).await.unwrap();
         assert_eq!(server.read_u8().await.unwrap(), DATA);
-        close.send(()).unwrap();
+        close.send(true).unwrap();
         let result = timeout(Duration::from_millis(500), worker)
             .await
             .unwrap()
@@ -398,10 +613,10 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(512);
         let (_tx, input) = mpsc::channel(1);
         let (output, _rx) = mpsc::channel(1);
-        let (close, stopped) = oneshot::channel();
+        let (close, stopped) = watch::channel(false);
         let worker =
             tokio::spawn(async move { pump(client, "one", input, &output, stopped).await });
-        close.send(()).unwrap();
+        close.send(true).unwrap();
         assert_eq!(read_frame(&mut server).await.unwrap().0, DATA);
         assert_eq!(read_frame(&mut server).await.unwrap().0, JSON);
         write_json(

@@ -18,12 +18,15 @@ For an interactive test without an account, run `node desktop/tests/preview.mjs`
 * Try arrows, drag, or select a thumbnail. The second device allows viewing only, and the third is offline.
 * `?stage=view`, `?stage=human` and `?stage=ai` reach the corresponding live stage. `?offline` omits the test bridge.
 * `?stage=verify` exercises video decode, handoff, two keyboard acknowledgements, Escape, reopening in view-only mode and emergency stop. Check `window.previewReport.verified`. The fixture and report are outside `frontendDist`.
+* `?stage=stale` simulates an expired gallery handle. `?stage=lost-close` drops a cleanup acknowledgement after checking the pending state. Both report their assertions in `window.previewReport.verified`.
 
 ## Local security boundary
 
 The only local main-window permissions are `gallery`, `desktop_open`, `desktop_send`, `desktop_receive` and `desktop_close`. The [Tauri app manifest](https://v2.tauri.app/security/capabilities/) generates permissions for those commands. There is no shell, filesystem, TCP, path, generic RPC, install or arbitrary plugin command. Local assets use a restrictive CSP. The viewer handles only transient WebRTC signaling and input. It receives no profile credentials, launch key, file handles or raw clientd responses.
 
-`src-tauri/src/clientd.rs` implements one call per local connection. The bridge derives the profile scope, verifies the OS peer and private launch key, authenticates both nonces and environment digests with HMAC-SHA256 and supplies the same configuration epoch as Go. The epoch includes canonical, sorted server pins. A stale profile or trust snapshot blocks the open. No operation is replayed after submitting `start`. A stalled receiver does not block a stop. Session IDs fence late callbacks.
+`src-tauri/src/clientd.rs` implements one call per local connection. The bridge derives the profile scope, verifies the OS peer and private launch key, authenticates both nonces and environment digests with HMAC-SHA256 and supplies the same configuration epoch as Go. The epoch includes canonical, sorted server pins. For each rendered device Rust retains an opaque handle bound to the observed profile, epoch, identity and capabilities. The viewer passes only `handle` and `intent` to `desktop_open`. A stale selection requires a new gallery render.
+
+No operation is replayed after submitting `start`. A stop during opening waits for the bounded opening result. If accepted, the first outbound signal is stop. The session stays reserved while closing, even after hiding the window or timing out a waiter. Close callers share the result. Only a matching successful terminal acknowledgement confirms cleanup. A terminal error or disconnection also frees the slot and reports failure.
 
 Unix uses the same private UDS as clientd, with owner, mode, link and peer UID checks. On Windows package `wanctl.exe` beside the shell. The pipe client checks the server PID twice, the logon SID, user SID, session, token integrity, server image file identity and private key ACL. The current Go server also requires the caller to be the same executable as itself. Before shipping Windows, add an explicitly trusted, verified sibling desktop image to the server-side peer check. Keep the same logon, token, image and local-pipe restrictions. There is no fallback transport.
 

@@ -151,6 +151,129 @@ fn typed_gallery_has_no_raw_fields() {
     );
 }
 
+fn device_snapshot(scope: &str, epoch: u64) -> Gallery {
+    let mut snapshot: Gallery = serde_json::from_value(serde_json::json!({
+        "pending_approvals": 1,
+        "devices":[{"id":"demo/lab","name":"Lab","platform":"macOS","online":true,
+                    "view":true,"control":true,"synthetic":true}]
+    }))
+    .unwrap();
+    snapshot.binding = Binding {
+        scope: scope.to_owned(),
+        epoch,
+    };
+    snapshot
+}
+
+#[test]
+fn target_handle_cannot_follow_the_same_id_to_another_profile() {
+    let mut shown = Presented::default();
+    let before = device_snapshot("first-profile", 7);
+    let after = device_snapshot("second-profile", 7);
+    let rendered = shown.publish(Ok(before.clone())).unwrap();
+    let handle = &rendered.devices[0].handle;
+    let payload = serde_json::to_value(&rendered).unwrap();
+    assert_eq!(payload["devices"][0]["handle"], handle.as_str());
+    assert!(!payload.to_string().contains("first-profile"));
+    assert!(!payload.to_string().contains("epoch"));
+    assert!(shown.resolve(handle, Intent::View, &before).is_ok());
+    assert_eq!(
+        shown.resolve("demo/lab", Intent::View, &before).err(),
+        Some(Error::Stale)
+    );
+    for mode in [Intent::View, Intent::Human, Intent::Ai] {
+        assert_eq!(
+            shown.clone().resolve(handle, mode, &after).err(),
+            Some(Error::Stale)
+        );
+    }
+    let refreshed = shown.publish(Ok(after.clone())).unwrap();
+    assert_ne!(refreshed.devices[0].handle, *handle);
+    assert_eq!(
+        shown.resolve(handle, Intent::View, &before).err(),
+        Some(Error::Stale)
+    );
+    assert!(shown
+        .resolve(&refreshed.devices[0].handle, Intent::View, &after)
+        .is_ok());
+}
+
+#[test]
+fn only_unchanged_targets_survive_gallery_polling() {
+    let mut shown = Presented::default();
+    let mut live = device_snapshot("fixture", 1);
+    let handle = shown.publish(Ok(live.clone())).unwrap().devices[0]
+        .handle
+        .clone();
+    live.pending_approvals = Some(9);
+    assert_eq!(
+        shown.publish(Ok(live.clone())).unwrap().devices[0].handle,
+        handle
+    );
+    live.binding.epoch += 1;
+    assert_eq!(
+        shown.resolve(&handle, Intent::View, &live).err(),
+        Some(Error::Stale)
+    );
+    live.binding.epoch -= 1;
+    assert_eq!(
+        shown.resolve(&handle, Intent::View, &live).err(),
+        Some(Error::Stale)
+    );
+    let replacement = shown.publish(Ok(live.clone())).unwrap().devices[0]
+        .handle
+        .clone();
+    assert_ne!(replacement, handle);
+    live.devices[0].name = "Different desktop".into();
+    assert_eq!(
+        shown.resolve(&replacement, Intent::View, &live).err(),
+        Some(Error::Stale)
+    );
+    live.devices[0].control = false;
+    let view = shown.publish(Ok(live.clone())).unwrap().devices[0]
+        .handle
+        .clone();
+    assert_ne!(handle, view);
+    assert_eq!(
+        shown.resolve(&view, Intent::Human, &live).err(),
+        Some(Error::Untrusted)
+    );
+    assert!(shown.resolve(&view, Intent::View, &live).is_ok());
+    assert!(shown.publish(Err(Error::Offline)).is_err());
+    assert_eq!(
+        shown.resolve(&view, Intent::View, &live).err(),
+        Some(Error::Stale)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_the_device_pin_between_gallery_and_open_requires_refresh() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(request_id().unwrap());
+    fs::create_dir(&dir).unwrap();
+    let profile = profile::Profile::resolve(&dir, "default").unwrap();
+    let pins = dir.join("known_servers.json");
+    fs::write(&pins, r#"[{"name":"demo/lab","fingerprint":"old"}]"#).unwrap();
+    let mut live = device_snapshot(&profile.scope, profile.epoch().unwrap());
+    let mut shown = Presented::default();
+    let handle = shown.publish(Ok(live.clone())).unwrap().devices[0]
+        .handle
+        .clone();
+    fs::write(&pins, r#"[{"name":"demo/lab","fingerprint":"changed"}]"#).unwrap();
+    live.binding.epoch = profile.epoch().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        shown.resolve(&handle, Intent::Human, &live).err(),
+        Some(Error::Stale)
+    );
+    let renewed = shown.publish(Ok(live.clone())).unwrap().devices[0]
+        .handle
+        .clone();
+    assert_ne!(renewed, handle);
+    assert!(shown.resolve(&renewed, Intent::Human, &live).is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn profile_epoch_is_order_independent_and_refuses_links() {

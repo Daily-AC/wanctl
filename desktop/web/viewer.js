@@ -7,7 +7,8 @@ const invoke = (name, args) => window.__TAURI__.core.invoke(name, args)
 const allowedKey = /^(Key[A-Z]|Digit[0-9]|Arrow(Up|Down|Left|Right)|Enter|Backspace|Space|Delete|Home|End|PageUp|PageDown|ShiftLeft|ShiftRight)$/
 let device
 let current
-let closing = Promise.resolve()
+let closing = Promise.resolve({ confirmed: true })
+let refreshRequired = false
 
 export function viewing() { return dialog.open }
 
@@ -29,7 +30,7 @@ function message(text) {
 function disconnect() {
   const call = current
   current = null
-  if (!call) return
+  if (!call) return closing
   // Fence locally before any await. Old handlers cannot send to the next peer.
   call.armed = false
   clearTimeout(call.timeout)
@@ -41,18 +42,40 @@ function disconnect() {
   video.onplaying = null
   video.tabIndex = -1
   if (call.opened) {
-    closing = call.opened.then(session => invoke("desktop_close", { session })).then(() => true, () => false)
+    closing = call.opened.then(session => invoke("desktop_close", { session }))
+      .then(() => ({ confirmed: true }), error => ({ confirmed: false, error }))
     // Input and display are already detached. Permit the framed stop to
     // arrive before closing DTLS, even during a handoff, with a hard bound.
     const timer = setTimeout(() => call.pc?.close(), 1100)
     closing.then(() => { clearTimeout(timer); call.pc?.close() })
   }
+  return closing
 }
 
-function ended(text) {
-  disconnect()
-  controls("已停止", "再次进入时仅查看。", "resume")
-  message(text)
+async function ended(text, cause) {
+  const refused = !current?.id && ["busy", "untrusted", "unsupported"].includes(cause)
+  const pending = disconnect()
+  controls("正在停止", "本地输入已断开。")
+  $("stop").hidden = true
+  message("正在确认设备已停止接收输入…")
+  const { confirmed, error } = await pending
+  if (!viewing() || current || pending !== closing) return
+  refreshRequired = cause === "stale" || error === "stale" || cause === "offline"
+  $("resume").textContent = refreshRequired ? "刷新设备" : "重新查看"
+  if (refreshRequired) {
+    const offline = cause === "offline"
+    controls(offline ? "无法核对设备" : "设备信息已变更", "刷新设备后重新选择。", "resume")
+    message(offline ? "桌面服务已断开。" : "当前设备或授权已变更，无法继续连接。")
+  } else if (refused) {
+    controls("未能连接", "未获得输入权限。", "resume")
+    message(text)
+  } else if (!confirmed) {
+    controls("停止未确认", "本地输入已断开，请核对设备状态。", "resume")
+    message(cause ? text : "未收到设备的停止确认。")
+  } else {
+    controls("已停止", "再次进入时仅查看。", "resume")
+    message(text)
+  }
   $("resume").focus({ preventScroll: true })
 }
 
@@ -65,8 +88,7 @@ function fail(call, error) {
   ended(error === "unsupported" ? "当前桌面服务不支持远程桌面。" :
     error === "untrusted" ? "本次请求未获批准。" :
     error === "busy" ? "设备正由其他人控制。" :
-    error === "stale" ? "授权已更改，重新查看后再申请。" :
-    error === "outcome_unknown" ? "连接中断，未自动重试。" : "桌面连接已结束。")
+    error === "outcome_unknown" ? "连接中断，未自动重试。" : "桌面连接已结束。", error)
 }
 
 function update(call) {
@@ -145,10 +167,11 @@ async function connect(intent) {
   message(intent === "view" ? "正在连接桌面…" : intent === "human" ? "正在申请接管…" : "正在申请交回给 AI…")
   call.timeout = setTimeout(() => fail(call, "closed"), 15000)
   try {
-    const released = await closing
+    const { confirmed } = await closing
     if (!live(call)) return
-    if (released === false && intent !== "view") throw "outcome_unknown"
-    call.opened = invoke("desktop_open", { target: device.id, intent })
+    if (!confirmed && intent !== "view") throw "outcome_unknown"
+    if (!device.handle) throw "stale"
+    call.opened = invoke("desktop_open", { handle: device.handle, intent })
     call.id = await call.opened
     if (!live(call)) return
     const pc = call.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: "max-bundle" })
@@ -203,6 +226,7 @@ async function connect(intent) {
 
 export function openViewer(d) {
   device = d
+  refreshRequired = false
   $("viewerName").textContent = d.name
   $("source").textContent = d.synthetic ? "本机合成画面" : "远程桌面"
   dialog.showModal()
@@ -255,7 +279,11 @@ $("back").onclick = () => { disconnect(); dialog.close() }
 $("take").onclick = () => { if (device.control && current && !$("take").hidden) connect("human") }
 $("give").onclick = () => { if (current?.armed) connect("ai") }
 $("stop").onclick = stopViewer
-$("resume").onclick = () => { if (!current) connect("view") }
+$("resume").onclick = () => {
+  if (current || $("resume").hidden) return
+  if (refreshRequired) dialog.close()
+  else connect("view")
+}
 dialog.addEventListener("cancel", event => {
   event.preventDefault()
   if (current) stopViewer()

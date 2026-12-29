@@ -129,6 +129,7 @@ function step(n) {
 $("prev").onclick = () => step(-1)
 $("next").onclick = () => step(1)
 $("retry").onclick = $("refresh").onclick = () => refresh(true)
+$("viewer").addEventListener("close", () => refresh(true))
 $("enter").onclick = () => {
   const d = devices[selected]
   if (d?.online && d.view && !viewing()) openViewer(d)

@@ -56,6 +56,22 @@ type envelope struct {
 	Code   string `json:"code,omitempty"`
 }
 
+func (e envelope) validAbort() bool {
+	if e.Credit != 0 {
+		return false
+	}
+	switch e.Op {
+	case "cancel":
+		return e.Code == ""
+	case "reset":
+		switch e.Code {
+		case "denied", "revoked", "cancelled", "failed":
+			return true
+		}
+	}
+	return false
+}
+
 type frame struct {
 	kind byte
 	data []byte
@@ -75,8 +91,14 @@ func readFrame(r io.Reader) (frame, error) {
 		return frame{}, errProtocol
 	}
 	b := make([]byte, n)
-	_, err := io.ReadFull(r, b)
-	return frame{header[0], b}, err
+	if _, err := io.ReadFull(r, b); err != nil {
+		// Even zero payload bytes mean truncation once a header was read.
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return frame{}, err
+	}
+	return frame{header[0], b}, nil
 }
 
 func (f frame) encode() []byte {
@@ -94,6 +116,9 @@ func jsonPacket(value any) frame {
 
 type wire struct {
 	packets chan frame
+	// The reader publishes its terminal error before closing packets.
+	// Consumers read this only after receiving the channel close.
+	readErr error
 	writes  chan frame
 	result  chan error
 }
@@ -101,17 +126,19 @@ type wire struct {
 // The I/O pumps have no authority. The deadline also tears down a peer
 // when its host stops reading, even if an OS stdio operation is blocked.
 func newWire(ctx context.Context, p stdio) *wire {
-	w := &wire{make(chan frame), make(chan frame), make(chan error)}
+	w := &wire{packets: make(chan frame), writes: make(chan frame), result: make(chan error)}
 	go func() {
 		defer close(w.packets)
 		for {
 			packet, err := readFrame(p.Reader)
 			if err != nil {
+				w.readErr = err
 				return
 			}
 			select {
 			case w.packets <- packet:
 			case <-ctx.Done():
+				w.readErr = ctx.Err()
 				return
 			}
 		}
@@ -159,7 +186,7 @@ func (w *wire) receive(ctx context.Context, dst any) error {
 	select {
 	case f, ok := <-w.packets:
 		if !ok {
-			return io.EOF
+			return w.readErr
 		}
 		if f.kind != jsonFrame {
 			return errProtocol
@@ -179,7 +206,10 @@ func serve(parent context.Context, p stdio) error {
 	ctx, cancel := context.WithTimeout(lifetime, 5*time.Second)
 	defer cancel()
 	var h hello
-	if w.receive(ctx, &h) != nil || h.Op != "ext_hello" || h.SID != 0 || h.ExtVersion != 0 ||
+	if err := w.receive(ctx, &h); err != nil {
+		return err
+	}
+	if h.Op != "ext_hello" || h.SID != 0 || h.ExtVersion != 0 ||
 		h.ID != pluginID || h.Version != pluginVersion || h.API != 1 || len(h.Versions) != 1 || h.Versions[0] != 1 {
 		return errProtocol
 	}
@@ -357,6 +387,9 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 		select {
 		case <-done:
 			if sessionErr == nil {
+				if rx.pending.Len() != 0 {
+					return io.ErrUnexpectedEOF
+				}
 				return w.finish(parent, false)
 			}
 			return sessionErr
@@ -370,7 +403,10 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 			pending = f.encode()
 		case f, ok := <-w.packets:
 			if !ok {
-				return io.EOF
+				if w.readErr == io.EOF && rx.pending.Len() != 0 {
+					return io.ErrUnexpectedEOF
+				}
+				return w.readErr
 			}
 			if f.kind == dataFrame {
 				if err := rx.accept(ctx, f.data, in); err != nil {
@@ -404,22 +440,18 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 				}
 				credit += e.Credit
 			case "fin":
-				if e.Credit != 0 || e.Code != "" || rx.pending.Len() != 0 {
+				if e.Credit != 0 || e.Code != "" {
 					return errProtocol
+				}
+				if rx.pending.Len() != 0 {
+					return io.ErrUnexpectedEOF
 				}
 				cancel()
 				<-done
 				return w.finish(parent, true)
 			case "reset", "cancel":
-				if e.Credit != 0 || (e.Op == "cancel" && e.Code != "") {
+				if !e.validAbort() {
 					return errProtocol
-				}
-				if e.Op == "reset" {
-					switch e.Code {
-					case "denied", "revoked", "cancelled", "failed":
-					default:
-						return errProtocol
-					}
 				}
 				cancel()
 				<-done
@@ -455,13 +487,18 @@ func (w *wire) finish(ctx context.Context, remoteFin bool) error {
 				return errProtocol
 			}
 			remoteFin = true
-		case "close", "reset", "cancel":
-			if e.Op == "close" && (!remoteFin || e.Code != "") {
+			continue
+		case "close":
+			if !remoteFin || e.Code != "" {
 				return errProtocol
 			}
-			return w.write(ctx, jsonPacket(envelope{V: 1, SID: 1, Op: "close"}))
+		case "reset", "cancel":
+			if !e.validAbort() {
+				return errProtocol
+			}
 		default:
 			return errProtocol
 		}
+		return w.write(ctx, jsonPacket(envelope{V: 1, SID: 1, Op: "close"}))
 	}
 }

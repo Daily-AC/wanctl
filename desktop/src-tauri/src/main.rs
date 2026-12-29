@@ -2,9 +2,9 @@
 
 mod clientd;
 
-use clientd::{Error, Gallery, Intent, Result, Sessions, Signal};
+use clientd::{Error, Gallery, Intent, Presented, Result, Sessions, Signal};
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{
@@ -19,14 +19,15 @@ type Cache = Arc<tokio::sync::Mutex<Option<(Instant, Result<Gallery>)>>>;
 struct Shell {
     sessions: Sessions,
     cache: Cache,
+    presented: Mutex<Presented>,
 }
 
 // The tray and the gallery share the same bounded local probe. Never
 // contact a remote device just to populate status or unknown counters.
-async fn refresh(cache: &Cache) -> Result<Gallery> {
+async fn refresh(cache: &Cache, force: bool) -> Result<Gallery> {
     let mut last = cache.lock().await;
     if let Some((at, ref result)) = *last {
-        if at.elapsed() < Duration::from_secs(1) {
+        if !force && at.elapsed() < Duration::from_secs(1) {
             return result.clone();
         }
     }
@@ -36,28 +37,39 @@ async fn refresh(cache: &Cache) -> Result<Gallery> {
 }
 
 #[tauri::command]
-async fn gallery(shell: State<'_, Shell>) -> Result<Gallery> {
-    refresh(&shell.cache).await
+async fn gallery(shell: State<'_, Shell>) -> Result<Presented> {
+    let current = refresh(&shell.cache, true).await;
+    shell
+        .presented
+        .lock()
+        .map_err(|_| Error::Closed)?
+        .publish(current)
 }
 
 #[tauri::command]
 async fn desktop_open(
     window: tauri::WebviewWindow,
     shell: State<'_, Shell>,
-    target: String,
+    handle: String,
     intent: Intent,
 ) -> Result<String> {
-    let snapshot = refresh(&shell.cache).await?;
-    if !window.is_visible().unwrap_or(false)
-        || !snapshot.devices.iter().any(|d| {
-            d.id == target && d.online && d.view && (matches!(intent, Intent::View) || d.control)
-        })
-    {
+    shell.sessions.ensure_idle()?;
+    // A fresh probe can invalidate a selection, never replace its binding.
+    let live = refresh(&shell.cache, true).await;
+    if !window.is_visible().unwrap_or(false) {
         return Err(Error::Untrusted);
     }
+    let mut presented = shell.presented.lock().map_err(|_| Error::Closed)?;
+    let target = match live {
+        Ok(live) => presented.resolve(&handle, intent, &live)?,
+        Err(error) => {
+            *presented = Presented::default();
+            return Err(error);
+        }
+    };
     // A requested intent is never proof of approval. clientd and the device
     // helper authorize each new grant against the authenticated peer.
-    shell.sessions.start(target, intent, snapshot.binding)
+    shell.sessions.start(target, intent)
 }
 
 #[tauri::command]
@@ -137,7 +149,7 @@ fn tray(app: &mut tauri::App) -> tauri::Result<()> {
     tauri::async_runtime::spawn(async move {
         let mut previous = None;
         loop {
-            let next = labels(&refresh(&cache).await);
+            let next = labels(&refresh(&cache, false).await);
             if previous.as_ref() != Some(&next) {
                 if status.set_text(&next[0]).is_err()
                     || approvals.set_text(&next[1]).is_err()

@@ -1,13 +1,23 @@
 // Browser-only stand-in for Tauri invoke. The media peer and DataChannel
 // are real. Never include this file in the bundled WebView.
+const stage = new URLSearchParams(location.search).get("stage")
 window.__TAURI__ = {
   core: {
     async invoke(name, args) {
+      if (name === "desktop_open") {
+        if (!args.handle || "target" in args) throw Error("expected a rendered handle")
+        if (stage === "stale") args = { ...args, handle: "superseded" }
+      }
       const response = await fetch("/invoke", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, args }),
       })
       const { result, error } = await response.json()
       if (error) throw error
+      if (stage === "lost-close" && name === "desktop_close") {
+        report.pending = document.getElementById("owner").textContent === "正在停止" &&
+          document.getElementById("resume").hidden
+        throw "outcome_unknown"
+      }
       return result
     },
   },
@@ -29,7 +39,6 @@ RTCPeerConnection.prototype.createDataChannel = function (...args) {
   return channel
 }
 
-const stage = new URLSearchParams(location.search).get("stage")
 if (stage) {
   const $ = id => document.getElementById(id)
   const ready = (predicate, expectingStop = false) => new Promise((resolve, reject) => {
@@ -46,8 +55,21 @@ if (stage) {
     try {
       await ready(() => !$("gallery").hidden)
       $("enter").click()
+      if (stage === "stale") {
+        await ready(() => !$("resume").hidden, true)
+        report.verified = !report.offers && $("resume").textContent === "刷新设备"
+        if (!report.verified) throw Error("stale target reused")
+        return
+      }
       await ready(() => !$("take").hidden && $("video").videoWidth === 640)
       if (stage === "view") return
+      if (stage === "lost-close") {
+        $("stop").click()
+        await ready(() => report.closed === 1 && !$("resume").hidden, true)
+        report.verified = report.pending && !$("video").srcObject && $("owner").textContent === "停止未确认"
+        if (!report.verified) throw Error("cleanup reported without confirmation")
+        return
+      }
       const sendKey = () => {
         for (const type of ["keydown", "keyup"]) {
           $("video").dispatchEvent(new KeyboardEvent(type, { code: "KeyK", bubbles: true }))

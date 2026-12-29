@@ -178,13 +178,14 @@ func (a *Arbiter) observedFrame(l *Lease) {
 }
 
 type Input struct {
-	Type   string  `json:"type"`
-	Epoch  uint64  `json:"epoch"`
-	Seq    uint64  `json:"seq"`
-	Code   string  `json:"code,omitempty"`
-	X      float64 `json:"x,omitempty"`
-	Y      float64 `json:"y,omitempty"`
-	Button int     `json:"button,omitempty"`
+	Type  string `json:"type"`
+	Epoch uint64 `json:"epoch"`
+	Seq   uint64 `json:"seq"`
+	Code  string `json:"code,omitempty"`
+	// Explicit zero denotes the upper-left edge or primary button.
+	X      *float64 `json:"x,omitempty"`
+	Y      *float64 `json:"y,omitempty"`
+	Button *int     `json:"button,omitempty"`
 }
 
 type Apply func(context.Context, *Lease, Input) error

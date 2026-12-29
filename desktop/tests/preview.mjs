@@ -50,7 +50,7 @@ const devices = [
   { id: "demo/bench", name: "实验台", platform: "Windows", online: true, view: true, control: false },
   { id: "demo/desk", name: "书房", platform: "", online: false, view: false, control: false },
   { id: "demo/lab", name: "测试机", platform: "Linux", online: true, view: true, control: true },
-].map(d => ({ ...d, synthetic: true }))
+].map(d => ({ ...d, synthetic: true, handle: randomBytes(16).toString("hex") }))
 
 class Peer {
   child = spawn(bin, [], { cwd: temp, env: {}, stdio: ["pipe", "pipe", "ignore"] })
@@ -116,7 +116,8 @@ class Peer {
     this.send({ op: "stop", session: this.id, generation: 1 })
     this.child.stdin.end(json({ op: "fin", sid: 1, v: 1 }))
     setTimeout(() => this.kill(), 500).unref()
-    await done
+    const [code] = await done
+    if (code !== 0) throw Error()
   }
 
   kill() {
@@ -127,7 +128,8 @@ class Peer {
 async function invoke({ name, args }) {
   if (name === "gallery") return { devices, pending_approvals: 2, active_tunnels: 1 }
   if (name === "desktop_open") {
-    const d = devices.find(v => v.id === args.target)
+    const d = devices.find(v => v.handle === args.handle)
+    if (!d) throw "stale"
     if (peers.size >= 8 || !d?.online || !d.view || !["view", "human", "ai"].includes(args.intent) ||
         args.intent !== "view" && !d.control) throw Error()
     if (args.intent !== "view" && [...peers.values()].some(p => p.target === d.id && p.intent !== "view")) throw Error()
@@ -181,9 +183,9 @@ const server = createServer(async (req, res) => {
       source = source.toString().replace("<head>", '<head><script src="fixture.js"></script>')
     }
     res.end(source)
-  } catch {
+  } catch (error) {
     res.setHeader("Content-Type", "application/json")
-    res.end('{"error":"closed"}')
+    res.end(error === "stale" ? '{"error":"stale"}' : '{"error":"closed"}')
   }
 })
 server.listen(0, "127.0.0.1")

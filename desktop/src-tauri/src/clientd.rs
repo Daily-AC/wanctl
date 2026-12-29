@@ -51,7 +51,7 @@ impl From<io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
     pub id: String,
@@ -80,6 +80,73 @@ pub struct Gallery {
 pub struct Binding {
     scope: String,
     epoch: u64,
+}
+
+// Only the rendered handle crosses back from the WebView. The canonical
+// target and the generation (including the sorted pin set) are inseparable.
+#[derive(Clone, Serialize)]
+pub struct Target {
+    handle: String,
+    #[serde(flatten)]
+    device: Device,
+    #[serde(skip)]
+    binding: Binding,
+}
+
+#[derive(Default, Clone, Serialize)]
+pub struct Presented {
+    pending_approvals: Option<u32>,
+    active_tunnels: Option<u32>,
+    devices: Vec<Target>,
+}
+
+impl Presented {
+    pub fn publish(&mut self, snapshot: Result<Gallery>) -> Result<Self> {
+        let previous = std::mem::take(self);
+        let gallery = snapshot?;
+        let mut devices = Vec::with_capacity(gallery.devices.len());
+        for device in gallery.devices {
+            // Polling counters alone must not invalidate an in-flight click.
+            let entry = previous
+                .devices
+                .iter()
+                .find(|e| e.binding == gallery.binding && e.device == device);
+            devices.push(match entry {
+                Some(e) => e.clone(),
+                None => Target {
+                    handle: request_id()?,
+                    device,
+                    binding: gallery.binding.clone(),
+                },
+            });
+        }
+        *self = Self {
+            pending_approvals: gallery.pending_approvals,
+            active_tunnels: gallery.active_tunnels,
+            devices,
+        };
+        Ok(self.clone())
+    }
+
+    pub fn resolve(&mut self, handle: &str, intent: Intent, live: &Gallery) -> Result<Target> {
+        let index = self
+            .devices
+            .iter()
+            .position(|e| e.handle == handle)
+            .ok_or(Error::Stale)?;
+        let target = &self.devices[index];
+        if target.binding != live.binding || !live.devices.contains(&target.device) {
+            // Switching back must not resurrect a rejected handle. Only a
+            // new gallery render can issue another selection.
+            self.devices.swap_remove(index);
+            return Err(Error::Stale);
+        }
+        let d = &target.device;
+        if !d.online || !d.view || !matches!(intent, Intent::View) && !d.control {
+            return Err(Error::Untrusted);
+        }
+        Ok(target.clone())
+    }
 }
 
 impl Gallery {
@@ -324,12 +391,15 @@ async fn submit<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, req: Request<'_>)
 
 async fn open(
     id: &str,
-    desktop: Option<(&str, Intent, &Binding)>,
+    desktop: Option<(&Target, Intent, &tokio::sync::watch::Receiver<bool>)>,
 ) -> Result<(platform::Socket, Binding)> {
     let (mut socket, binding) = timeout(HANDSHAKE, async {
         let profile = tokio::task::spawn_blocking(profile::Profile::current)
             .await
             .map_err(|_| Error::Offline)??;
+        if desktop.is_some_and(|(target, _, _)| target.binding.scope != profile.scope) {
+            return Err(Error::Stale);
+        }
         let endpoint = platform::Endpoint::locate(&profile)?;
         let mut socket = endpoint.connect().await?;
         authenticate(
@@ -349,10 +419,13 @@ async fn open(
     .map_err(|_| Error::Offline)??;
     let (op, target, args, budget) = match desktop {
         None => ("ping", None, None, HANDSHAKE),
-        Some((_, _, expected)) if expected != &binding => return Err(Error::Stale),
-        Some((target, intent, _)) if valid_target(target) => (
+        Some((target, _, _)) if target.binding != binding => return Err(Error::Stale),
+        // No business operation has been submitted yet. A hidden window
+        // or cancelled viewer must not trigger a late approval prompt.
+        Some((_, _, stopping)) if *stopping.borrow() => return Err(Error::Closed),
+        Some((target, intent, _)) if valid_target(&target.device.id) => (
             "remote-desktop",
-            Some(target),
+            Some(target.device.id.as_str()),
             Some(Arguments { intent }),
             SESSION,
         ),

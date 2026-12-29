@@ -206,3 +206,56 @@ func TestRejectWrongHostVersion(t *testing.T) {
 		t.Fatal("incompatible version accepted")
 	}
 }
+
+func TestFinishPreservesReadErrors(t *testing.T) {
+	closeFrame := jsonPacket(envelope{V: 1, SID: 1, Op: "close"}).encode()
+	for _, tc := range []struct {
+		name  string
+		input []byte
+		want  error
+	}{
+		{"boundary", nil, nil},
+		{"after fin", jsonPacket(envelope{V: 1, SID: 1, Op: "fin"}).encode(), nil},
+		{"partial header", closeFrame[:4], io.ErrUnexpectedEOF},
+		{"absent payload", closeFrame[:5], io.ErrUnexpectedEOF},
+		{"partial payload", closeFrame[:len(closeFrame)-1], io.ErrUnexpectedEOF},
+		{"bad kind", []byte{9, 0, 0, 0, 1}, errProtocol},
+		{"empty", []byte{jsonFrame, 0, 0, 0, 0}, errProtocol},
+		{"oversize", binary.BigEndian.AppendUint32([]byte{jsonFrame}, maxSignal+1), errProtocol},
+		{"malformed JSON", frame{jsonFrame, []byte("{")}.encode(), errProtocol},
+		{"bad reset", jsonPacket(envelope{V: 1, SID: 1, Op: "reset", Code: "wrong"}).encode(), errProtocol},
+		{"bad cancel", jsonPacket(envelope{V: 1, SID: 1, Op: "cancel", Code: "failed"}).encode(), errProtocol},
+		{"after fin truncated", append(jsonPacket(envelope{V: 1, SID: 1, Op: "fin"}).encode(), closeFrame[:1]...), io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			w := newWire(ctx, stdio{bytes.NewReader(tc.input), io.Discard})
+			if got := w.finish(ctx, false); !errors.Is(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTruncatedNestedSignalIsNotACleanShutdown(t *testing.T) {
+	partial := data(1, []byte{jsonFrame, 0, 0}).encode()
+	for _, test := range []struct {
+		name string
+		tail []byte
+	}{
+		{"eof", nil},
+		{"fin", jsonPacket(envelope{V: 1, SID: 1, Op: "fin"}).encode()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			session, err := openSession(ctx, openRequest{RequestID: sessionID, Method: "view", Resource: "synthetic"})
+			must(t, err)
+			w := newWire(ctx, stdio{bytes.NewReader(append(partial, test.tail...)), io.Discard})
+			if err := w.stream(ctx, session, maxChunk); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}

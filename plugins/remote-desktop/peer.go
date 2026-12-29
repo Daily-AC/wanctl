@@ -117,11 +117,15 @@ type reply struct {
 var keyCode = regexp.MustCompile(`^(Key[A-Z]|Digit[0-9]|Arrow(Up|Down|Left|Right)|Enter|Backspace|Space|Tab|Delete|Home|End|PageUp|PageDown|ShiftLeft|ShiftRight)$`)
 
 func (e Input) valid() bool {
+	if e.Epoch == 0 || e.Seq == 0 {
+		return false
+	}
 	switch e.Type {
 	case "keydown", "keyup":
-		return e.Button == 0 && e.X == 0 && e.Y == 0 && keyCode.MatchString(e.Code)
+		return e.Button == nil && e.X == nil && e.Y == nil && keyCode.MatchString(e.Code)
 	case "pointermove", "pointerdown", "pointerup":
-		return e.Code == "" && e.X >= 0 && e.X <= 1 && e.Y >= 0 && e.Y <= 1 && e.Button >= 0 && e.Button <= 2
+		return e.Code == "" && e.X != nil && e.Y != nil && e.Button != nil &&
+			*e.X >= 0 && *e.X <= 1 && *e.Y >= 0 && *e.Y <= 1 && *e.Button >= 0 && *e.Button <= 2
 	}
 	return false
 }
