@@ -386,6 +386,7 @@ func cmdLogout() error {
 	if err := config.ClearToken(); err != nil {
 		return err
 	}
+	invalidateClientd()
 	fmt.Println("✓ 已登出（已清除本地凭证）")
 	return nil
 }

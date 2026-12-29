@@ -19,7 +19,7 @@ import (
 )
 
 func (ep *endpoint) locate() error {
-	// Short, system-owned sticky parent: long configuration paths routinely
+	// Use a short, system-owned sticky parent. Long configuration paths routinely
 	// exceed sockaddr_un.sun_path, and TMPDIR is caller-controlled.
 	base := "/tmp"
 	if runtime.GOOS == "darwin" {

@@ -15,11 +15,11 @@ var ErrUnsafe = errors.New("unsafe local path or identity")
 // CanonicalDir refuses links in the path, including intermediate components.
 // Translate only the OS-provided Darwin aliases used by os.TempDir.
 func CanonicalDir(path string) (string, error) {
+	path = filepath.Clean(path)
 	if !filepath.IsAbs(path) || strings.HasPrefix(path, `\\`) {
 		return "", ErrUnsafe
 	}
-	path = filepath.Clean(path)
-	if runtime.GOOS == "darwin" && (strings.HasPrefix(path, "/var/") || strings.HasPrefix(path, "/tmp/")) {
+	if runtime.GOOS == "darwin" && (path == "/var" || path == "/tmp" || strings.HasPrefix(path, "/var/") || strings.HasPrefix(path, "/tmp/")) {
 		path = "/private" + path
 	}
 	for p := path; ; p = filepath.Dir(p) {
@@ -92,7 +92,7 @@ func OpenFile(root *os.Root, name string, flags int, mode os.FileMode) (*os.File
 		return nil, err
 	}
 	after, err := f.Stat()
-	if err != nil || !os.SameFile(before, after) || !Private(path, after, mode) {
+	if err != nil || !os.SameFile(before, after) || !Private(path, after, mode) || !privateHandle(f) {
 		f.Close()
 		return nil, ErrUnsafe
 	}

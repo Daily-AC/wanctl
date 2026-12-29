@@ -51,6 +51,7 @@
 | `WANCTL_RELEASE_BASE` | agent、控制端、安装器 | 否 | `wanctl config set release_base=…`，其次构建时默认值 | 签名过的发布产物平铺存放的基址（官方构建烤进的是项目的 GitHub releases）。`wanctl update` 和安装器都从这里拉；为空则退回 relay 的 `/dl` 镜像。`wanctl update <version>` 精确安装签名版本 `vX.Y.Z` 或 `vX.Y.Z-beta.N`，允许降级：基址若以 `/releases/latest/download` 结尾则改用 `/releases/download/<version>`，否则直接使用基址，再尝试 relay 镜像。安装器仍只安装稳定版。二进制运行的地方够不到那个烤进去的发布页时，用 `wanctl config set release_base=https://relay.example.com/dl` 把它持久化。 |
 | `WANCTL_AUTO_UPDATE` | agent | 否 | `on` | 设成 `off`，正在跑的 agent 就不再把自己的二进制换成更新的签名发布。每次检查都会重读，所以不用重启就生效；用 `wanctl config set auto_update=off` 持久化。开发构建、安卓 APK 里的那份、以及所在目录 agent 写不了的二进制，无论如何都不会被替换。 |
 | `WANCTL_DIST_BASE` | 安装器 | 否 | 无 | 仅安装器可用的产物来源覆盖项；优先级高于 `WANCTL_RELAY` 和烤进去的发布基址。 |
+| `WANCTL_CLIENTD` | 控制端 CLI | 否 | 关闭 | 设为 `1` 后，`status --target` 可以在同一登录用户和配置档内复用连接。设置了环境令牌时仍由当前进程直连。用 `wanctl clientd ping` 检查本机通信。 |
 | `WANCTL_TOKEN` | agent、控制端、MCP | 视情况 | 已保存的令牌，或无 | 命名空间 bearer 令牌。覆盖配置目录里存着的那个。 |
 | `WANCTL_NO_PROMPT` | agent、控制端 | 否 | 未设置 | 设成 `1` 拒绝一切交互提问，包括首次运行时那个「用哪个中继」。命令不再提问，改为打印 `wanctl config set` 指令后退出。 |
 | `WANCTL_LABEL` | 控制端、MCP | 否 | 已保存的标签，或生成的 MCP 标签 | 配对时显示的、人能读的控制端身份。 |

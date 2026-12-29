@@ -24,3 +24,5 @@ func Private(_ string, info os.FileInfo, mode os.FileMode) bool {
 	return ok && int(st.Uid) == os.Geteuid() && (info.IsDir() || st.Nlink == 1) &&
 		info.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|os.ModeSticky|0777) == mode
 }
+
+func privateHandle(*os.File) bool { return true }

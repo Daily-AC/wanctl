@@ -29,13 +29,10 @@ func Index(relay, portal string) string {
 			b.WriteString(fmt.Sprintf("  %-11s %s\n", c.Name, c.IndexLine))
 		}
 	}
-	for i, line := range strings.Split(wrapPlain(strings.Join(moreCommands(), " "), Width-7), "\n") {
-		lead := " MORE  "
-		if i > 0 {
-			lead = "       "
-		}
-		b.WriteString(lead + line + "\n")
-	}
+	// Count the MORE label only on the first line, leaving continuation
+	// lines room to name every command within the index budget.
+	more := wrapPlain("MORE "+strings.Join(moreCommands(), " "), Width-2)
+	b.WriteString(" " + strings.ReplaceAll(more, "\n", "\n  ") + "\n")
 	for _, line := range defaultsLines(relay, portal) {
 		b.WriteString(line + "\n")
 	}

@@ -47,6 +47,7 @@ func (l Local) Open(ctx context.Context, s Start) (Call, error) {
 	if s.ID == "" {
 		s.ID = rand.Text()
 	}
+	started := time.Now()
 	d := budget(ctx, s.BudgetMS)
 	if d < time.Millisecond {
 		return nil, context.DeadlineExceeded
@@ -72,16 +73,22 @@ func (l Local) Open(ctx context.Context, s Start) (Call, error) {
 	if key.ConfigEpoch != s.ConfigEpoch {
 		return nil, ErrStale
 	}
-	connectCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	connectCtx, cancel := context.WithDeadline(ctx, started.Add(min(d, handshakeTimeout)))
 	defer cancel()
-	c, secret, err := ep.connect(connectCtx, l.AutoStart)
+	c, err := ep.connect(connectCtx, l.AutoStart)
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 			err = ErrUnavailable
 		}
 		return l.fallback(ctx, s, err)
 	}
-	return l.openConnected(ctx, s, c, ep.scope, secret)
+	remain := d - time.Since(started)
+	if remain < time.Millisecond {
+		c.Close()
+		return nil, context.DeadlineExceeded
+	}
+	s.BudgetMS = uint32(remain / time.Millisecond)
+	return l.openConnected(ctx, s, c, ep.scope, ep.secret)
 }
 
 func (l Local) fallback(ctx context.Context, s Start, err error) (Call, error) {
@@ -94,21 +101,23 @@ func (l Local) fallback(ctx context.Context, s Start, err error) (Call, error) {
 	return nil, err
 }
 
-func (l Local) openConnected(ctx context.Context, s Start, c connection, scope string, secret []byte) (Call, error) {
+func (l Local) openConnected(ctx context.Context, s Start, c connection, scope string, secret func() ([]byte, error)) (Call, error) {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	fail := func(err error) (Call, error) {
 		stop()
 		c.Close()
 		return nil, err
 	}
-	if err := c.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+	started := time.Now()
+	limit := budget(ctx, s.BudgetMS)
+	if err := c.SetDeadline(started.Add(min(limit, handshakeTimeout))); err != nil {
 		return fail(err)
 	}
 	if err := clientHello(c, scope, secret); err != nil {
 		fail(err)
 		return l.fallback(ctx, s, err)
 	}
-	d := budget(ctx, s.BudgetMS)
+	d := limit - time.Since(started)
 	if d < time.Millisecond {
 		return fail(context.DeadlineExceeded)
 	}

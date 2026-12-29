@@ -1057,6 +1057,7 @@ func cmdTrust(args []string) error {
 			if err != nil {
 				return err
 			}
+			invalidateClientd()
 			fmt.Printf("pinned device %q identity %s\n", canonical, *fingerprint)
 			return nil
 		})

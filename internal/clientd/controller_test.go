@@ -20,6 +20,8 @@ const testScope = "test-profile"
 var testKey = PoolKey{Profile: testScope, ConfigEpoch: 3, NetworkEpoch: "net-test"}
 var testSecret = bytes.Repeat([]byte{9}, 32)
 
+func fixtureSecret() ([]byte, error) { return testSecret, nil }
+
 func ping() Start {
 	return Start{ID: "probe", Op: "ping", ConfigEpoch: testKey.ConfigEpoch, BudgetMS: 5000}
 }
@@ -49,7 +51,7 @@ func openTest(t *testing.T, s *server, req Start) (Call, net.Conn, error) {
 			t.Error("server did not stop")
 		}
 	})
-	c, err := (Local{}).openConnected(ctx, req, a, testScope, testSecret)
+	c, err := (Local{}).openConnected(ctx, req, a, testScope, fixtureSecret)
 	return c, a, err
 }
 
@@ -207,7 +209,7 @@ func TestNoReplayEvenBeforeAccepted(t *testing.T) {
 					_ = writeJSON(b, control{Kind: "accepted", ID: "different"})
 				}
 			}()
-			call, err := l.openConnected(t.Context(), ping(), a, testScope, testSecret)
+			call, err := l.openConnected(t.Context(), ping(), a, testScope, fixtureSecret)
 			if err == nil {
 				_, err = call.Recv()
 			}
@@ -245,7 +247,7 @@ func TestAuthenticatedVersionOrEnvironmentMismatchFallsBack(t *testing.T) {
 			_ = writeJSON(b, reply)
 		}()
 		f := &fallbackCounter{}
-		if _, err := (Local{Fallback: f}).openConnected(t.Context(), ping(), a, testScope, testSecret); err != io.EOF || f.count != 1 {
+		if _, err := (Local{Fallback: f}).openConnected(t.Context(), ping(), a, testScope, fixtureSecret); err != io.EOF || f.count != 1 {
 			t.Fatalf("%s fallback: %v", test, err)
 		}
 	}
@@ -333,5 +335,48 @@ func TestPoolEpochAndExplicitRevocation(t *testing.T) {
 	p.refresh(key)
 	if _, err := p.acquire(t.Context(), key); !errors.Is(err, ErrStale) {
 		t.Fatal("closed pool resurrected")
+	}
+}
+
+func TestInvalidateRevokesActiveHandler(t *testing.T) {
+	active := make(chan context.Context, 1)
+	s := testServer(t, func(ctx context.Context, _ *client.SessionPool, _ Start, _ <-chan []byte, _ func(Event) error) (json.RawMessage, error) {
+		active <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	c, _, err := openTest(t, s, ping())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseCtx := <-active
+	r := ping()
+	r.Op = "invalidate"
+	invalidate, _, err := openTest(t, s, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, err := invalidate.Recv(); err != nil || e.Kind != "result" {
+		t.Fatal("no invalidation result")
+	}
+	if leaseCtx.Err() == nil {
+		t.Fatal("active lease survived acknowledged revocation")
+	}
+	if _, err := c.Recv(); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatal(err)
+	}
+}
+
+func TestTerminalFailureIsExplicit(t *testing.T) {
+	s := testServer(t, func(context.Context, *client.SessionPool, Start, <-chan []byte, func(Event) error) (json.RawMessage, error) {
+		return nil, errors.New("private diagnostic")
+	})
+	c, _, err := openTest(t, s, ping())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := c.Recv()
+	if err != nil || e.Kind != "error" || string(e.Data) != "clientd_call_failed" {
+		t.Fatalf("terminal event: %+v %v", e, err)
 	}
 }

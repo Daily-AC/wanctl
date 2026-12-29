@@ -20,12 +20,23 @@ func Ordinary() bool {
 
 func TokenIdentity(t windows.Token) (Identity, error) {
 	var zero Identity
-	var elevated, session, n uint32
+	var elevated, session, uiAccess, n uint32
 	query := func(class uint32, value *uint32) bool {
 		return windows.GetTokenInformation(t, class, (*byte)(unsafe.Pointer(value)), 4, &n) == nil && n == 4
 	}
 	if !query(windows.TokenElevation, &elevated) || elevated != 0 ||
-		!query(windows.TokenSessionId, &session) || session == 0 || session == ^uint32(0) {
+		!query(windows.TokenSessionId, &session) || session == 0 || session == ^uint32(0) ||
+		!query(windows.TokenUIAccess, &uiAccess) || uiAccess != 0 {
+		return zero, ErrUnsafe
+	}
+	// Reject high-integrity and unknown tokens even if UAC is disabled.
+	var integrity struct {
+		level windows.Tokenmandatorylabel
+		sid   [256]byte
+	}
+	if windows.GetTokenInformation(t, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&integrity)), uint32(unsafe.Sizeof(integrity)), &n) != nil ||
+		n < uint32(unsafe.Sizeof(integrity.level)) || integrity.level.Label.Sid == nil ||
+		!integrity.level.Label.Sid.IsWellKnown(windows.WinMediumLabelSid) {
 		return zero, ErrUnsafe
 	}
 	u, err := t.GetTokenUser()
@@ -43,6 +54,9 @@ func TokenIdentity(t windows.Token) (Identity, error) {
 	}
 	id := Identity{SID: sid.String(), Session: session}
 	for _, g := range groups.AllGroups() {
+		if g.Sid == nil || g.Sid.IsWellKnown(windows.WinServiceSid) {
+			return zero, ErrUnsafe
+		}
 		if g.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
 			id.Logon = g.Sid.String()
 		}
@@ -100,4 +114,10 @@ func Private(path string, info os.FileInfo, _ os.FileMode) bool {
 	var ace *windows.ACCESS_ALLOWED_ACE
 	return windows.GetAce(dacl, 0, &ace) == nil && ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE &&
 		(*windows.SID)(unsafe.Pointer(&ace.SidStart)).String() == id.SID
+}
+
+func privateHandle(f *os.File) bool {
+	var info windows.ByHandleFileInformation
+	return windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info) == nil &&
+		info.NumberOfLinks == 1 && info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0
 }

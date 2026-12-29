@@ -53,6 +53,7 @@ func TestCLIWarmStatusAndLogout(t *testing.T) {
 	}
 	var dials, statuses atomic.Int32
 	disconnected := make(chan struct{}, 3)
+	active := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/resolve":
@@ -84,7 +85,12 @@ func TestCLIWarmStatusAndLogout(t *testing.T) {
 				if err != nil || msg.Kind != protocol.KindStatus {
 					return
 				}
-				statuses.Add(1)
+				if statuses.Add(1) == 3 {
+					close(active)
+					// Hold the RPC open until the CLI logs out.
+					_, _ = protocol.ReadMessage(conn)
+					return
+				}
 				if protocol.WriteMessage(conn, protocol.Message{Kind: protocol.KindStatus, ConsoleMode: "normal", Version: "fixture-v1"}) != nil {
 					return
 				}
@@ -152,6 +158,32 @@ func TestCLIWarmStatusAndLogout(t *testing.T) {
 	case <-disconnected:
 	case <-time.After(4 * time.Second):
 		t.Fatal("logout left TLS session open")
+	}
+	if err := config.SaveToken("fixture"); err != nil {
+		t.Fatal(err)
+	}
+	pending := exec.CommandContext(ctx, bin, "status", "--target", target)
+	var msg bytes.Buffer
+	pending.Stderr = &msg
+	if err := pending.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-active:
+	case <-ctx.Done():
+		t.Fatal("third status did not start")
+	}
+	run("logout")
+	if err := pending.Wait(); err == nil || !strings.Contains(msg.String(), ErrOutcomeUnknown.Error()) {
+		t.Fatalf("interrupted CLI outcome: %v %s", err, msg.String())
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("live TLS connection survived CLI logout")
+	}
+	if statuses.Load() != 3 || dials.Load() != 2 {
+		t.Fatal("interrupted call replayed")
 	}
 	_, err = (Local{}).Open(ctx, Start{Op: "ping", ConfigEpoch: 1})
 	if !errors.Is(err, ErrStale) {

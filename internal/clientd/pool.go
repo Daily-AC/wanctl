@@ -105,8 +105,8 @@ func (p *Pools) retire(old *generation) {
 		}
 	}
 	p.mu.Unlock()
-	// SessionPool.Close drains idle connections and rejects late returns;
-	// active connections are interrupted via the cancelled lease contexts.
+	// SessionPool.Close drains idle connections and rejects late returns.
+	// Active connections are interrupted via the cancelled lease contexts.
 	if old != nil {
 		old.pool.Close()
 	}
@@ -114,6 +114,7 @@ func (p *Pools) retire(old *generation) {
 
 var envKeys = []string{
 	"WANCTL_RELAY", "WANCTL_RELAY_NODE", "WANCTL_TRANSPORT", "WANCTL_LABEL", "WANCTL_LAN_DIRECT",
+	"WANCTL_HTTP3", "WANCTL_TELEMETRY", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUEST_METHOD",
 	"WANCTL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 }
 

@@ -25,7 +25,7 @@ type server struct {
 }
 
 func (s *server) refresh() (PoolKey, error) {
-	// Order concurrent observations: a slow, older snapshot must not win.
+	// Serialize observations so an older snapshot cannot overwrite a newer one.
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	key, err := s.snapshot()
@@ -150,6 +150,15 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		reject(ErrStale.Error())
 		return
 	}
+	if req.Op == "invalidate" {
+		// A local logout/pin-change notification must revoke the old pool
+		// even if the notifier disconnects before reading its acknowledgement.
+		s.pools.Invalidate()
+		if writeJSON(c, control{Kind: "accepted", ID: req.ID}) == nil {
+			_ = writeJSON(c, control{Kind: "result", ID: req.ID, Result: json.RawMessage(`{}`)})
+		}
+		return
+	}
 	l, err := s.pools.acquire(ctx, key)
 	if err != nil {
 		reject(ErrStale.Error())
@@ -157,7 +166,13 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 	}
 	defer l.release()
 	deadline, _ := ctx.Deadline()
-	if c.SetDeadline(deadline) != nil || writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil {
+	if c.SetDeadline(deadline) != nil {
+		return
+	}
+	// A revoked lease must also interrupt a blocked acknowledgement.
+	stopWrite := context.AfterFunc(l.ctx, func() { c.SetWriteDeadline(time.Now()) })
+	if writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil || l.ctx.Err() != nil {
+		stopWrite()
 		return
 	}
 	in := make(chan []byte, 1)
@@ -167,8 +182,6 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		defer cancel()
 		readInput(l.ctx, c, req.ID, in)
 	}()
-	// A revoked lease must also unblock an output writer stalled on a peer.
-	stopWrite := context.AfterFunc(l.ctx, func() { c.SetWriteDeadline(time.Now()) })
 	result, err := s.handle(l.ctx, l.pool, req, in, func(e Event) error {
 		if err := l.ctx.Err(); err != nil {
 			return err

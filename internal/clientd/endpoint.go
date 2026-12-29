@@ -69,7 +69,7 @@ func currentEndpoint() (endpoint, error) {
 }
 
 // The lifetime lock is independent of the short-lived launcher lock. Never
-// unlink a lock file: another process may already hold its inode.
+// unlink a lock file because another process may already hold its inode.
 func lock(root *os.Root, name string) (*os.File, error) {
 	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {
@@ -123,13 +123,13 @@ func newSecret(root *os.Root) ([]byte, error) {
 	return secret, nil
 }
 
-func (ep endpoint) connect(ctx context.Context, auto bool) (connection, []byte, error) {
+func (ep endpoint) connect(ctx context.Context, auto bool) (connection, error) {
 	root, err := localuser.PrivateDir(ep.dir, auto)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer root.Close()
 	c, err := ep.dial(ctx)
@@ -137,17 +137,18 @@ func (ep endpoint) connect(ctx context.Context, auto bool) (connection, []byte, 
 		c, err = ep.start(ctx, root)
 	}
 	if errors.Is(err, errAbsent) {
-		return nil, nil, ErrUnavailable
+		return nil, ErrUnavailable
 	}
+	return c, err
+}
+
+func (ep endpoint) secret() ([]byte, error) {
+	root, err := localuser.PrivateDir(ep.dir, false)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	secret, err := readSecret(root)
-	if err != nil {
-		c.Close()
-		return nil, nil, ErrAuth
-	}
-	return c, secret, nil
+	defer root.Close()
+	return readSecret(root)
 }
 
 func (ep endpoint) start(ctx context.Context, root *os.Root) (connection, error) {
@@ -180,6 +181,16 @@ func (ep endpoint) start(ctx context.Context, root *os.Root) (connection, error)
 				if _, err := readSecret(root); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return nil, ErrAuth
 				}
+				// Validate the lifetime lock too. A daemon between locking
+				// and binding is already starting and should be awaited.
+				lifetime, err := lock(root, "daemon.lock")
+				if errors.Is(err, ErrAlreadyRunning) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				lifetime.Close()
 				if err := ep.launch(); err != nil {
 					return nil, err
 				}

@@ -70,3 +70,14 @@ func clientdResult(ctx context.Context, s clientd.Start, out any) error {
 		return clientd.ErrProtocol
 	}
 }
+
+// Best-effort wakeup after a local trust change. Never launch a daemon just
+// to invalidate one. The daemon also checks before each call and on a timer.
+func invalidateClientd() {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	call, err := (clientd.Local{}).Open(ctx, clientd.Start{Op: "invalidate"})
+	if err == nil {
+		_, _ = call.Recv()
+	}
+}

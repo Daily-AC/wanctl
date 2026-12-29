@@ -43,7 +43,7 @@ func (s Start) valid() bool {
 		return false
 	}
 	switch s.Op {
-	case "ping":
+	case "ping", "invalidate":
 		return s.Target == ""
 	case "status":
 		return s.Target != "" && len(s.Target) <= 512 && strings.TrimSpace(s.Target) == s.Target && strings.IndexFunc(s.Target, unicode.IsControl) < 0
@@ -116,14 +116,19 @@ func (h hello) valid(kind, scope string) bool {
 	return h.Kind == kind && h.Scope == scope && h.Version != 0 && len(h.Nonce) == 32 && len(h.Env) == 32
 }
 
-func clientHello(c connection, scope string, secret []byte) error {
+func clientHello(c connection, scope string, loadSecret func() ([]byte, error)) error {
 	req := challenge("hello", scope)
 	if err := writeJSON(c, req); err != nil {
 		return ErrUnavailable
 	}
 	var reply hello
-	if readJSON(c, &reply) != nil || !reply.valid("challenge", scope) ||
-		!hmac.Equal(reply.MAC, proof(secret, "server", req, reply)) {
+	if readJSON(c, &reply) != nil || !reply.valid("challenge", scope) {
+		return ErrAuth
+	}
+	// The listener may already exist while a concurrent launch atomically
+	// rotates its key. It cannot answer a challenge until publication.
+	secret, err := loadSecret()
+	if err != nil || len(secret) != 32 || !hmac.Equal(reply.MAC, proof(secret, "server", req, reply)) {
 		return ErrAuth
 	}
 	if reply.Version != version || !hmac.Equal(req.Env, reply.Env) {
