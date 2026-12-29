@@ -102,6 +102,13 @@ try{
    }
    const metrics=await cdp.eval(`const shown=e=>e.getBoundingClientRect().height>0&&getComputedStyle(e).display!=='none';const buttons=['#dUpgrade','#dOpenCUInstall'].map(s=>document.querySelector(s));return {width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:buttons.map(e=>({shown:shown(e),disabled:e.disabled,w:e.getBoundingClientRect().width,h:e.getBoundingClientRect().height})),progress:document.querySelector('#dInstallProgress').textContent,clipped:[...document.querySelectorAll('.device-versions dd,.install-status')].filter(shown).some(e=>e.scrollWidth>e.clientWidth+1)};`);
    assert.equal(metrics.width,width);assert.ok(metrics.scroll<=width,JSON.stringify(metrics));assert.equal(metrics.clipped,false);
+   const wrapped = await cdp.eval(`
+     await document.fonts.ready;
+     return [...document.querySelectorAll('.device-versions dt')].filter(e=>
+       e.clientWidth && (e.scrollWidth>e.clientWidth+1 || e.clientHeight>parseFloat(getComputedStyle(e).lineHeight)+1)
+     ).map(e=>e.textContent);
+   `);
+   assert.deepEqual(wrapped,[], 'package names must fit on one line');
    assert.equal(metrics.buttons[0].shown,!shared);
    // An OpenCU version alone cannot distinguish Android from Windows.
    assert.equal(metrics.buttons[1].shown,!shared && name!=='offline' && name!=='android');
