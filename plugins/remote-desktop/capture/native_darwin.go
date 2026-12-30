@@ -37,6 +37,8 @@ func NewVideoToolbox(width, height int) (*VideoToolbox, error) {
 	}
 	return &VideoToolbox{enc, width * height * 4}, nil
 }
+func (v *VideoToolbox) Hardware() bool { return v.enc != nil && bool(C.encoder_hardware(v.enc)) }
+
 func (v *VideoToolbox) Close() {
 	if v.enc != nil {
 		C.encoder_close(v.enc)

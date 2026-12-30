@@ -10,6 +10,7 @@ window.__TAURI__ = {
         return { gallery_available: gallery === "empty", devices: [], pending_approvals: null, active_tunnels: null }
       }
       if (name === "desktop_open") {
+        if (stage === "cooldown" && args.intent === "display_human") throw "physical_cooldown"
         if (!args.handle || "target" in args) throw Error("expected a rendered handle")
         if (stage === "stale") args = { ...args, handle: "superseded" }
       }
@@ -85,7 +86,16 @@ if (stage) {
         sendKey()
       }
       $("take").click()
+      if (stage === "cooldown") {
+        await ready(() => !$("resume").hidden, true)
+        return
+      }
       await ready(() => !$("give").hidden)
+      if (stage === "physical") {
+        $("video").dispatchEvent(new KeyboardEvent("keydown", { code: "KeyB", bubbles: true }))
+        await ready(() => !$("resume").hidden, true)
+        return
+      }
       if (stage === "human") return
       const epoch = report.epoch
       if (stage === "verify") {
@@ -98,7 +108,16 @@ if (stage) {
       await ready(() => report.epoch > epoch)
       sendKey()
       $("take").click()
+      if (stage === "cooldown") {
+        await ready(() => !$("resume").hidden, true)
+        return
+      }
       await ready(() => !$("give").hidden)
+      if (stage === "physical") {
+        $("video").dispatchEvent(new KeyboardEvent("keydown", { code: "KeyB", bubbles: true }))
+        await ready(() => !$("resume").hidden, true)
+        return
+      }
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }))
       await ready(() => report.closed === 4 && !$("resume").hidden && !$("video").srcObject, true)
       sendKey()

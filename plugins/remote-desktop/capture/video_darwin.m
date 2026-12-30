@@ -22,6 +22,15 @@ static void encoded(void *ctx, void *ref, OSStatus status, VTEncodeInfoFlags fla
         e->sample = (CMSampleBufferRef)CFRetain(sample);
 }
 
+bool encoder_hardware(Encoder *e) {
+    CFTypeRef used = NULL;
+    OSStatus status = VTSessionCopyProperty(e->vt,
+        kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &used);
+    bool hardware = !status && used == kCFBooleanTrue;
+    if (used) CFRelease(used);
+    return hardware;
+}
+
 void encoder_close(Encoder *e) {
     if (e->vt) {
         VTCompressionSessionInvalidate(e->vt);

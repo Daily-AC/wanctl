@@ -18,7 +18,10 @@ process.on("exit", () => {
   for (const peer of peers.values()) peer.kill()
   rmSync(temp, { recursive: true, force: true })
 })
-execFileSync("go", ["build", "-trimpath", "-o", bin, "."], { cwd: fileURLToPath(plugin) })
+// The offscreen binary has no native backend. A browser cannot choose
+// build tags, monitor status or the production display adapter.
+const offscreen = process.argv.includes("--offscreen")
+execFileSync("go", ["build", ...(offscreen ? ["-tags=desktop_offscreen"] : []), "-trimpath", "-o", bin, "."], { cwd: fileURLToPath(plugin) })
 
 function frame(type, bytes) {
   const header = Buffer.alloc(5)
@@ -50,7 +53,7 @@ const devices = [
   { id: "demo/bench", name: "实验台", platform: "Windows", online: true, view: true, control: false },
   { id: "demo/desk", name: "书房", platform: "", online: false, view: false, control: false },
   { id: "demo/lab", name: "测试机", platform: "Linux", online: true, view: true, control: true },
-].map(d => ({ ...d, synthetic: true, handle: randomBytes(16).toString("hex") }))
+].map(d => ({ ...d, synthetic: true, display: offscreen && d.id === "demo/studio", handle: randomBytes(16).toString("hex") }))
 
 class Peer {
   child = spawn(bin, [], { cwd: temp, env: {}, stdio: ["pipe", "pipe", "ignore"] })
@@ -74,13 +77,15 @@ class Peer {
     if (value?.type !== 1 || JSON.parse(value.data).op !== op) throw Error()
   }
 
-  async start(intent) {
-    this.child.stdin.write(json({ op: "ext_hello", sid: 0, versions: [1], id: desktop, version: "1.0.0", host_api: 1 }))
-    await this.expect("ext_ok")
+  async start(intent, display) {
     const view = intent === "view"
+    const source = display ? "display" : "synthetic"
+    const capabilities = display ? { display: view ? "view" : "control" } : {}
+    this.child.stdin.write(json({ op: "ext_hello", sid: 0, versions: [1], ...capabilities, id: desktop, version: "1.0.0", host_api: 1 }))
+    await this.expect("ext_ok")
     this.child.stdin.write(json({
       op: "open", v: 1, sid: 1, request_id: this.id, plugin: desktop,
-      method: view ? "view" : "control", resource: view ? "synthetic" : "synthetic/" + intent + "/" + (nextEpoch += 2),
+      method: view ? "view" : "control", resource: view ? source : source + "/" + intent + "/" + (nextEpoch += 2),
       deadline_ms: 55000, credit: windowSize,
     }))
     await this.expect("accepted")
@@ -135,11 +140,14 @@ async function invoke({ name, args }) {
   if (name === "desktop_open") {
     const d = devices.find(v => v.handle === args.handle)
     if (!d) throw "stale"
+    const display = args.intent.startsWith("display_")
+    if (display && !d.display) throw "stale"
+    if (display) args.intent = args.intent.slice(8)
     if (peers.size >= 8 || !d?.online || !d.view || !["view", "human", "ai"].includes(args.intent) ||
         args.intent !== "view" && !d.control) throw Error()
     if (args.intent !== "view" && [...peers.values()].some(p => p.target === d.id && p.intent !== "view")) throw Error()
     const p = new Peer(d.id, args.intent)
-    try { return await p.start(args.intent) } catch { p.kill(); throw Error() }
+    try { return await p.start(args.intent, display) } catch { p.kill(); throw Error() }
   }
   const peer = peers.get(args?.session || args?.signal?.session)
   if (!peer) throw Error()
