@@ -96,7 +96,11 @@ pub struct Binding {
 // target and the generation (including the sorted pin set) are inseparable.
 #[derive(Clone, Serialize)]
 pub struct Target {
-    handle: String,
+    // The legacy field remains synthetic-only even on dual-source devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_handle: Option<String>,
     #[serde(flatten)]
     device: Device,
     #[serde(skip)]
@@ -125,7 +129,8 @@ impl Presented {
             devices.push(match entry {
                 Some(e) => e.clone(),
                 None => Target {
-                    handle: request_id()?,
+                    handle: device.synthetic.then(request_id).transpose()?,
+                    display_handle: device.display.then(request_id).transpose()?,
                     device,
                     binding: gallery.binding.clone(),
                 },
@@ -144,7 +149,9 @@ impl Presented {
         let index = self
             .devices
             .iter()
-            .position(|e| e.handle == handle)
+            .position(|e| {
+                e.handle.as_deref() == Some(handle) || e.display_handle.as_deref() == Some(handle)
+            })
             .ok_or(Error::Stale)?;
         let target = &self.devices[index];
         if target.binding != live.binding || !live.devices.contains(&target.device) {
@@ -155,10 +162,12 @@ impl Presented {
         }
         let d = &target.device;
         let source = match intent {
-            Intent::DisplayView | Intent::DisplayHuman | Intent::DisplayAi => d.display,
-            _ => d.synthetic,
+            Intent::DisplayView | Intent::DisplayHuman | Intent::DisplayAi => {
+                target.display_handle.as_deref()
+            }
+            Intent::View | Intent::Human | Intent::Ai => target.handle.as_deref(),
         };
-        if !source
+        if source != Some(handle)
             || !d.online
             || !d.view
             || !matches!(intent, Intent::View | Intent::DisplayView) && !d.control

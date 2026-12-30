@@ -53,7 +53,11 @@ const devices = [
   { id: "demo/bench", name: "实验台", platform: "Windows", online: true, view: true, control: false },
   { id: "demo/desk", name: "书房", platform: "", online: false, view: false, control: false },
   { id: "demo/lab", name: "测试机", platform: "Linux", online: true, view: true, control: true },
-].map(d => ({ ...d, synthetic: true, display: offscreen && d.id === "demo/studio", handle: randomBytes(16).toString("hex") }))
+].map(d => {
+  const display = offscreen && d.id === "demo/studio"
+  return { ...d, synthetic: true, display, handle: randomBytes(16).toString("hex"),
+    display_handle: display ? randomBytes(16).toString("hex") : undefined }
+})
 
 class Peer {
   child = spawn(bin, [], { cwd: temp, env: {}, stdio: ["pipe", "pipe", "ignore"] })
@@ -138,10 +142,9 @@ class Peer {
 async function invoke({ name, args }) {
   if (name === "gallery") return { gallery_available: true, devices, pending_approvals: 2, active_tunnels: 1 }
   if (name === "desktop_open") {
-    const d = devices.find(v => v.handle === args.handle)
-    if (!d) throw "stale"
     const display = args.intent.startsWith("display_")
-    if (display && !d.display) throw "stale"
+    const d = devices.find(v => (display ? v.display_handle : v.handle) === args.handle)
+    if (!args.handle || !d || (display && !d.display)) throw "stale"
     if (display) args.intent = args.intent.slice(8)
     if (peers.size >= 8 || !d?.online || !d.view || !["view", "human", "ai"].includes(args.intent) ||
         args.intent !== "view" && !d.control) throw Error()

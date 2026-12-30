@@ -240,7 +240,7 @@ async function connect(intent) {
 
 export function openViewer(d, live = false) {
   if (live ? !d.display : !d.synthetic) return
-  device = { ...d, live }
+  device = { control: d.control, live, handle: live ? d.display_handle : d.handle }
   refreshRequired = false
   $("viewerName").textContent = d.name
   $("source").textContent = live ? "实时桌面" : "本机合成画面"

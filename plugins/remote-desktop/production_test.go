@@ -83,6 +83,7 @@ func (s *rustShell) gallery(t *testing.T) string {
 	t.Helper()
 	var result struct {
 		Devices []struct {
+			DisplayHandle                             string `json:"display_handle"`
 			ID, Handle, Name, Platform                string
 			Online, View, Control, Synthetic, Display bool
 		}
@@ -94,6 +95,12 @@ func (s *rustShell) gallery(t *testing.T) string {
 	d := result.Devices[0]
 	if d.Display != s.display || d.Name != "studio" || !strings.HasPrefix(d.ID, "lab/") || d.Platform == "" || !d.Online || !d.View || !d.Control || !d.Synthetic || !noncePattern.MatchString(d.Handle) {
 		t.Fatal("invalid gallery metadata")
+	}
+	if s.display {
+		if !noncePattern.MatchString(d.DisplayHandle) || d.DisplayHandle == d.Handle {
+			t.Fatal("non-distinct source handles")
+		}
+		return d.DisplayHandle
 	}
 	return d.Handle
 }
