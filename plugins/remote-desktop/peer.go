@@ -14,6 +14,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"wanctl/plugins/remote-desktop/capture"
 )
@@ -85,7 +86,9 @@ type session struct {
 // An input-only offer or an inactive video section cannot provide the
 // required post-grant observation. Limit a session to one receive-only
 // video stream and the negotiated SCTP transport.
-func viewerOffer(offer webrtc.SessionDescription) bool {
+const h264FMTP = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+
+func viewerOffer(offer webrtc.SessionDescription, h264 bool) bool {
 	description, err := offer.Unmarshal()
 	if err != nil || len(description.MediaDescriptions) != 2 {
 		return false
@@ -97,8 +100,28 @@ func viewerOffer(offer webrtc.SessionDescription) bool {
 			if _, recv := m.Attribute("recvonly"); !recv || m.MediaName.Port.Value == 0 {
 				return false
 			}
-			for _, a := range m.Attributes {
-				if a.Key == "rtpmap" && strings.HasSuffix(strings.ToUpper(a.Value), " VP8/90000") {
+			for _, pt := range m.MediaName.Formats {
+				var codec, profile, packet bool
+				for _, a := range m.Attributes {
+					value, ok := strings.CutPrefix(strings.ToLower(a.Value), pt+" ")
+					if !ok {
+						continue
+					}
+					switch a.Key {
+					case "rtpmap":
+						codec = value == "vp8/90000" && !h264 || value == "h264/90000" && h264
+					case "fmtp":
+						for _, param := range strings.Split(value, ";") {
+							switch strings.TrimSpace(param) {
+							case "profile-level-id=42e01f":
+								profile = true
+							case "packetization-mode=1":
+								packet = true
+							}
+						}
+					}
+				}
+				if codec && (!h264 || profile && packet) {
 					video = true
 				}
 			}
@@ -171,7 +194,13 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	defer func() { cancel(); pc.Close(); workers.Wait() }()
 	defer s.control.Revoke(Disconnected)
 
-	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "desktop", "wanctl")
+	source, h264 := s.source.(capture.H264Source)
+	codec := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}
+	if h264 {
+		codec.MimeType = webrtc.MimeTypeH264
+		codec.SDPFmtpLine = h264FMTP
+	}
+	track, err := webrtc.NewTrackLocalStaticSample(codec, "desktop", "wanctl")
 	if err != nil {
 		return err
 	}
@@ -179,11 +208,26 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	if err != nil {
 		return err
 	}
+	if h264 {
+		codec.RTCPFeedback = []webrtc.RTCPFeedback{{Type: "nack", Parameter: "pli"}, {Type: "nack"}}
+		if err := pc.GetTransceivers()[0].SetCodecPreferences([]webrtc.RTPCodecParameters{{RTPCodecCapability: codec, PayloadType: 106}}); err != nil {
+			return err
+		}
+	}
 	// The sender's interceptor chain needs an active RTCP reader.
 	workers.Go(func() {
 		for {
-			if _, _, err := sender.ReadRTCP(); err != nil {
+			packets, _, err := sender.ReadRTCP()
+			if err != nil {
 				return
+			}
+			if h264 {
+				for _, p := range packets {
+					switch p.(type) {
+					case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+						source.RequestKeyFrame()
+					}
+				}
 			}
 		}
 	})
@@ -259,7 +303,7 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 		return errProtocol
 	}
 	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: first.SDP}
-	if !viewerOffer(offer) || pc.SetRemoteDescription(offer) != nil {
+	if !viewerOffer(offer, h264) || pc.SetRemoteDescription(offer) != nil {
 		return errProtocol
 	}
 	ans, err := pc.CreateAnswer(nil)

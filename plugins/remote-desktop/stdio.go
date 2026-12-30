@@ -245,15 +245,7 @@ func openSession(ctx context.Context, r openRequest) (*session, error) {
 	a := newControl(sink.quiesce)
 	s := &session{id: r.RequestID, control: a, api: loopbackAPI()}
 	if r.Resource == "display" {
-		if r.Method != "view" {
-			return nil, capture.ErrUnavailable
-		}
-		source, err := capture.Native()
-		if err != nil {
-			return nil, err
-		}
-		s.source = source
-		return s, nil
+		return nil, capture.ErrUnavailable
 	}
 	s.source = &capture.Synthetic{}
 	s.apply = sink.apply

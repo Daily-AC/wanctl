@@ -1,4 +1,4 @@
-// Package capture supplies encoded VP8 samples, paced by their source.
+// Package capture supplies encoded video samples, paced by their source.
 // A host must explicitly request the synthetic resource.
 package capture
 
