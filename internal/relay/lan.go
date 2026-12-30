@@ -263,16 +263,24 @@ func (r *Relay) handleLANTicket(w http.ResponseWriter, req *http.Request) {
 		r.lanRateNS = map[string][]time.Time{}
 	}
 	r.pruneLANStateLocked(now)
-	if last, hit := r.lanRateDevice[targetKey]; hit && now.Sub(last) < protocol.LANTicketDeviceCooldown {
+	// Report the actual remaining window, including when both limits apply.
+	var wait time.Duration
+	if last, hit := r.lanRateDevice[targetKey]; hit {
+		wait = protocol.LANTicketDeviceCooldown - now.Sub(last)
+	}
+	if times := r.lanRateNS[access.Namespace]; len(times) >= protocol.LANTicketNSMaxPerMin {
+		oldest := slices.MinFunc(times, time.Time.Compare)
+		nsWait := time.Minute - now.Sub(oldest)
 		r.lanMu.Unlock()
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "lan ticket rate limit exceeded", http.StatusTooManyRequests)
+		w.Header().Set(protocol.LANRateScopeHeader, "namespace")
+		w.Header().Set("Retry-After", retryAfter(max(wait, nsWait)))
+		http.Error(w, "lan ticket namespace rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
-	if len(r.lanRateNS[access.Namespace]) >= protocol.LANTicketNSMaxPerMin {
+	if wait > 0 {
 		r.lanMu.Unlock()
-		w.Header().Set("Retry-After", "10")
-		http.Error(w, "lan ticket namespace rate limit exceeded", http.StatusTooManyRequests)
+		w.Header().Set("Retry-After", retryAfter(wait))
+		http.Error(w, "lan ticket rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 	if len(r.lanTickets) >= maxPendingLANTickets {
@@ -324,15 +332,19 @@ func (r *Relay) handleLANTicket(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	readyWait, timeoutReason := protocol.LANRaceTimeout, "timeout_200ms"
+	if req.Header.Get(protocol.LANNegotiationHeader) == "1" {
+		readyWait, timeoutReason = protocol.LANNegotiationTimeout, "ready_timeout"
+	}
 	select {
 	case <-entry.readyCh:
-	case <-r.after(protocol.LANRaceTimeout):
+	case <-r.after(readyWait):
 		r.deleteLANTicket(reqID)
 		writeJSON(w, protocol.LANTicketResponse{
 			RequestID: reqID,
 			Target:    targetKey,
 			DeviceID:  auth.Device,
-			Reason:    "timeout_200ms",
+			Reason:    timeoutReason,
 		})
 		return
 	case <-req.Context().Done():

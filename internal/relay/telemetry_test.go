@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -385,6 +386,7 @@ func TestMetricsIngestAuthStrictValidationAndIdempotency(t *testing.T) {
 func TestMetricsIngestSatelliteAndNoDB(t *testing.T) {
 	base := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	sample := makeSampleTelemetryEvents(base)
+	sample[len(sample)-1].Routing.LANDetail = &metrics.LANDetail{TicketMS: 10, DirectMS: 5, DialAttempts: 1, AckOK: true}
 	rawSample, _ := json.Marshal(map[string]any{"device_id": "dev-sat", "events": sample})
 
 	// 1. DB-less without upstream returns 204 No Content.
@@ -402,6 +404,8 @@ func TestMetricsIngestSatelliteAndNoDB(t *testing.T) {
 	// 2. DB-less satellite forwards to upstream /admin/metrics/ingest with X-Admin-Secret.
 	upStore := newMemTelemetryStore("alice")
 	up := New(EnvTokenStore("tok-alice:alice"))
+	// Keep the fixed sample inside the upstream's seven-day retention window.
+	up.SetClock(httpstream.NewSimClock(base))
 	up.SetAdminSecret("shared-secret")
 	up.SetAdmin(&memTelemetryAdmin{memTelemetryStore: upStore})
 	defer up.Close()
@@ -421,6 +425,33 @@ func TestMetricsIngestSatelliteAndNoDB(t *testing.T) {
 	}
 	if len(upStore.events) != len(sample) {
 		t.Fatalf("upstream stored %d events, want %d", len(upStore.events), len(sample))
+	}
+
+	if got := upStore.events["alice/ev-route-1"].Routing; got == nil || got.LANDetail == nil || !got.LANDetail.AckOK {
+		t.Fatal("capable upstream lost extended routing data")
+	}
+
+	// A satellite that accepts details locally must strip them when forwarding
+	// to a strict legacy primary, including a primary that rejects HEAD.
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		raw, err := io.ReadAll(req.Body)
+		if err != nil || bytes.Contains(raw, []byte("lan_detail")) || !bytes.Contains(raw, []byte("ev-route-1")) {
+			t.Error("legacy upstream did not receive a compatible event")
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer legacy.Close()
+	sat.SetUpstreamRelay(legacy.URL, "shared-secret")
+	reqLegacy := httptest.NewRequest(http.MethodPost, "/metrics/ingest", bytes.NewReader(rawSample))
+	reqLegacy.Header.Set("Authorization", "Bearer tok-alice")
+	recLegacy := httptest.NewRecorder()
+	sat.Handler().ServeHTTP(recLegacy, reqLegacy)
+	if recLegacy.Code != http.StatusAccepted {
+		t.Fatalf("legacy upstream status=%d", recLegacy.Code)
 	}
 
 	// 3. DB-less satellite returns 204 if upstream returns 404 (older v0.31.0 upstream).
@@ -787,5 +818,60 @@ func TestDiagUpAndDownEndpoints(t *testing.T) {
 	b := getDown("?bytes=4096")
 	if !bytes.Equal(a, b) {
 		t.Fatalf("/diag/down bytes are not deterministic")
+	}
+}
+
+func TestSatelliteMixedReplicaLANTelemetry(t *testing.T) {
+	sample := makeSampleTelemetryEvents(time.Now())
+	sample[len(sample)-1].Routing.LANDetail = &metrics.LANDetail{TicketMS: 10, DirectMS: 5, DialAttempts: 1, AckOK: true}
+	var posts atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/admin/metrics/ingest" || req.Header.Get("X-Admin-Secret") != "fixture" {
+			t.Error("lost upstream request path or authentication")
+		}
+		if req.Method == http.MethodHead {
+			w.Header().Set("X-Wanctl-LAN-Metrics", "1")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		n := posts.Add(1)
+		var body struct {
+			Namespace string          `json:"namespace"`
+			DeviceID  string          `json:"device_id"`
+			Events    []metrics.Event `json:"events"`
+		}
+		if req.Method != http.MethodPost || json.NewDecoder(req.Body).Decode(&body) != nil || body.Namespace != "owner" || body.DeviceID != "box" || len(body.Events) != len(sample) {
+			t.Error("changed upstream envelope")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for i, ev := range body.Events {
+			if ev.ID != sample[i].ID {
+				t.Error("lost event ID on retry")
+			}
+		}
+		route := body.Events[len(sample)-1].Routing
+		if route == nil || (route.LANDetail != nil) != (n == 1) {
+			t.Error("wrong LAN payload for upstream version")
+		}
+		if n == 1 {
+			http.Error(w, `event[4]: json: unknown field "lan_detail"`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"accepted":5}`)
+	}))
+	defer up.Close()
+	r := New(EnvTokenStore("synthetic:owner"))
+	defer r.Close()
+	r.SetUpstreamRelay(up.URL, "fixture")
+	raw, _ := json.Marshal(map[string]any{"device_id": "box", "events": sample})
+	req := httptest.NewRequest(http.MethodPost, "/metrics/ingest", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer synthetic")
+	rec := httptest.NewRecorder()
+	r.Handler().ServeHTTP(rec, req)
+	if posts.Load() != 2 || rec.Code != http.StatusAccepted || rec.Body.String() != `{"accepted":5}` || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("upstream posts=%d status=%d", posts.Load(), rec.Code)
 	}
 }

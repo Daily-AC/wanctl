@@ -1170,7 +1170,23 @@ func (c *conn) isClosed() bool {
 	return c.closed
 }
 
+// CloseUnused releases a pre-dial that never carried any session data. Limit
+// the best-effort /h/close without shortening ordinary final writes.
+func CloseUnused(nc net.Conn) {
+	if c, ok := nc.(*conn); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = c.close(ctx)
+		return
+	}
+	_ = nc.Close()
+}
+
 func (c *conn) Close() error {
+	return c.close(context.Background())
+}
+
+func (c *conn) close(ctx context.Context) error {
 	c.writeM.Lock()
 	if c.closed {
 		c.writeM.Unlock()
@@ -1224,7 +1240,7 @@ func (c *conn) Close() error {
 	if len(tail) > 0 {
 		closeBody = bytes.NewReader(tail)
 	}
-	req, _ := http.NewRequest("POST", c.closeURLWithSeq(tailSeq), closeBody)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.closeURLWithSeq(tailSeq), closeBody)
 	if req != nil {
 		admission.SetBearer(req, c.token)
 		resp, err := c.hc.Do(req)

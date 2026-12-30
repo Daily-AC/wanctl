@@ -466,3 +466,95 @@ func TestRelayLANDeviceRemovePropagatesToSatellite(t *testing.T) {
 		t.Fatalf("unexpected satellite revoke msg: %+v", satRevoke)
 	}
 }
+
+func TestLANRetryAfterUsesRemainingQuotaWindow(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		name    string
+		last    time.Duration
+		quota   bool
+		seconds string
+		scope   string
+	}{
+		{"device", 3200 * time.Millisecond, false, "2", ""},
+		{"namespace", 6 * time.Second, true, "44", "namespace"},
+		{"both", 0, true, "44", "namespace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := New(EnvTokenStore("synthetic:owner"))
+			defer r.Close()
+			r.SetClock(httpstream.NewSimClock(now))
+			r.hagents["owner/box"] = &httpAgent{ns: "owner", device: "box", lastSeen: now, open: make(chan sessionauth.Open, 1)}
+			r.lanRateDevice = map[string]time.Time{"owner/box": now.Add(-tc.last)}
+			if tc.quota {
+				r.lanRateNS = map[string][]time.Time{"owner": {
+					now.Add(-time.Second), now.Add(-16*time.Second - 400*time.Millisecond), now, now, now,
+				}}
+			}
+			req := httptest.NewRequest(http.MethodPost, "/lan/ticket", strings.NewReader(`{"target":"owner/box"}`))
+			req.Header.Set("Authorization", "Bearer synthetic")
+			rec := httptest.NewRecorder()
+			r.handleLANTicket(rec, req)
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != tc.seconds || rec.Header().Get(protocol.LANRateScopeHeader) != tc.scope {
+				t.Fatalf("status=%d retry=%q scope=%q", rec.Code, rec.Header().Get("Retry-After"), rec.Header().Get(protocol.LANRateScopeHeader))
+			}
+			if len(r.lanTickets) != 0 || len(r.hagents["owner/box"].open) != 0 {
+				t.Fatal("rate-limited request opened a listener")
+			}
+		})
+	}
+}
+
+func TestLANReadyWaitIsNegotiated(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, reason string
+		wait                 time.Duration
+	}{
+		{"legacy", "", "timeout_200ms", 200 * time.Millisecond},
+		{"extended", "1", "ready_timeout", 500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := New(EnvTokenStore("synthetic:owner"))
+			defer r.Close()
+			clock := httpstream.NewSimClock(time.Unix(1700000000, 0))
+			r.SetClock(clock)
+			opens := make(chan sessionauth.Open, 1)
+			r.hagents["owner/box"] = &httpAgent{ns: "owner", device: "box", lastSeen: clock.Now(), open: opens}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/lan/ticket", strings.NewReader(`{"target":"owner/box"}`))
+			req.Header.Set("Authorization", "Bearer synthetic")
+			if tc.header != "" {
+				req.Header.Set(protocol.LANNegotiationHeader, tc.header)
+			}
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); r.handleLANTicket(rec, req) }()
+			deadline := time.Now().Add(2 * time.Second)
+			for clock.Waiters() == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if clock.Waiters() != 1 {
+				t.Fatal("relay did not park the ready timer")
+			}
+			open := <-opens
+			if open.Op != "lan_open" || open.ExpiresAt.Sub(clock.Now()) != 10*time.Second {
+				t.Fatal("unexpected open or altered ticket TTL")
+			}
+			clock.Advance(tc.wait - time.Millisecond)
+			if clock.Waiters() != 1 {
+				t.Fatal("ready timer fired early")
+			}
+			clock.Advance(time.Millisecond)
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("relay exceeded ready deadline")
+			}
+			var reply protocol.LANTicketResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || reply.Reason != tc.reason || reply.Ticket != "" || len(r.lanTickets) != 0 {
+				t.Fatalf("invalid timeout response or uncollected ticket (reason=%q)", reply.Reason)
+			}
+		})
+	}
+}

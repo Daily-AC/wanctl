@@ -60,6 +60,33 @@ const (
 	LANFallbackHandshakeErr   = "handshake_err"
 )
 
+// Additional LAN outcomes are carried only in the negotiated detail object.
+// The original lan_fallback_reason remains readable by strict older relays.
+const (
+	LANCooldown           = "cooldown"
+	LANCooldownIO         = "cooldown_io"
+	LANTicketUnauthorized = "ticket_401"
+	LANTicketForbidden    = "ticket_403"
+	LANTicketOffline      = "ticket_404"
+	LANTicketRateLimited  = "ticket_429"
+	LANTicketUnreachable  = "ticket_502"
+	LANTicketBusy         = "ticket_503"
+	LANTicketHTTP         = "ticket_http"
+	LANTicketIO           = "ticket_io"
+	LANTicketInvalid      = "ticket_invalid"
+	LANTicketTimeout      = "ticket_timeout"
+	LANReadyTimeout       = "ready_timeout"
+	LANOpenDenied         = "agent_open_denied"
+	LANEmptyOffer         = "empty_offer"
+	LANNoOverlap          = "no_overlap"
+	LANTCPRefused         = "tcp_refused"
+	LANBindFailed         = "bind_failed"
+	LANTCPError           = "tcp_error"
+	LANTicketWriteFailed  = "ticket_write_failed"
+	LANTicketAckLost      = "ticket_ack_lost"
+	LANCanceled           = "canceled"
+)
+
 // MaxBatchEvents bounds one /metrics/ingest upload batch.
 const MaxBatchEvents = 200
 
@@ -125,12 +152,43 @@ type LifecycleEvent struct {
 
 // RoutingEvent records relay node selection and on-demand LAN direct attempts.
 type RoutingEvent struct {
-	RelayID           string `json:"relay_id"`
-	ProbeRTTMS        int64  `json:"probe_rtt_ms"`
-	LANAttempted      bool   `json:"lan_attempted"`
-	LANOK             bool   `json:"lan_ok"`
-	LANFallbackReason string `json:"lan_fallback_reason,omitempty"`
-	LANProbeMS        int64  `json:"lan_probe_ms"`
+	RelayID           string     `json:"relay_id"`
+	ProbeRTTMS        int64      `json:"probe_rtt_ms"`
+	LANAttempted      bool       `json:"lan_attempted"`
+	LANOK             bool       `json:"lan_ok"`
+	LANFallbackReason string     `json:"lan_fallback_reason,omitempty"`
+	LANProbeMS        int64      `json:"lan_probe_ms"`
+	LANDetail         *LANDetail `json:"lan_detail,omitempty"`
+}
+
+// LANDetail separates ticket negotiation from the concurrent candidate race.
+// DialAttempts counts TCP starts. AckOK is independent of relay admission:
+// even an acknowledged LAN connection is discarded if relay admission fails.
+type LANDetail struct {
+	Failure      string `json:"failure,omitempty"`
+	TicketMS     int64  `json:"ticket_ms"`
+	DirectMS     int64  `json:"direct_ms"`
+	DialAttempts int    `json:"dial_attempts"`
+	TCPFailures  int    `json:"tcp_failures,omitempty"`
+	TLSFailures  int    `json:"tls_failures,omitempty"`
+	AckFailures  int    `json:"ack_failures,omitempty"`
+	AckOK        bool   `json:"ack_ok,omitempty"`
+	RelayFailed  bool   `json:"relay_failed,omitempty"`
+}
+
+// LegacyLANReason returns only truthful, original wire values. An omitted
+// reason is preferable to reporting a spurious rejection or timeout.
+func LegacyLANReason(reason string) string {
+	switch reason {
+	case LANOpenDenied:
+		return LANFallbackTicketRejected
+	case LANEmptyOffer, LANNoOverlap:
+		return LANFallbackNoCandidate
+	}
+	if validLANFallbackReason(reason) {
+		return reason
+	}
+	return ""
 }
 
 // NewID generates a fresh UUIDv4 identifier for an Event.

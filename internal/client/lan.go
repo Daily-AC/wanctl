@@ -1,22 +1,16 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
-	"strings"
-	"sync"
 	"time"
 
-	"wanctl/internal/admission"
 	"wanctl/internal/config"
+	"wanctl/internal/httpconn"
 	"wanctl/internal/metrics"
 	"wanctl/internal/protocol"
 	"wanctl/internal/transport"
@@ -92,307 +86,248 @@ func (c *Client) canTryLANDirect(canonical string) (pinned transport.Peer, subne
 	return pinned, subnets, "", true
 }
 
+var errLANRaceDeadline = errors.New("LAN race deadline")
+
 type lanAttemptResult struct {
+	conn      *tls.Conn
+	timing    dialTiming
+	reason    string
+	attempted bool
+	probeMS   int64
+	detail    metrics.LANDetail
+}
+
+type lanStage int
+
+const (
+	lanTCP lanStage = iota
+	lanTLS
+	lanAck
+)
+
+type lanCandidateResult struct {
 	conn   *tls.Conn
-	timing dialTiming
+	tlsMS  int64
+	stage  lanStage
 	reason string
+	index  int
 }
 
-func isLANDialTimeout(dialCtx context.Context, err error) bool {
-	return errors.Is(err, os.ErrDeadlineExceeded) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(dialCtx.Err(), context.DeadlineExceeded)
-}
-
-func mapRelayLANReason(reason string) string {
-	switch reason {
-	case metrics.LANFallbackDisabled:
-		return metrics.LANFallbackDisabled
-	case metrics.LANFallbackNoCandidate:
-		return metrics.LANFallbackNoCandidate
-	case metrics.LANFallbackTimeout200ms:
+func lanDialFailure(ctx context.Context, err error, fallback string) string {
+	if errors.Is(context.Cause(ctx), errLANRaceDeadline) || errors.Is(err, os.ErrDeadlineExceeded) {
 		return metrics.LANFallbackTimeout200ms
-	case metrics.LANFallbackNotOwnDevice:
-		return metrics.LANFallbackNotOwnDevice
-	case metrics.LANFallbackTicketRejected:
-		return metrics.LANFallbackTicketRejected
-	case metrics.LANFallbackHandshakeErr:
-		return metrics.LANFallbackHandshakeErr
-	default:
-		return metrics.LANFallbackTicketRejected
 	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return metrics.LANCanceled
+	}
+	return fallback
 }
 
-func (c *Client) tryLANDirect(ctx context.Context, dialURL, canonical string, pinned transport.Peer, subnets []netip.Prefix) lanAttemptResult {
-	start := time.Now()
-	base, err := config.RelayHTTPOrigin(dialURL)
+func (c *Client) dialLANCandidate(ctx context.Context, addr, canonical, ticket string, pinned transport.Peer) (out lanCandidateResult) {
+	raw, err := c.dialLAN(ctx, addr)
 	if err != nil {
-		return lanAttemptResult{reason: metrics.LANFallbackHandshakeErr}
-	}
-	reqBody, err := json.Marshal(protocol.LANTicketRequest{Target: canonical})
-	if err != nil {
-		return lanAttemptResult{reason: metrics.LANFallbackTicketRejected}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/lan/ticket", bytes.NewReader(reqBody))
-	if err != nil {
-		return lanAttemptResult{reason: metrics.LANFallbackTicketRejected}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	admission.SetBearer(req, c.token)
-	resp, err := c.httpc.Do(req)
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return lanAttemptResult{reason: metrics.LANFallbackTimeout200ms}
+		var sysErr *os.SyscallError
+		switch {
+		case errors.Is(err, transport.ErrLANBind), lanBindAddressError(err),
+			errors.As(err, &sysErr) && sysErr.Syscall == "bind":
+			out.reason = metrics.LANBindFailed
+		case lanRefused(err):
+			out.reason = metrics.LANTCPRefused
+		default:
+			out.reason = lanDialFailure(ctx, err, metrics.LANTCPError)
 		}
-		return lanAttemptResult{reason: metrics.LANFallbackTicketRejected}
+		return out
 	}
-	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden {
-		lower := strings.ToLower(string(rawBody))
-		if strings.Contains(lower, "own device") || strings.Contains(lower, "non-delegated") {
-			return lanAttemptResult{reason: metrics.LANFallbackNotOwnDevice}
+	// Closing the raw socket also interrupts an in-flight TLS write or ACK
+	// read without waiting for a TLS close notification on a stalled peer.
+	stopClose := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer func() {
+		if out.conn == nil {
+			stopClose()
+			_ = raw.Close()
 		}
-		return lanAttemptResult{reason: metrics.LANFallbackTicketRejected}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return lanAttemptResult{reason: metrics.LANFallbackTicketRejected}
-	}
-
-	var ticketResp protocol.LANTicketResponse
-	if err := json.Unmarshal(rawBody, &ticketResp); err != nil {
-		return lanAttemptResult{reason: metrics.LANFallbackTicketRejected}
-	}
-	if ticketResp.Reason != "" {
-		return lanAttemptResult{reason: mapRelayLANReason(ticketResp.Reason)}
-	}
-	if ticketResp.Ticket == "" || len(ticketResp.Addrs) == 0 {
-		return lanAttemptResult{reason: metrics.LANFallbackNoCandidate}
-	}
-	candidates := transport.FilterSameSubnetCandidates(ticketResp.Addrs, subnets)
-	if len(candidates) == 0 {
-		return lanAttemptResult{reason: metrics.LANFallbackNoCandidate}
-	}
-
-	dialCtx, dialCancel := context.WithCancel(ctx)
-	defer dialCancel()
-
-	type candOutcome struct {
-		conn   *tls.Conn
-		tlsMS  int64
-		reason string
-	}
-	ch := make(chan candOutcome, len(candidates))
-	var wg sync.WaitGroup
-	for _, addr := range candidates {
-		wg.Add(1)
-		go func(a string) {
-			defer wg.Done()
-			raw, err := c.dialLAN(dialCtx, a)
-			if err != nil {
-				ch <- candOutcome{reason: metrics.LANFallbackTimeout200ms}
-				return
-			}
-			tlsStart := time.Now()
-			dr, err := transport.ClientHandshake(dialCtx, raw, canonical, c.id, c.known)
-			tlsMS := time.Since(tlsStart).Milliseconds()
-			if err != nil {
-				_ = raw.Close()
-				why := metrics.LANFallbackHandshakeErr
-				if isLANDialTimeout(dialCtx, err) {
-					why = metrics.LANFallbackTimeout200ms
-				}
-				ch <- candOutcome{reason: why}
-				return
-			}
-			if dr.FirstSeen || dr.PeerFP != pinned.Fingerprint {
-				_ = dr.Conn.Close()
-				ch <- candOutcome{reason: metrics.LANFallbackHandshakeErr}
-				return
-			}
-			stopClose := context.AfterFunc(dialCtx, func() { _ = dr.Conn.Close() })
-			if dl, ok := dialCtx.Deadline(); ok {
-				_ = dr.Conn.SetDeadline(dl)
-			} else {
-				_ = dr.Conn.SetDeadline(time.Now().Add(protocol.LANRaceTimeout))
-			}
-			if err := protocol.WriteMessage(dr.Conn, protocol.Message{
-				Kind:      protocol.KindLANTicket,
-				LANTicket: ticketResp.Ticket,
-			}); err != nil {
-				stopClose()
-				_ = dr.Conn.Close()
-				why := metrics.LANFallbackTicketRejected
-				if isLANDialTimeout(dialCtx, err) {
-					why = metrics.LANFallbackTimeout200ms
-				}
-				ch <- candOutcome{reason: why}
-				return
-			}
-			reply, err := protocol.ReadMessage(dr.Conn)
-			if err != nil || reply.Kind != protocol.KindOK {
-				stopClose()
-				_ = dr.Conn.Close()
-				why := metrics.LANFallbackTicketRejected
-				if err != nil && isLANDialTimeout(dialCtx, err) {
-					why = metrics.LANFallbackTimeout200ms
-				}
-				ch <- candOutcome{reason: why}
-				return
-			}
-			if !stopClose() {
-				_ = dr.Conn.Close()
-				ch <- candOutcome{reason: metrics.LANFallbackTimeout200ms}
-				return
-			}
-			_ = dr.Conn.SetDeadline(time.Time{})
-			ch <- candOutcome{conn: dr.Conn, tlsMS: tlsMS}
-		}(addr)
-	}
-	go func() {
-		wg.Wait()
-		close(ch)
 	}()
+	out.stage = lanTLS
+	start := time.Now()
+	dr, err := transport.ClientHandshake(ctx, raw, canonical, c.id, c.known)
+	out.tlsMS = time.Since(start).Milliseconds()
+	if err != nil {
+		out.reason = lanDialFailure(ctx, err, metrics.LANFallbackHandshakeErr)
+		return out
+	}
+	if dr.FirstSeen || dr.PeerFP != pinned.Fingerprint {
+		out.reason = metrics.LANFallbackHandshakeErr
+		return out
+	}
+	out.stage = lanAck
+	if err := protocol.WriteMessage(dr.Conn, protocol.Message{Kind: protocol.KindLANTicket, LANTicket: ticket}); err != nil {
+		out.reason = lanDialFailure(ctx, err, metrics.LANTicketWriteFailed)
+		return out
+	}
+	reply, err := protocol.ReadMessage(dr.Conn)
+	if err != nil || reply.Kind != protocol.KindOK {
+		out.reason = lanDialFailure(ctx, err, metrics.LANTicketAckLost)
+		return out
+	}
+	if !stopClose() || ctx.Err() != nil {
+		out.reason = lanDialFailure(ctx, ctx.Err(), metrics.LANCanceled)
+		return out
+	}
+	out.conn = dr.Conn
+	return out
+}
 
-	var (
-		winner   *tls.Conn
-		winTLSMS int64
-		lastWhy  = metrics.LANFallbackTimeout200ms
-	)
-	for out := range ch {
-		if out.conn != nil && winner == nil {
-			winner = out.conn
-			winTLSMS = out.tlsMS
-			dialCancel()
-		} else if out.conn != nil {
-			_ = out.conn.Close()
-		} else if out.reason != "" {
-			lastWhy = out.reason
+func (c *Client) tryLANDirect(ctx context.Context, dialURL, canonical string, pinned transport.Peer, subnets []netip.Prefix) (res lanAttemptResult) {
+	start := time.Now()
+	ticket, reason := c.requestLANTicket(ctx, dialURL, canonical)
+	if reason == metrics.LANCooldown || reason == metrics.LANCooldownIO {
+		res.reason = reason
+		return res
+	}
+	res.attempted = true
+	res.detail.TicketMS = time.Since(start).Milliseconds()
+	res.probeMS = res.detail.TicketMS
+	if reason != "" {
+		res.reason = reason
+		return res
+	}
+	candidates := transport.FilterSameSubnetCandidates(ticket.Addrs, subnets)
+	if len(candidates) == 0 {
+		res.reason = metrics.LANNoOverlap
+		return res
+	}
+	if ctx.Err() != nil {
+		res.reason = lanDialFailure(ctx, ctx.Err(), metrics.LANCanceled)
+		return res
+	}
+
+	directStart := time.Now()
+	dialCtx, cancel := context.WithTimeoutCause(ctx, protocol.LANRaceTimeout, errLANRaceDeadline)
+	defer cancel()
+	results := make(chan lanCandidateResult, len(candidates))
+	res.detail.DialAttempts = len(candidates)
+	for i, addr := range candidates {
+		go func() {
+			out := c.dialLANCandidate(dialCtx, addr, canonical, ticket.Ticket, pinned)
+			out.index = i
+			results <- out
+		}()
+	}
+	var best lanCandidateResult
+	for range candidates {
+		out := <-results
+		if out.conn != nil {
+			if res.conn != nil {
+				_ = out.conn.NetConn().Close()
+				continue
+			}
+			res.conn = out.conn
+			res.detail.AckOK = true
+			res.detail.DirectMS = time.Since(directStart).Milliseconds()
+			res.probeMS = time.Since(start).Milliseconds()
+			res.timing = dialTiming{dialMS: res.probeMS, tlsMS: out.tlsMS, path: metrics.PathLAN, dialRelayURL: dialURL}
+			cancel()
+			continue
+		}
+		if res.conn != nil && out.reason == metrics.LANCanceled {
+			continue
+		}
+		switch out.stage {
+		case lanTCP:
+			res.detail.TCPFailures++
+		case lanTLS:
+			res.detail.TLSFailures++
+		case lanAck:
+			res.detail.AckFailures++
+		}
+		// Prefer the furthest completed stage, then the original offer order.
+		// Completion order varies between goroutines and must not choose the reason.
+		if best.reason == "" || out.stage > best.stage || (out.stage == best.stage && out.index < best.index) {
+			best = out
 		}
 	}
-	if winner != nil {
-		return lanAttemptResult{
-			conn: winner,
-			timing: dialTiming{
-				dialMS:       time.Since(start).Milliseconds(),
-				tlsMS:        winTLSMS,
-				proxyUsed:    false,
-				path:         metrics.PathLAN,
-				dialRelayURL: dialURL,
-			},
-		}
+	if res.conn == nil {
+		res.detail.DirectMS = time.Since(directStart).Milliseconds()
+		res.probeMS = time.Since(start).Milliseconds()
+		res.reason = best.reason
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		lastWhy = metrics.LANFallbackTimeout200ms
-	}
-	return lanAttemptResult{reason: lastWhy}
+	return res
 }
 
 func (c *Client) raceRelayAndLAN(
 	ctx context.Context,
-	dialURL, canonical string,
+	dialURL, canonical, nodeID string,
 	resolveMS int64,
 	relayDialFn func() (net.Conn, int64, error),
 ) (net.Conn, error) {
-	if lanSkipped(ctx) {
-		ncRelay, dialMS, err := relayDialFn()
-		if err != nil {
-			return nil, err
-		}
-		return &timedConn{
-			Conn: ncRelay,
-			timing: dialTiming{
-				dialMS:       dialMS,
-				resolveMS:    resolveMS,
-				proxyUsed:    config.ProxyActiveFor(dialURL),
-				path:         c.telemetryPath(),
-				dialRelayURL: dialURL,
-			},
-		}, nil
+	if nodeID == "" && sameRelayOrigin(dialURL, c.effectiveScopeRelay()) {
+		nodeID = c.currentNodeID()
 	}
-	pinned, subnets, skipReason, eligible := c.canTryLANDirect(canonical)
-	if !eligible {
-		if skipReason != "" {
-			c.RecordRouting(metrics.RoutingEvent{
-				RelayID:           c.currentNodeID(),
-				LANAttempted:      false,
-				LANOK:             false,
-				LANFallbackReason: skipReason,
-			})
+	if metrics.ValidateRelayID(nodeID) != nil {
+		nodeID = protocol.DefaultNodeID
+	}
+	var lanCh chan lanAttemptResult
+	var cancel context.CancelCauseFunc
+	if !lanSkipped(ctx) {
+		pinned, subnets, skipReason, eligible := c.canTryLANDirect(canonical)
+		if eligible {
+			var lanCtx context.Context
+			lanCtx, cancel = context.WithCancelCause(ctx)
+			defer cancel(nil)
+			lanCh = make(chan lanAttemptResult, 1)
+			go func() { lanCh <- c.tryLANDirect(lanCtx, dialURL, canonical, pinned, subnets) }()
+		} else if skipReason != "" {
+			c.RecordRouting(metrics.RoutingEvent{RelayID: nodeID, LANFallbackReason: skipReason})
 		}
-		ncRelay, dialMS, err := relayDialFn()
-		if err != nil {
-			return nil, err
-		}
-		return &timedConn{
-			Conn: ncRelay,
-			timing: dialTiming{
-				dialMS:       dialMS,
-				resolveMS:    resolveMS,
-				proxyUsed:    config.ProxyActiveFor(dialURL),
-				path:         c.telemetryPath(),
-				dialRelayURL: dialURL,
-			},
-		}, nil
 	}
 
-	lanStart := time.Now()
-	lanCtx, lanCancel := context.WithTimeout(ctx, protocol.LANRaceTimeout)
-	defer lanCancel()
+	nc, relayMS, relayErr := relayDialFn()
+	if lanCh != nil {
+		// Admission on the relay remains mandatory. Allow negotiation to run
+		// while it dials, but never hold a ready relay for more than 200 ms.
+		var res lanAttemptResult
+		if relayErr != nil {
+			cancel(nil)
+			res = <-lanCh
+		} else {
+			timer := time.AfterFunc(protocol.LANRaceTimeout, func() { cancel(errLANRaceDeadline) })
+			res = <-lanCh
+			timer.Stop()
+		}
 
-	lanCh := make(chan lanAttemptResult, 1)
-	go func() {
-		lanCh <- c.tryLANDirect(lanCtx, dialURL, canonical, pinned, subnets)
-	}()
-
-	ncRelay, relayDialMS, relayErr := relayDialFn()
+		res.detail.RelayFailed = relayErr != nil
+		res.detail.Failure = res.reason
+		if relayErr == nil && ctx.Err() != nil {
+			relayErr = ctx.Err()
+			res.detail.Failure = metrics.LANCanceled
+		}
+		if nc != nil && (res.conn != nil || relayErr != nil) {
+			// Releasing an unused HTTP pre-dial can require a round trip.
+			go httpconn.CloseUnused(nc)
+		}
+		if res.conn != nil && relayErr != nil {
+			_ = res.conn.NetConn().Close()
+		}
+		c.RecordRouting(metrics.RoutingEvent{
+			RelayID:           nodeID,
+			LANAttempted:      res.attempted,
+			LANOK:             res.conn != nil && relayErr == nil,
+			LANFallbackReason: metrics.LegacyLANReason(res.reason),
+			LANProbeMS:        res.probeMS,
+			LANDetail:         &res.detail,
+		})
+		if res.conn != nil && relayErr == nil {
+			res.timing.resolveMS = resolveMS
+			return &timedConn{Conn: res.conn, timing: res.timing, preAuthedTLS: res.conn}, nil
+		}
+	}
 	if relayErr != nil {
-		lanCancel()
-		if res := <-lanCh; res.conn != nil {
-			_ = res.conn.Close()
-		}
 		return nil, relayErr
 	}
-
-	var lanRes lanAttemptResult
-	select {
-	case lanRes = <-lanCh:
-	case <-lanCtx.Done():
-		lanCancel()
-		lanRes = <-lanCh
-	}
-	probeMS := time.Since(lanStart).Milliseconds()
-	if lanRes.conn != nil {
-		_ = ncRelay.Close()
-		c.RecordRouting(metrics.RoutingEvent{
-			RelayID:      c.currentNodeID(),
-			LANAttempted: true,
-			LANOK:        true,
-			LANProbeMS:   probeMS,
-		})
-		timing := lanRes.timing
-		timing.resolveMS = resolveMS
-		return &timedConn{
-			Conn:         lanRes.conn,
-			timing:       timing,
-			preAuthedTLS: lanRes.conn,
-		}, nil
-	}
-	reason := lanRes.reason
-	if reason == "" {
-		reason = metrics.LANFallbackTimeout200ms
-	}
-	c.RecordRouting(metrics.RoutingEvent{
-		RelayID:           c.currentNodeID(),
-		LANAttempted:      true,
-		LANOK:             false,
-		LANFallbackReason: reason,
-		LANProbeMS:        probeMS,
-	})
 	return &timedConn{
-		Conn: ncRelay,
+		Conn: nc,
 		timing: dialTiming{
-			dialMS:       relayDialMS,
+			dialMS:       relayMS,
 			resolveMS:    resolveMS,
 			proxyUsed:    config.ProxyActiveFor(dialURL),
 			path:         c.telemetryPath(),

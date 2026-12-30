@@ -267,3 +267,86 @@ func TestAgentTelemetryReconcileUploadAndReconnect(t *testing.T) {
 		}
 	})
 }
+
+// The local agent can drain a CLI's events from their shared profile.
+func TestAgentUploadsClientLANMetricsToLegacyRelay(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	t.Setenv("WANCTL_TELEMETRY", "on")
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		posts.Add(1)
+		var batch agentMetricsIngestReq
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Events) != 1 || batch.Events[0].Routing == nil || batch.Events[0].Routing.LANDetail != nil {
+			t.Error("agent sent incompatible routing data")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	store, err := eventlog.OpenMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendMetric(metrics.Event{Group: metrics.GroupRouting, Role: metrics.RoleClient, Routing: &metrics.RoutingEvent{
+		RelayID: "node", LANAttempted: true, LANDetail: &metrics.LANDetail{Failure: metrics.LANTCPRefused, DialAttempts: 1, TCPFailures: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{opts: Options{RelayURL: srv.URL, Token: "synthetic", Name: "box"}, metricsStore: store, telemetryHTTP: srv.Client()}
+	if err := a.syncAndUploadTelemetry(t.Context()); err != nil || posts.Load() != 1 {
+		t.Fatalf("agent telemetry posts=%d err=%v", posts.Load(), err)
+	}
+}
+
+func TestAgentMixedReplicaLANTelemetry(t *testing.T) {
+	for _, secondStatus := range []int{http.StatusNoContent, http.StatusBadRequest} {
+		t.Run(http.StatusText(secondStatus), func(t *testing.T) {
+			t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+			t.Setenv("WANCTL_TELEMETRY", "on")
+			store, err := eventlog.OpenMetrics()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendMetric(metrics.Event{ID: "cli-event", Group: metrics.GroupRouting, Role: metrics.RoleClient, Routing: &metrics.RoutingEvent{
+				RelayID: "node", LANAttempted: true, LANDetail: &metrics.LANDetail{Failure: metrics.LANTicketRateLimited},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			var heads, posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					heads.Add(1)
+					w.Header().Set("X-Wanctl-LAN-Metrics", "1")
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				n := posts.Add(1)
+				var req agentMetricsIngestReq
+				if r.Method != http.MethodPost || r.URL.Path != "/metrics/ingest" || r.Header.Get("Authorization") != "Bearer synthetic" ||
+					json.NewDecoder(r.Body).Decode(&req) != nil || req.DeviceID != "box" || len(req.Events) != 1 || req.Events[0].ID != "cli-event" ||
+					req.Events[0].Routing == nil || (req.Events[0].Routing.LANDetail != nil) != (n == 1) {
+					t.Error("changed agent event, auth or projection")
+				}
+				if n == 1 || secondStatus == http.StatusBadRequest {
+					http.Error(w, `event[0]: json: unknown field "lan_detail"`, http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(secondStatus)
+			}))
+			defer srv.Close()
+			a := &Agent{opts: Options{RelayURL: srv.URL, Token: "synthetic", Name: "box"}, metricsStore: store, telemetryHTTP: srv.Client()}
+			err = a.syncAndUploadTelemetry(t.Context())
+			rejected := secondStatus == http.StatusBadRequest
+			if (err != nil) != rejected || heads.Load() != 1 || posts.Load() != 2 {
+				t.Fatalf("heads=%d posts=%d err=%v", heads.Load(), posts.Load(), err)
+			}
+			pending, err := store.ReadPendingMetrics(1)
+			if err != nil || (len(pending) != 0) != rejected {
+				t.Fatal("upload cursor inconsistent with final result")
+			}
+		})
+	}
+}

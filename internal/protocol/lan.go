@@ -10,8 +10,14 @@ const (
 	// LANTicketTTL bounds the lifetime of a relay-issued single-use LAN ticket.
 	LANTicketTTL = 10 * time.Second
 
-	// LANRaceTimeout bounds the pre-KindHello LAN direct race window before
-	// seamlessly falling back to the relay leg.
+	// LANNegotiationTimeout bounds ticket acquisition, including the agent's
+	// ready round trip. Older clients retain their 200 ms ready timeout.
+	LANNegotiationTimeout = 500 * time.Millisecond
+	LANNegotiationHeader  = "X-Wanctl-LAN-Negotiation"
+	LANRateScopeHeader    = "X-Wanctl-LAN-Rate-Scope"
+
+	// LANRaceTimeout bounds TCP + TLS + ticket ACK, and independently caps
+	// the additional wait once the relay leg is ready.
 	LANRaceTimeout = 200 * time.Millisecond
 
 	// MaxLANCandidates caps the number of private LAN addresses advertised per offer.

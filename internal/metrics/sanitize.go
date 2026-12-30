@@ -141,6 +141,18 @@ func validLANFallbackReason(r string) bool {
 	}
 }
 
+func validLANFailure(reason string) bool {
+	switch reason {
+	case LANCooldown, LANCooldownIO, LANTicketUnauthorized, LANTicketForbidden,
+		LANTicketOffline, LANTicketRateLimited, LANTicketUnreachable, LANTicketBusy,
+		LANTicketHTTP, LANTicketIO, LANTicketInvalid, LANTicketTimeout, LANReadyTimeout,
+		LANOpenDenied, LANEmptyOffer, LANNoOverlap, LANTCPRefused, LANBindFailed,
+		LANTCPError, LANTicketWriteFailed, LANTicketAckLost, LANCanceled:
+		return true
+	}
+	return validLANFallbackReason(reason)
+}
+
 func validCode(s string) bool {
 	if s == "" {
 		return true
@@ -276,7 +288,19 @@ func ValidateEvent(e Event) error {
 			return errors.New("metrics: negative routing duration")
 		}
 		if !validLANFallbackReason(e.Routing.LANFallbackReason) {
-			return fmt.Errorf("metrics: invalid lan_fallback_reason %q", e.Routing.LANFallbackReason)
+			return errors.New("metrics: invalid lan_fallback_reason")
+		}
+		if d := e.Routing.LANDetail; d != nil {
+			if !validLANFailure(d.Failure) {
+				return errors.New("metrics: invalid LAN failure")
+			}
+			// At most eight candidates can be advertised in one offer.
+			if d.TicketMS < 0 || d.DirectMS < 0 || d.DialAttempts < 0 || d.DialAttempts > 8 ||
+				d.TCPFailures < 0 || d.TCPFailures > d.DialAttempts ||
+				d.TLSFailures < 0 || d.TLSFailures > d.DialAttempts-d.TCPFailures ||
+				d.AckFailures < 0 || d.AckFailures > d.DialAttempts-d.TCPFailures-d.TLSFailures {
+				return errors.New("metrics: invalid LAN timing or attempt counters")
+			}
 		}
 
 	default:
@@ -353,6 +377,16 @@ func SanitizeEvent(e Event) (Event, error) {
 			}
 			cp.ProbeRTTMS = clampNonNeg64(cp.ProbeRTTMS)
 			cp.LANProbeMS = clampNonNeg64(cp.LANProbeMS)
+			if cp.LANDetail != nil {
+				d := *cp.LANDetail
+				d.TicketMS = clampNonNeg64(d.TicketMS)
+				d.DirectMS = clampNonNeg64(d.DirectMS)
+				d.DialAttempts = clampNonNegInt(d.DialAttempts)
+				d.TCPFailures = clampNonNegInt(d.TCPFailures)
+				d.TLSFailures = clampNonNegInt(d.TLSFailures)
+				d.AckFailures = clampNonNegInt(d.AckFailures)
+				cp.LANDetail = &d
+			}
 			e.Routing = &cp
 		}
 	}

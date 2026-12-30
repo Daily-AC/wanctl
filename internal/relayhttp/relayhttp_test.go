@@ -42,6 +42,10 @@ func newRelay(t *testing.T, withH3 bool) *relay {
 			r.bodies[string(body)]++
 		}
 		r.mu.Unlock()
+		if req.ProtoMajor == 3 && req.URL.Query().Has("abort") {
+			// The application has accepted the request but the reply is lost.
+			panic(http.ErrAbortHandler)
+		}
 		w.Write([]byte(req.Proto))
 	})
 	// HTTP/3 has to answer on the TCP server's port, and the system picks that
@@ -86,7 +90,7 @@ func (r *relay) lastProto() string {
 
 func get(t *testing.T, tr http.RoundTripper, host string) string {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/h/down", nil)
+	req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/resolve", nil)
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		t.Fatalf("GET: %v", err)
@@ -156,7 +160,7 @@ func TestHTTP3FailureFallsBackWithoutReplayingBodies(t *testing.T) {
 	waitH3(t, tr, r)
 	r.h3.Close()
 
-	// A GET changes nothing on the relay, so it is re-sent over HTTP/2 within
+	// A read-only lookup can be re-sent over HTTP/2 within
 	// the same call and the caller never sees the failure.
 	if got := get(t, tr, r.host); got != "HTTP/2.0" {
 		t.Fatalf("GET after HTTP/3 died went over %s", got)
@@ -224,5 +228,33 @@ func TestEnvironmentCanDisableHTTP3(t *testing.T) {
 			t.Fatalf("WANCTL_HTTP3=0 but request went over %s", got)
 		}
 		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+func TestHTTP3DoesNotReplayStatefulGET(t *testing.T) {
+	for _, path := range []string{"/h/dial", "/h/poll", "/relay/h/poll", "/h/down", "/unrecognized"} {
+		t.Run(path, func(t *testing.T) {
+			r := newRelay(t, true)
+			tr := newTestTransport(r)
+			defer tr.CloseIdleConnections()
+			waitH3(t, tr, r)
+			r.mu.Lock()
+			before := len(r.protos)
+			r.mu.Unlock()
+			req, _ := http.NewRequest(http.MethodGet, "https://"+r.host+path+"?abort=1", nil)
+			resp, err := tr.RoundTrip(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			r.mu.Lock()
+			seen := append([]string(nil), r.protos[before:]...)
+			r.mu.Unlock()
+			if err == nil || len(seen) != 1 || seen[0] != "HTTP/3.0" {
+				t.Fatalf("ambiguous failure delivered over %v, want one H3 request and an error", seen)
+			}
+			if got := get(t, tr, r.host); got != "HTTP/2.0" {
+				t.Fatalf("next request used %s, want H2", got)
+			}
+		})
 	}
 }

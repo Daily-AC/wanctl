@@ -1,14 +1,22 @@
 package transport
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"syscall"
 )
 
+// ErrLANBind distinguishes local interface binding failures from a failed TCP connect.
+var ErrLANBind = errors.New("LAN interface bind failed")
+
 // BindControl pins LAN dials to the physical interface owning the destination
 // subnet (bypassing TUN/proxy default routes such as IP_BOUND_IF on macOS).
 func BindControl(network, address string, c syscall.RawConn) error {
-	return bindControl(network, address, c)
+	if err := bindControl(network, address, c); err != nil {
+		return fmt.Errorf("%w: %w", ErrLANBind, err)
+	}
+	return nil
 }
 
 // bindControl pins LAN dials to the physical interface owning the destination

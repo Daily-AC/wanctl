@@ -381,3 +381,140 @@ func TestRunDoctorStagedProbesAndSanitizedMetrics(t *testing.T) {
 		t.Fatalf("expected both session (%v) and routing (%v) events from doctor", hasSession, hasRouting)
 	}
 }
+
+func TestLANMetricsUploadCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		supported bool
+	}{
+		{"legacy_pref", "", false}, {"current_pref", "", true},
+		{"legacy_head", "on", false}, {"current_head", "on", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+			t.Setenv("WANCTL_TELEMETRY", tc.env)
+			var head, pref, post atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.supported {
+					w.Header().Set("X-Wanctl-LAN-Metrics", "1")
+				}
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/u/telemetry-pref":
+					pref.Add(1)
+					_ = json.NewEncoder(w).Encode(TelemetryPrefPayload{Enabled: true, UpdatedAt: time.Now().UTC()})
+				case r.Method == http.MethodHead && r.URL.Path == "/metrics/ingest":
+					head.Add(1)
+					if !tc.supported {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost && r.URL.Path == "/metrics/ingest":
+					post.Add(1)
+					var body metricsIngestRequest
+					dec := json.NewDecoder(r.Body)
+					dec.DisallowUnknownFields()
+					if err := dec.Decode(&body); err != nil || len(body.Events) != 2 || body.Events[0].Routing == nil || body.Events[1].Session == nil {
+						t.Error("mixed batch missing or malformed")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					routing := body.Events[0].Routing
+					if (routing.LANDetail != nil) != tc.supported || routing.LANFallbackReason != "" || (tc.supported && routing.LANDetail.Failure != metrics.LANTicketRateLimited) {
+						t.Error("wrong LAN detail projection")
+					}
+					w.WriteHeader(http.StatusOK)
+				default:
+					t.Error("unexpected telemetry request")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			c := NewWith(nil, nil, srv.URL, "synthetic", "http")
+			c.EnableTelemetry()
+			var err error
+			c.metricsStore, err = eventlog.OpenMetrics()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.RecordRouting(metrics.RoutingEvent{RelayID: "node", LANAttempted: true, LANDetail: &metrics.LANDetail{Failure: metrics.LANTicketRateLimited}})
+			c.RecordSession(metrics.SessionEvent{Path: metrics.PathRelayHTTP})
+			n, err := FlushMetrics(t.Context(), srv.Client(), srv.URL, "synthetic", "box")
+			if err != nil || n != 2 || post.Load() != 1 || head.Load()+pref.Load() != 1 || (tc.env == "on") != (head.Load() == 1) {
+				t.Fatalf("uploaded=%d posts=%d pref=%d head=%d err=%v", n, post.Load(), pref.Load(), head.Load(), err)
+			}
+			local, err := c.metricsStore.ReadMetrics(time.Time{})
+			if err != nil || len(local) != 2 || local[0].Routing.LANDetail == nil {
+				t.Fatal("upload lost local diagnostic detail")
+			}
+		})
+	}
+}
+
+func TestClientMixedReplicaLANTelemetry(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	t.Setenv("WANCTL_TELEMETRY", "")
+	store, err := eventlog.OpenMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= metrics.MaxBatchEvents; i++ {
+		if err := store.AppendMetric(metrics.Event{
+			ID: "route-" + strconv.Itoa(i), Group: metrics.GroupRouting, Role: metrics.RoleClient,
+			Routing: &metrics.RoutingEvent{RelayID: "node", LANAttempted: true, LANDetail: &metrics.LANDetail{Failure: metrics.LANTicketRateLimited}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/u/telemetry-pref" {
+			w.Header().Set("X-Wanctl-LAN-Metrics", "1")
+			_ = json.NewEncoder(w).Encode(TelemetryPrefPayload{Enabled: true, UpdatedAt: time.Now().UTC()})
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/metrics/ingest" || r.Header.Get("Authorization") != "Bearer synthetic" {
+			t.Error("unexpected upload request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n := posts.Add(1)
+		var body metricsIngestRequest
+		count, offset := metrics.MaxBatchEvents, 0
+		if n == 3 {
+			count, offset = 1, metrics.MaxBatchEvents
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body.DeviceID != "box" || len(body.Events) != count {
+			t.Error("unexpected event batch")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for i, e := range body.Events {
+			if e.ID != "route-"+strconv.Itoa(i+offset) || e.Routing == nil || (e.Routing.LANDetail != nil) != (n == 1) {
+				t.Error("changed event IDs, repeated detail, or skipped event")
+				break
+			}
+		}
+		if n == 1 {
+			// The old replica can flush its rejection headers before the reason.
+			w.WriteHeader(http.StatusBadRequest)
+			w.(http.Flusher).Flush()
+			time.Sleep(25 * time.Millisecond)
+			_, _ = io.WriteString(w, "event[0]: json: unknown field \"lan_detail\"\n")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	n, err := flushMetricsWithStore(t.Context(), srv.Client(), srv.URL, "synthetic", "box", store)
+	if err != nil || n != metrics.MaxBatchEvents+1 || posts.Load() != 3 {
+		t.Fatalf("uploaded=%d posts=%d err=%v", n, posts.Load(), err)
+	}
+	if pending, err := store.ReadPendingMetrics(1); err != nil || len(pending) != 0 {
+		t.Fatal("successful fallback did not advance cursor")
+	}
+	local, err := store.ReadMetrics(time.Time{})
+	if err != nil || len(local) != n || local[0].Routing.LANDetail == nil {
+		t.Fatal("legacy retry changed local events")
+	}
+}

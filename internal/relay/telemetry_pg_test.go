@@ -54,6 +54,8 @@ func TestPGTelemetryIngestDedupeRollupAndRetention(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 7, 15, 30, 0, 0, time.UTC)
 	recent := makeSampleTelemetryEvents(now)
+	route := recent[len(recent)-1]
+	route.Routing.LANDetail = &metrics.LANDetail{TicketMS: 10, DirectMS: 5, DialAttempts: 1, AckOK: true}
 
 	// First ingest inserts all 5 events.
 	inserted, err := p.IngestTelemetry(ctx, "alice", "dev-1", recent)
@@ -62,6 +64,17 @@ func TestPGTelemetryIngestDedupeRollupAndRetention(t *testing.T) {
 	}
 	if inserted != len(recent) {
 		t.Fatalf("inserted = %d, want %d", inserted, len(recent))
+	}
+
+	// Extended routing remains in the existing JSONB payload. The public
+	// counters and deduplication key are unchanged.
+	var raw []byte
+	if err := db.QueryRow("SELECT payload FROM telemetry_events WHERE namespace=$1 AND event_id=$2", "alice", route.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := metrics.DecodeStrictEvent(raw)
+	if err != nil || stored.Routing == nil || stored.Routing.LANDetail == nil || *stored.Routing.LANDetail != *route.Routing.LANDetail {
+		t.Fatal("stored LAN detail did not round-trip through strict decoding")
 	}
 
 	// Duplicate retry + 1 new event must only insert and roll up the 1 new event.
