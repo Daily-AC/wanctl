@@ -48,11 +48,10 @@ func newEncoder(w, h int, hardware bool) *encoder {
 		flags = []uintptr{0x44, 0x41}
 	}
 	for _, flag := range flags {
-		category := guid("f79eac7d-e545-4387-bdee-d647d7bde42a")
 		in, out := [2]windows.GUID{*video, *raw}, [2]windows.GUID{*video, *avc}
 		var list **com
 		var count uint32
-		hr, _, _ := enumMFT.Call(uintptr(unsafe.Pointer(category)), flag, uintptr(unsafe.Pointer(&in)), uintptr(unsafe.Pointer(&out)), uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&count)))
+		hr := mftEnumEx(flag, &in, &out, &list, &count)
 		if hr != 0 || list == nil {
 			continue
 		}
