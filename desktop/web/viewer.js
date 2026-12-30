@@ -33,6 +33,7 @@ function disconnect() {
   if (!call) return closing
   // Fence locally before any await. Old handlers cannot send to the next peer.
   call.armed = false
+  call.keys.clear()
   clearTimeout(call.timeout)
   clearInterval(call.watch)
   if (call.dc?.readyState === "open") {
@@ -166,7 +167,7 @@ function sendSignal(call, payload) {
 
 async function connect(intent) {
   disconnect()
-  const call = { intent, ack: 0, sending: Promise.resolve(), armed: false, playing: false }
+  const call = { intent, keys: new Set(), ack: 0, sending: Promise.resolve(), armed: false, playing: false }
   current = call
   controls("仅查看", intent === "view" ? "正在建立加密连接…" : "正在等待设备批准…")
   message(intent === "view" ? "正在连接桌面…" : intent === "human" ? "正在申请接管…" : "正在申请交回给 AI…")
@@ -254,6 +255,7 @@ function input(event) {
   if (call.dc.bufferedAmount > 16384 || call.seq - call.ack >= 128) return fail(call, "closed")
   try {
     call.dc.send(JSON.stringify({ ...event, epoch: call.epoch, seq: ++call.seq }))
+    return true
   } catch { fail(call, "closed") }
 }
 
@@ -280,15 +282,33 @@ for (const type of ["pointerdown", "pointermove", "pointerup"]) {
 }
 video.onpointercancel = stopViewer
 video.oncontextmenu = event => event.preventDefault()
-for (const type of ["keydown", "keyup"]) {
-  video.addEventListener(type, event => {
-    if (!current?.armed || event.metaKey || event.ctrlKey || event.altKey || !allowedKey.test(event.code)) return
-    event.preventDefault()
-    if (!event.repeat) input({ type, code: event.code })
-  })
+video.addEventListener("keydown", event => {
+  const call = current
+  const { code } = event
+  if (!call?.armed || event.metaKey || event.ctrlKey || event.altKey || !allowedKey.test(code)) return
+  event.preventDefault()
+  if (!event.repeat && !call.keys.has(code) && input({ type: "keydown", code })) call.keys.add(code)
+})
+
+// A held key still needs its up after modifiers or keyboard focus change.
+function releaseKey(event) {
+  const call = current
+  const { code } = event
+  if (!call?.armed || !call.keys.has(code)) return
+  event.preventDefault()
+  if (input({ type: "keyup", code })) call.keys.delete(code)
 }
-window.addEventListener("blur", () => {
+video.addEventListener("keyup", releaseKey)
+document.addEventListener("keyup", event => {
+  if (event.target !== video) releaseKey(event)
+}, true)
+
+function stopControl() {
   if (current && current.intent !== "view") stopViewer()
+}
+window.addEventListener("blur", stopControl)
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopControl()
 })
 $("back").onclick = () => { disconnect(); dialog.close() }
 $("take").onclick = () => { if (device.control && current && !$("take").hidden) connect("human") }

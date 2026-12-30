@@ -79,3 +79,43 @@ test("dual source viewer keeps the selected handle through takeover", async t =>
     handle: live ? dual.display_handle : dual.handle, intent: live ? "display_" + intent : intent,
   }))))
 })
+
+test("forwarded keys get matching ups across modifier changes and focus loss", async t => {
+  const { enter, events, get } = await viewer(t)
+  await enter(true, "human")
+  assert.equal(events.shift().type, "stop") // the previous view-only session
+  const key = (type, code, fields = {}) =>
+    get("video").dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { code, ...fields }))
+  key("keydown", "ShiftLeft")
+  key("keydown", "ControlLeft", { ctrlKey: true })
+  key("keyup", "ShiftLeft", { ctrlKey: true })
+  key("keyup", "ControlLeft")
+  key("keydown", "KeyA")
+  key("keyup", "KeyA")
+  assert.deepEqual(events.map(({ type, code }) => [type, code]), [
+    ["keydown", "ShiftLeft"], ["keyup", "ShiftLeft"], ["keydown", "KeyA"], ["keyup", "KeyA"],
+  ])
+  for (const flag of ["altKey", "metaKey"]) {
+    key("keydown", "KeyK")
+    key("keyup", "KeyK", { [flag]: true })
+    assert.equal(events.at(-1).type, "keyup")
+    const n = events.length
+    key("keydown", "KeyA", { [flag]: true })
+    key("keyup", "KeyA")
+    assert.equal(events.length, n)
+  }
+  key("keydown", "ShiftLeft")
+  window.dispatchEvent(new Event("blur"))
+  assert.equal(events.at(-1).type, "stop")
+  const n = events.length
+  key("keyup", "ShiftLeft")
+  assert.equal(events.length, n)
+  get("back").onclick()
+  await enter(true, "human")
+  key("keyup", "ShiftLeft")
+  assert.equal(events.at(-1).type, "stop")
+  key("keydown", "KeyA")
+  document.hidden = true
+  document.dispatchEvent(new Event("visibilitychange"))
+  assert.equal(events.at(-1).type, "stop")
+})
