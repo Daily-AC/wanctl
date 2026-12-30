@@ -53,7 +53,7 @@ function disconnect() {
 }
 
 async function ended(text, cause) {
-  const refused = !current?.id && ["busy", "untrusted", "unsupported"].includes(cause)
+  const refused = cause === "physical_cooldown" || !current?.id && ["busy", "untrusted", "unsupported"].includes(cause)
   const pending = disconnect()
   controls("正在停止", "本地输入已断开。")
   $("stop").hidden = true
@@ -85,7 +85,8 @@ export function stopViewer() {
 
 function fail(call, error) {
   if (!live(call)) return
-  ended(error === "unsupported" ? "当前桌面服务不支持远程桌面。" :
+  ended(error === "physical_cooldown" ? "设备上有人操作，请等两秒再申请控制。" :
+    error === "unsupported" ? "当前桌面服务不支持远程桌面。" :
     error === "untrusted" ? "本次请求未获批准。" :
     error === "busy" ? "设备正由其他人控制。" :
     error === "outcome_unknown" ? "连接中断，未自动重试。" : "桌面连接已结束。", error)
@@ -108,7 +109,7 @@ function update(call) {
     video.focus({ preventScroll: true })
   }
   clearTimeout(call.timeout)
-  if (armed) controls("你在控制", device.synthetic ? "测试输入不会操作真实设备。" : "实体操作或 Esc 会立即停止控制。", "give")
+  if (armed) controls("你在控制", device.live ? "实体操作或 Esc 会立即停止控制。" : "测试输入不会操作真实设备。", "give")
   else if (mode === "human") controls("仅查看", "正在等待新的画面…")
   else if (mode === "ai") controls("AI 在控制", "你的键鼠输入不会发送。", "take")
   else controls("仅查看", "你的键鼠输入不会发送。", device.control ? "take" : null)
@@ -121,6 +122,10 @@ function onState(call, data) {
     const state = JSON.parse(data)
     if (!Number.isSafeInteger(state.epoch) || state.epoch < 0 || typeof state.ready !== "boolean" ||
         !["human", "view-only", "ai"].includes(state.mode) || state.epoch < (call.state?.epoch || 0)) throw "stale"
+    if (state.reason === "physical_input") {
+      ended("设备上的人已接管，远程输入已停止。", "physical_input")
+      return
+    }
     if (state.type === "rejected") throw "stale"
     if (state.type === "ack") {
       if (!call.armed || state.epoch !== call.epoch || state.seq !== call.ack + 1 || state.seq > call.seq) throw "stale"
@@ -171,11 +176,20 @@ async function connect(intent) {
     if (!live(call)) return
     if (!confirmed && intent !== "view") throw "outcome_unknown"
     if (!device.handle) throw "stale"
-    call.opened = invoke("desktop_open", { handle: device.handle, intent })
+    call.opened = invoke("desktop_open", { handle: device.handle, intent: device.live ? "display_" + intent : intent })
     call.id = await call.opened
     if (!live(call)) return
     const pc = call.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: "max-bundle" })
-    pc.addTransceiver("video", { direction: "recvonly" })
+    const videoTrack = pc.addTransceiver("video", { direction: "recvonly" })
+    if (device.live) {
+      const codecs = RTCRtpReceiver.getCapabilities("video")?.codecs.filter(codec => {
+        const params = codec.sdpFmtpLine?.toLowerCase().split(";").map(s => s.trim())
+        return codec.mimeType.toLowerCase() === "video/h264" && params?.includes("packetization-mode=1") &&
+          params.includes("profile-level-id=42e01f")
+      })
+      if (!codecs?.length) throw "unsupported"
+      videoTrack.setCodecPreferences?.(codecs)
+    }
     const dc = call.dc = pc.createDataChannel("input", { ordered: true, protocol: "wanctl.input.v1" })
     dc.onopen = () => update(call)
     dc.onmessage = event => onState(call, event.data)
@@ -224,11 +238,12 @@ async function connect(intent) {
   } catch (error) { fail(call, error) }
 }
 
-export function openViewer(d) {
-  device = d
+export function openViewer(d, live = false) {
+  if (live ? !d.display : !d.synthetic) return
+  device = { ...d, live }
   refreshRequired = false
   $("viewerName").textContent = d.name
-  $("source").textContent = d.synthetic ? "本机合成画面" : "远程桌面"
+  $("source").textContent = live ? "实时桌面" : "本机合成画面"
   dialog.showModal()
   connect("view")
 }

@@ -41,6 +41,7 @@ pub enum Error {
     Busy,
     Closed,
     OutcomeUnknown,
+    PhysicalCooldown,
 }
 
 impl From<io::Error> for Error {
@@ -61,6 +62,8 @@ pub struct Device {
     pub view: bool,
     pub control: bool,
     synthetic: bool,
+    #[serde(default)]
+    display: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -151,7 +154,15 @@ impl Presented {
             return Err(Error::Stale);
         }
         let d = &target.device;
-        if !d.online || !d.view || !matches!(intent, Intent::View) && !d.control {
+        let source = match intent {
+            Intent::DisplayView | Intent::DisplayHuman | Intent::DisplayAi => d.display,
+            _ => d.synthetic,
+        };
+        if !source
+            || !d.online
+            || !d.view
+            || !matches!(intent, Intent::View | Intent::DisplayView) && !d.control
+        {
             return Err(Error::Untrusted);
         }
         Ok(target.clone())
@@ -393,6 +404,7 @@ async fn submit<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, req: Request<'_>)
         ("error", "invalid_clientd_request") => Err(Error::Unsupported),
         ("error", "stale_epoch") => Err(Error::Stale),
         ("error", "busy") => Err(Error::Busy),
+        ("error", "physical_cooldown") => Err(Error::PhysicalCooldown),
         ("error", "denied") => Err(Error::Untrusted),
         _ => Err(Error::OutcomeUnknown),
     }

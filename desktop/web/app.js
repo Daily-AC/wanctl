@@ -56,9 +56,11 @@ function select(index, direction = Math.sign(index - selected)) {
   document.querySelector(".sleep").hidden = d.online
   $("platform").textContent = d.platform || "设备"
   $("health").textContent = "在线"
-  $("access").textContent = d.synthetic ? "本机回环" : d.view ? "远程桌面" : "暂不可用"
-  $("details").textContent = d.synthetic ? "合成画面" : d.control ? "可申请接管" : d.view ? "仅查看" : "未开放查看"
-  $("enter").hidden = !d.online || !d.view
+  $("access").textContent = d.display ? "实时桌面" : d.synthetic ? "本机回环" : d.view ? "远程桌面" : "暂不可用"
+  $("details").textContent = d.synthetic && !d.display ? "合成画面" : d.control ? "可申请接管" : d.view ? "仅查看" : "未开放查看"
+  $("enter").hidden = !d.online || !d.view || !(d.synthetic || d.display)
+  $("enter").textContent = d.display ? "查看实时桌面" : "进入桌面"
+  $("demo").hidden = !d.online || !d.view || !d.synthetic || !d.display
   $("policy").textContent = !d.online ? "设备已离线，重新上线后再连接。" :
     !d.view ? "这台设备尚未开放远程桌面。" :
     d.control ? "进入后仅查看，接管需要单独批准。" : "你只能查看这台设备的画面。"
@@ -134,7 +136,11 @@ $("retry").onclick = $("refresh").onclick = () => refresh(true)
 $("viewer").addEventListener("close", () => refresh(true))
 $("enter").onclick = () => {
   const d = devices[selected]
-  if (d?.online && d.view && !viewing()) openViewer(d)
+  if (d?.online && d.view && !viewing()) openViewer(d, Boolean(d.display))
+}
+$("demo").onclick = () => {
+  const d = devices[selected]
+  if (d?.online && d.view && d.synthetic && !viewing()) openViewer(d, false)
 }
 document.addEventListener("keydown", event => {
   if (viewing() || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return

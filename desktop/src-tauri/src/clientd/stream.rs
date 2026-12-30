@@ -19,6 +19,12 @@ pub enum Intent {
     View,
     Human,
     Ai,
+    #[serde(rename = "display_view")]
+    DisplayView,
+    #[serde(rename = "display_human")]
+    DisplayHuman,
+    #[serde(rename = "display_ai")]
+    DisplayAi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -328,6 +334,7 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
                 if result.kind == "error" && result.result.is_none() {
                     return Err(match result.code.as_str() {
                         "outcome_unknown" => Error::OutcomeUnknown,
+                        "physical_cooldown" => Error::PhysicalCooldown,
                         "denied" => Error::Untrusted,
                         "stale_epoch" => Error::Stale,
                         _ => Error::Closed,

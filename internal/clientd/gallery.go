@@ -20,6 +20,7 @@ type galleryDevice struct {
 	View      bool   `json:"view"`
 	Control   bool   `json:"control"`
 	Synthetic bool   `json:"synthetic"`
+	Display   bool   `json:"display,omitempty"`
 }
 
 type gallery struct {
@@ -82,7 +83,7 @@ func galleryResult(id string, key PoolKey, devices []client.DesktopDevice) (json
 	}
 	left := protocol.MaxControl - len(frame)
 	for _, d := range devices {
-		row := galleryDevice{ID: d.Target, Name: d.Name, Platform: d.Platform, Online: true, View: true, Control: true, Synthetic: true}
+		row := galleryDevice{ID: d.Target, Name: d.Name, Platform: d.Platform, Online: true, View: true, Control: true, Synthetic: d.Synthetic, Display: d.Display}
 		encoded, err := json.Marshal(row)
 		if err != nil {
 			return nil, err

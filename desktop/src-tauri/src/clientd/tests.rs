@@ -458,3 +458,30 @@ fn empty_gallery_is_available_even_without_counts() {
         assert_eq!(data["devices"], serde_json::json!([]));
     }
 }
+
+#[test]
+fn live_intents_require_the_same_rendered_display_capability() {
+    let mut shown = Presented::default();
+    let mut live = device_snapshot("profile", 7);
+    let first = shown.publish(Ok(live.clone())).unwrap();
+    let old = &first.devices[0].handle;
+    assert_eq!(
+        shown.resolve(old, Intent::DisplayView, &live).err(),
+        Some(Error::Untrusted)
+    );
+    live.devices[0].display = true;
+    live.devices[0].synthetic = false;
+    assert_eq!(
+        shown.resolve(old, Intent::DisplayHuman, &live).err(),
+        Some(Error::Stale)
+    );
+    let next = shown.publish(Ok(live.clone())).unwrap();
+    let handle = &next.devices[0].handle;
+    assert!(shown.resolve(handle, Intent::DisplayView, &live).is_ok());
+    assert!(shown.resolve(handle, Intent::DisplayHuman, &live).is_ok());
+    assert!(shown.resolve(handle, Intent::DisplayAi, &live).is_ok());
+    assert_eq!(
+        shown.resolve(handle, Intent::Human, &live).err(),
+        Some(Error::Untrusted)
+    );
+}

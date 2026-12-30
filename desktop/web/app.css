@@ -90,6 +90,7 @@ button.primary:hover { background: var(--blue-hi) }
 .side { min-width: 0; overflow-wrap: anywhere }
 #identity { margin-block: 7px 22px; font: 14px/1.5 var(--mono) }
 #enter { width: 100%; min-height: 46px }
+#demo { width: 100%; margin-top: 4px; color: var(--blue) }
 #policy { margin-top: 14px; font-size: 14px }
 #dock { display: flex; justify-content: safe center; gap: 10px; overflow-x: auto; scroll-padding-inline: 8px; scrollbar-width: thin; scrollbar-color: var(--hairline) transparent; margin-top: clamp(30px, 7vh, 74px); padding: 8px }
 #dock button { display: flex; flex: 0 0 94px; flex-direction: column; gap: 10px; min-width: 0; padding: 6px 0; color: var(--ink-2); font-size: 13px }

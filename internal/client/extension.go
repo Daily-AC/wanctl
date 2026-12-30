@@ -36,6 +36,7 @@ func (e *extensionConn) Close() error {
 // The fingerprint is a dial precondition and never a presentation field.
 type DesktopDevice struct {
 	Target, Name, Platform string
+	Synthetic, Display     bool
 	pin                    string
 }
 
@@ -71,7 +72,18 @@ func (c *Client) DesktopDevices(ctx context.Context) ([]DesktopDevice, error) {
 			continue
 		}
 		var platform string
-		switch info.Desktop[id] {
+		synth, display := info.Desktop[id], info.Display[id]
+		if display != "darwin" && display != "windows" {
+			display = ""
+		}
+		if synth != "" && display != "" && synth != display {
+			continue
+		}
+		selected := synth
+		if selected == "" {
+			selected = display
+		}
+		switch selected {
 		case "darwin":
 			platform = "macOS"
 		case "windows":
@@ -85,7 +97,7 @@ func (c *Client) DesktopDevices(ctx context.Context) ([]DesktopDevice, error) {
 		if name == "" || len(name) > 256 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 			name = id
 		}
-		devices = append(devices, DesktopDevice{Target: target, Name: name, Platform: platform, pin: pin})
+		devices = append(devices, DesktopDevice{Target: target, Name: name, Platform: platform, pin: pin, Synthetic: synth != "", Display: display != ""})
 		delete(pins, target)
 	}
 	sort.Slice(devices, func(i, j int) bool { return devices[i].Target < devices[j].Target })
