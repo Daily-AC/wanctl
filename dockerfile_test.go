@@ -13,7 +13,7 @@ func TestContainerRuntimeIsPinnedAndNonRoot(t *testing.T) {
 	}
 	dockerfile := string(b)
 	for _, want := range []string{
-		"golang:1.26.11-alpine3.24@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab",
+		"golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef",
 		"alpine:3.24@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b",
 		"adduser -S -D -H -u 10001",
 		"mkdir -p /data /dist",
