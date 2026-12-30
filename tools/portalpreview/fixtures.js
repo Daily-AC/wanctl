@@ -20,6 +20,8 @@
   //   ?scene=oddcode /api/devices 返回一个字典里没有的裸错误码 → 未知码那一路
   //   ?scene=emptylists 令牌/邀请/好友/共享授权四张表全空 → 四处空态那一行
   var scene = new URLSearchParams(location.search).get('scene') || '';
+  var failFirstIdentity = scene === 'me-retry';
+  var deviceNotify = new Map();
 
   // 头像三态。真实端点只对 GitHub 会话返回 avatar_url，header(SSO) 模式不返回，
   // 而图片本身还可能加载失败 —— 三条路在界面上是两种样子，工装要两种都摆得出来。
@@ -87,11 +89,18 @@
     d.wanctl_status = i === 4 ? 'unknown' : (i === 2 ? 'ahead' : (i === 0 || i === 6 ? 'behind' : 'latest'));
   });
 
+  if (scene === 'android-opencu') devices[0].opencu_version = '2.3.4';
+  if (scene === 'many') {
+    for (var n = 1; n <= 40; n++) {
+      var id = 'worker-' + n;
+      devices.push(Object.assign({}, devices[3], {name:id, display_name:id, legacy_name:id}));
+    }
+  }
   // Negative rendering test: simulate a tampered response (same endpoint shape).
   if (scene === 'install-empty') devices[1].opencu_version = '';
   if (scene === 'install-offline') devices[1].online = false;
   if (scene === 'install-behind') { devices[1].wanctl_version='v0.29.0'; devices[1].wanctl_status='behind'; }
-  var installState = {};
+  var installDevice = devices[1].name, installState = {};
   var installScene = scene.replace('install-', '');
   if (['downloading','installing','done','failed','old'].indexOf(installScene) >= 0) installState = {package:'wanctl',version:'v0.31.0-beta.1',stage:installScene === 'old' ? 'failed' : installScene,started:new Date(now).toISOString()};
   if (installScene === 'failed') installState.reason = 'binary directory C:\\Program Files\\wanctl is not writable; run wanctl update with sufficient rights on the device';
@@ -172,6 +181,14 @@
     }
   };
 
+  if (scene === 'noask') {
+    waiting = [];
+    Object.keys(consoles).forEach(function (name) {
+      consoles[name].pending = [];
+      consoles[name].pending_pairings = [];
+    });
+  }
+
   // 形状照抄设备的 eventlog.Event（裁决是设备写的英文原值），以及门户
   // handleDeviceLogs 合并后的样子：同一来源连续的连接带 count 和 first_ts。
   var logs = [
@@ -192,7 +209,10 @@
       namespace: 'acme', provider: 'github', role: role,
       mail: true, relay_origin: 'https://relay.example.com',
       // 形状照抄 githubAvatarURL：同一个源、u/<数字账号 id>、?s=96。
+      // The sweep uses local images to cover both outcomes without contacting GitHub.
       avatar_url: avatar === 'off' ? undefined
+        : avatar === 'preview' ? '/assets/icons/apple-touch-icon.png'
+        : avatar === 'invalid' ? 'data:image/png,invalid'
         : avatar === 'broken' ? 'https://avatars.githubusercontent.com/u/0/nope?s=96'
         : 'https://avatars.githubusercontent.com/u/583231?s=96'
     },
@@ -203,6 +223,14 @@
     '/api/approval-phone': { device: 'bench-02', online: true },
     '/api/devices': { devices: devices, latest_wanctl_version: latestWanctlVersion },
     '/api/pending': { items: waiting },
+    '/api/telemetry/pref': { enabled: false, updated_at: null },
+    '/api/telemetry/summary': {
+      since: ago(86400), until: ago(0), total_events: 27, session_count: 12, session_ok: 11, session_err: 1,
+      transfer_count: 4, bytes_raw: 65536, bytes_wire: 32768, compression_savings_pct: 50, throughput_mbps: 3.75,
+      dial_ms: {count:12, p50_ms:33, p95_ms:105, max_ms:126},
+      first_byte_ms: {count:4, p50_ms:60, p95_ms:114, max_ms:122},
+      lan_attempted: 4, lan_ok: 3, lan_success_rate_pct: 75, hedge_sent: 0, hedge_won: 0
+    },
     '/api/tokens': {
       tokens: [
         { id: 3, label: 'studio', created_at: ago(9 * 86400), expires_at: null },
@@ -289,11 +317,22 @@
       if (p === '/api/acl') return { acl: [] };
     }
     if (p === '/api/access-requests/decide') return {};
-    if (p === '/api/devices/console') { var st = consoles[new URLSearchParams(url.split('?')[1]).get('device')]; if (st) { var android = new URLSearchParams(url.split('?')[1]).get('device') === 'bench-02'; st.info = {platform:android?'android':new URLSearchParams(url.split('?')[1]).get('device') === 'DESKTOP-RQFV0SH-workstation-long' ? 'windows':'linux', adb_pair:android}; if (android && adbState) st.adb = adbState === 'error' ? {state:'error', reason:'connected to adbd on port 41031 but `id` failed: EOF'} : adbState === 'confirm' ? {state:'confirm', reason:'adbd on port 41031 is waiting for someone to allow wanctl\'s key on the device screen'} : {state:adbState}; } }
-    if (p === '/api/devices/console') return consoles[new URLSearchParams(url.split('?')[1]).get('device')] || { mode: 'normal', pending: [], pending_pairings: [], rules: [], trusted: [] };
-    if (p === '/api/devices/install') return installState;
-    if (p === '/api/devices/logs') return { logs: logs.slice().reverse() };
-    if (p === '/api/devices/notify') return { enabled: false };
+    var device = new URLSearchParams(url.split('?')[1]).get('device');
+    if (p === '/api/devices/console') {
+      var st = consoles[device] || { mode: 'normal', pending: [], pending_pairings: [], rules: [], trusted: [] };
+      var android = device === 'bench-02';
+      st.info = {platform: android ? 'android' : device === 'DESKTOP-RQFV0SH-workstation-long' ? 'windows' : device === 'kestrel' ? 'darwin' : 'linux', adb_pair:android};
+      if (android && adbState) {
+        st.adb = { state: adbState };
+        if (adbState === 'error') st.adb.reason = 'connected to adbd on port 41031 but \`id\` failed: EOF';
+        if (adbState === 'confirm') st.adb.reason = "adbd on port 41031 is waiting for someone to allow wanctl's key on the device screen";
+      }
+      return st;
+    }
+    if (p === '/api/devices/install') return device === installDevice ? installState : {};
+    if (p === '/api/devices/logs') return { logs: scene === 'nolog' ? [] : logs.slice().reverse() };
+    if (p === '/api/devices/decide' || p === '/api/devices/identity/accept') return {};
+    if (p === '/api/devices/notify') return deviceNotify.get(device) || { device: device, enabled: false };
     if (p === '/api/users/lookup') return {};
     // POST-only endpoints still need an entry here: match() returning undefined
     // is what produces the preview's 404, before the write branch is reached.
@@ -305,12 +344,20 @@
     return db[p];
   }
 
+  // Preview-only assertions check which capability was requested. Never store payloads.
+  window.previewRequests = [];
   var realFetch = window.fetch.bind(window);
   window.fetch = function (url, opts) {
     url = '' + url;
     // 真正出网的只有 GitHub 的 releases API（下载页要资产大小），让它过。
     if (url.indexOf('http') === 0 && url.indexOf(location.origin) !== 0) return realFetch(url, opts);
 
+    var parsed = new URL(url, location.origin);
+    window.previewRequests.push({ path: parsed.pathname, device: parsed.searchParams.get('device'), method: opts && opts.method || 'GET' });
+    if (failFirstIdentity && parsed.pathname === '/api/me') {
+      failFirstIdentity = false;
+      return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
+    }
     if (scene === 'down' && url.split('?')[0] === '/api/devices') {
       // 形状照抄真代码：门户拿不到中继时走的是 http.Error(w, "relay unreachable: …", 502)
       // —— 纯文本、502、末尾带换行。这里原来编了一个 {"error":"relay_unreachable"} 的
@@ -322,6 +369,13 @@
     if (scene === 'oddcode' && url.split('?')[0] === '/api/devices') {
       return Promise.resolve(new Response('quota_exceeded',
         { status: 429, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
+    }
+    if (url.startsWith('/api/devices/console?') && scene === 'identity') {
+      return Promise.resolve(new Response(JSON.stringify({error:'device_identity_changed', device:devices[0].name,
+        pinned:devices[0].fingerprint, offered:devices[2].fingerprint}), {status:409}));
+    }
+    if (url.startsWith('/api/devices/console?') && scene === 'console-down') {
+      return Promise.resolve(new Response('unreachable', {status:502}));
     }
     var body = match(url);
     if (body === undefined) {
@@ -338,7 +392,31 @@
       // 写操作一律成功。工装不模拟状态机 —— 它是给眼睛看的，
       // 真正的裁决路径由 go test 覆盖。
       var out = { ok: true };
-      if (url.indexOf('/api/devices/install?') === 0) { var ir = JSON.parse(opts.body); installState = {package:ir.package,version:ir.version,stage:'downloading',started:new Date(now).toISOString()}; out = installState; }
+      if (url === '/api/devices/notify') {
+        var notification = JSON.parse(opts.body);
+        out = { device: notification.device, enabled: notification.enabled, updated_at: ago(0) };
+        deviceNotify.set(out.device, out);
+      }
+      if (url.indexOf('/api/devices/install?') === 0) {
+        var ir = JSON.parse(opts.body);
+        installDevice = new URLSearchParams(url.split('?')[1]).get('device');
+        installState = {package:ir.package,version:ir.version,stage:'downloading',started:new Date(now).toISOString()};
+        if (scene === 'install-refused') { installState.stage = 'failed'; installState.reason = 'device busy'; }
+        out = installState;
+      }
+      if (url === '/api/devices/identity/accept') scene = '';
+      if (url === '/api/devices/decide') {
+        var decision = JSON.parse(opts.body);
+        var entries = consoles[decision.device].pending;
+        var index = entries.findIndex(function (e) { return e.id === decision.id; });
+        if (index < 0) return Promise.resolve(new Response('request_gone', {status:404}));
+        var removedEntry = entries.splice(index, 1)[0];
+        if (waiting.includes(removedEntry)) waiting.splice(waiting.indexOf(removedEntry), 1);
+      }
+      if (url === '/api/telemetry/pref') {
+        out = {enabled: JSON.parse(opts.body).enabled, updated_at: ago(0)};
+        db[url] = out;
+      }
       if (url.indexOf('/api/devices/remove') === 0) {
         var removed = JSON.parse(opts.body).device;
         for (var i = devices.length - 1; i >= 0; i--) if (devices[i].name === removed) devices.splice(i, 1);

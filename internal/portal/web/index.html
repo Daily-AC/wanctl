@@ -14,11 +14,9 @@
 <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/app.css?v=__V__">
 </head>
-<body>
+<body class="portal">
 
-<!-- 头部。字标、你是谁、三个次级控件。
-     以前这里还有一只卡通盾牌吉祥物、一个通用小人头像、和一行 "cream & cute"
-     的副标 —— 全部退役（DESIGN.md §6.2：没有图形标记，只有字标）。 -->
+<!-- Account, device search, release notes, language and settings. -->
 <header class="top">
   <button class="brand" id="home"><svg class="mk" viewBox="0 0 32 32" aria-hidden="true"><path d="M5.6 12.4 10.2 21.8 15.2 14.6 19.6 21.8 26.4 7.6" fill="none" stroke="currentColor" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round"/></svg>wanctl</button>
   <!-- 谁在用。以前这里是命名空间 + 一串指纹 —— 指纹属于机器和控制端，
@@ -33,6 +31,11 @@
     <span class="ns" id="ns" hidden></span>
   </div>
   <div class="tools">
+    <button class="chip" id="jump" aria-haspopup="dialog" aria-controls="jumpSheet" aria-keyshortcuts="Meta+K Control+K"
+            data-lbl-en="Find a device" data-lbl-zh="查找设备" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      <kbd>⌘K</kbd>
+    </button>
     <button class="chip" id="ver" hidden></button>
     <button class="chip" id="lang">中文</button>
     <button class="chip icon" id="gear" data-lbl-en="Settings" data-lbl-zh="设置" aria-label="Settings">
@@ -46,129 +49,45 @@
 
 <main>
 
-  <!-- ══ 主屏：设备。门户只做这一件事，其余全在齿轮后面 ══ -->
+  <!-- Only the selected device owns an active console. -->
   <section class="view show" data-view="devices">
-
-    <!-- 跨设备聚合的待审批。产品的命题是「你不点头，什么都不会跑」，
-         所以打开门户第一眼该是「有没有人在等我」，而不是「我有几台机器」。
-         没人等你时这块整个不出现（.asks:empty{display:none}）。 -->
-    <div class="asks" id="asks"></div>
-
-    <div class="vhead"><h1 data-en="Devices" data-zh="设备">Devices</h1></div>
-    <div class="grid" id="grid"></div>
-    <div id="onboard" hidden></div>
-  </section>
-
-  <!-- ══ 设备下钻 ══ -->
-  <section class="view" data-view="device">
-    <button class="back" id="back">
-      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m15 18-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span data-en="Devices" data-zh="设备">Devices</span>
-    </button>
-
-    <div class="dhead">
-      <h1 id="dName">—</h1>
-      <!-- 别名当显示名时，原名紧跟在旁边：别名可以更好记，但不能把机器的身份藏起来。 -->
-      <span class="real" id="dReal" hidden></span>
-      <!-- 执行模式是这台设备的一个属性，不是一个页面。以前它独占一个 tab。
-           这里曾是原生 <select>。macOS Chrome 把它的下拉弹成一张系统菜单：
-           浮在胶囊的左上方、盖住设备名，跟这一行的其它控件不是一套东西。
-           所以自绘一张贴着胶囊下沿开的菜单，行为跟那个 select 逐条对齐。 -->
-      <div class="modemenu" id="dModeWrap">
-        <button type="button" class="modesel" id="dMode" aria-haspopup="listbox" aria-expanded="false" aria-controls="dModeList">
-          <!-- 胶囊上的字跟着当前模式走，双语仍旧走 data-en/data-zh，
-               由 app.js 的 setModeUI 从选中那条上抄过来，不另开一份字典。 -->
-          <span id="dModeLbl" data-en="Ask me" data-zh="逐条确认">Ask me</span>
-          <svg class="cv" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true"><path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div id="onboard" class="blank"><span data-en="Loading…" data-zh="加载中…">Loading…</span></div>
+    <div id="gallery" hidden>
+      <button id="allWaiting" class="pending-link" aria-haspopup="dialog" hidden></button>
+      <div class="carousel" id="carousel">
+        <button class="arrow prev" id="prevDevice" data-lbl-en="Previous device" data-lbl-zh="上一台设备">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
         </button>
-        <ul class="modelist" id="dModeList" role="listbox" aria-labelledby="dMode" hidden>
-          <li class="modeopt" role="option" data-v="normal" aria-selected="true" tabindex="-1">
-            <svg class="ck" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m5 13 4 4 10-10" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span data-en="Ask me" data-zh="逐条确认">Ask me</span>
-          </li>
-          <li class="modeopt" role="option" data-v="bypass" aria-selected="false" tabindex="-1">
-            <svg class="ck" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m5 13 4 4 10-10" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span data-en="Allow all" data-zh="全放行">Allow all</span>
-          </li>
-        </ul>
+        <div class="track" id="track">
+          <div class="slide" id="slide">
+            <div class="stage" id="stage"></div>
+            <div class="device-side">
+              <div class="identity" aria-live="polite" aria-atomic="true">
+                <h1 id="dName"></h1>
+                <span class="real mono" id="dReal" hidden></span>
+                <button id="dInfo" class="device-meta" aria-haspopup="dialog">
+                  <span class="dot" id="dDot"></span>
+                  <span id="dStatus"></span>
+                  <span id="dShared" hidden></span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                </button>
+              </div>
+              <div class="device-actions" id="dActions">
+                <button class="tab" data-tab="asks" hidden><span id="waitingLabel"></span><span id="nWait" hidden></span></button>
+                <button class="tab" data-tab="trust" hidden data-en="Trust &amp; rules" data-zh="信任与规则">Trust &amp; rules</button>
+                <button class="tab" data-tab="log" hidden><span id="logLabel"></span></button>
+                <button class="tab" data-tab="versions" id="dPackages" hidden><span data-en="Install &amp; upgrade" data-zh="安装与升级"></span><span id="upgradeNote"></span></button>
+                <button class="tab" data-tab="settings" id="dGear" hidden data-en="Device settings" data-zh="设备设置">Device settings</button>
+                <button class="tab" id="dRetry" hidden data-en="Check connection" data-zh="重新检查连接">Check connection</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <button class="arrow next" id="nextDevice" data-lbl-en="Next device" data-lbl-zh="下一台设备">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
       </div>
-      <button class="chip icon" id="dGear" data-lbl-en="Device settings" data-lbl-zh="设备设置" aria-label="Device settings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-          <circle cx="12" cy="12" r="3"/>
-        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke-linejoin="round"/>
-        </svg>
-      </button>
-      <span class="fp" id="dFp"></span>
-    </div>
-
-    <dl class="device-versions">
-      <div><dt>wanctl</dt><dd id="dWanctlVersion"></dd><button class="btn ghost" id="dUpgrade" hidden data-en="Upgrade" data-zh="升级">Upgrade</button></div>
-      <div id="dOpenCURow" hidden><dt>OpenCU</dt><dd id="dOpenCUVersion"></dd><button class="btn ghost" id="dOpenCUInstall" hidden></button></div>
-    </dl>
-    <p class="install-status" id="dInstallHint" hidden></p>
-    <p class="install-status" id="dInstallProgress" role="status" aria-live="polite" hidden></p>
-    <p class="lead" id="dShared" hidden></p>
-
-    <div class="tabs">
-      <button class="tab on" data-tab="asks"><span data-en="Waiting" data-zh="待审批">Waiting</span><span class="n" id="nWait" hidden>0</span></button>
-      <button class="tab" data-tab="trust" data-en="Trust &amp; rules" data-zh="信任与规则">Trust &amp; rules</button>
-      <button class="tab" data-tab="log" data-en="Activity" data-zh="活动">Activity</button>
-    </div>
-
-    <div class="pane show" data-pane="asks">
-      <div class="asks" id="dAsks"></div>
-      <div class="blank" id="dBlank" hidden></div>
-    </div>
-
-    <div class="pane" data-pane="trust">
-      <!-- 「谁能进」和「进来能做什么」是同一件事的两半，以前拆成两个 tab。 -->
-      <h2 data-en="Trusted controllers" data-zh="已信任的控制端">Trusted controllers</h2>
-      <p class="tcap" data-en="Who can drive this device. Revoke at any time."
-                      data-zh="谁能远程控制这台设备。可随时撤销。">Who can drive this device. Revoke at any time.</p>
-      <table>
-        <thead><tr>
-          <th data-en="Controller" data-zh="控制端">Controller</th>
-          <th data-en="Fingerprint" data-zh="指纹">Fingerprint</th>
-          <th data-en="Last seen" data-zh="最近">Last seen</th>
-          <th></th>
-        </tr></thead>
-        <tbody id="trusted"></tbody>
-      </table>
-
-      <div class="vhead" style="margin:34px 0 12px">
-        <h2 data-en="Rules" data-zh="规则">Rules</h2>
-        <button class="btn soft" id="rAdd" data-en="Add rule" data-zh="加规则">Add rule</button>
-      </div>
-      <p class="tcap" data-en="A rule covers one command, not one machine. Anything it matches runs without asking."
-                      data-zh="规则管的是一条命令，不是一台机器。命中的操作直接放行，不再问你。">A rule covers one command, not one machine.</p>
-      <table>
-        <thead><tr>
-          <th data-en="Kind" data-zh="类型">Kind</th>
-          <th data-en="Pattern" data-zh="模式">Pattern</th>
-          <th data-en="Scope" data-zh="作用域">Scope</th>
-          <th></th>
-        </tr></thead>
-        <tbody id="rules"></tbody>
-      </table>
-    </div>
-
-    <div class="pane" data-pane="log">
-      <div class="vhead" style="margin-bottom:12px">
-        <h2 data-en="Activity" data-zh="活动">Activity</h2>
-        <button class="btn soft" id="logReload" data-en="Refresh" data-zh="刷新">Refresh</button>
-      </div>
-      <p class="tcap" data-en="Every command and file operation on this device, newest first."
-                      data-zh="这台设备每一次命令与文件操作的裁决与结果，从新到旧。">Every command and file operation on this device, newest first.</p>
-      <table>
-        <thead><tr>
-          <th data-en="When" data-zh="时间">When</th>
-          <th data-en="What" data-zh="内容">What</th>
-          <th data-en="From" data-zh="来源">From</th>
-          <th data-en="Verdict" data-zh="裁决">Verdict</th>
-          <th data-en="Exit" data-zh="退出码">Exit</th>
-        </tr></thead>
-        <tbody id="devlog"></tbody>
-      </table>
+      <nav class="dock" id="grid" data-lbl-en="Devices" data-lbl-zh="设备"></nav>
     </div>
   </section>
 
@@ -447,89 +366,196 @@
     </div>
   </section>
 
-  <!-- ══ 设备设置。齿轮在哪一层就是哪一层的设置。 ══ -->
-  <section class="view" data-view="devsettings">
-    <div style="max-width:44rem">
-      <button class="back" id="dsClose">
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m15 18-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span data-en="Done" data-zh="完成">Done</span>
-      </button>
-      <div class="vhead"><h1 id="dsName">—</h1></div>
+</main>
 
-      <div class="card">
-        <div class="row">
-          <span class="txt">
-            <b data-en="Alias" data-zh="别名"></b><br>
-            <span class="dim" data-en="Your own name for this device. It works wherever the device name does, --target included."
-                              data-zh="你给这台设备起的名字。设备名能用的地方它都能用，包括 --target。"></span>
-          </span>
-        </div>
-        <div class="row fieldrow">
-          <input id="dsAliasIn" type="text" maxlength="40" autocomplete="off" spellcheck="false">
-          <button class="btn" id="dsAliasSave" data-en="Save" data-zh="保存"></button>
+<div class="ov" id="jumpSheet" role="dialog" aria-modal="true" aria-labelledby="jumpTitle">
+  <div class="modal jump-panel">
+    <div class="sheet-head">
+      <h2 id="jumpTitle" data-en="Find a device" data-zh="查找设备">Find a device</h2>
+      <button class="btn ghost" id="jumpClose" data-en="Cancel" data-zh="取消">Cancel</button>
+    </div>
+    <input type="search" id="jumpInput" role="combobox" aria-autocomplete="list" aria-expanded="true"
+           aria-labelledby="jumpTitle" aria-controls="jumpList" autocomplete="off" spellcheck="false">
+    <div class="sbody" id="jumpList" role="listbox" aria-labelledby="jumpTitle"></div>
+    <p id="jumpEmpty" class="blank" hidden data-en="No matching devices" data-zh="没有匹配的设备"></p>
+  </div>
+</div>
+
+<div class="ov" id="deviceSheet" role="dialog" aria-modal="true" aria-labelledby="panelTitle dsName">
+  <div class="modal sheet device-panel">
+    <div class="sheet-head">
+      <div>
+        <h2 id="panelTitle"></h2>
+        <span id="dsName"></span>
+      </div>
+      <button class="btn ghost" id="dsClose" data-en="Done" data-zh="完成">Done</button>
+    </div>
+    <div class="sbody" id="panelBody">
+      <div id="panelIdentity">
+        <span class="fp" id="dFp"></span>
+        <p id="shareNotice" hidden></p>
+      </div>
+      <div class="dhead" id="policy" hidden>
+        <span data-en="Approval mode" data-zh="审批模式">Approval mode</span>
+        <div class="modemenu" id="dModeWrap">
+          <button type="button" class="modesel" id="dMode" aria-haspopup="listbox" aria-expanded="false" aria-controls="dModeList">
+            <!-- 胶囊上的字跟着当前模式走，双语仍旧走 data-en/data-zh，
+                 由 app.js 的 setModeUI 从选中那条上抄过来，不另开一份字典。 -->
+            <span id="dModeLbl" data-en="Ask me" data-zh="逐条确认">Ask me</span>
+            <svg class="cv" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true"><path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <ul class="modelist" id="dModeList" role="listbox" aria-labelledby="dMode" hidden>
+            <li class="modeopt" role="option" data-v="normal" aria-selected="true" tabindex="-1">
+              <svg class="ck" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m5 13 4 4 10-10" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span data-en="Ask me" data-zh="逐条确认">Ask me</span>
+            </li>
+            <li class="modeopt" role="option" data-v="bypass" aria-selected="false" tabindex="-1">
+              <svg class="ck" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m5 13 4 4 10-10" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span data-en="Allow all" data-zh="全放行">Allow all</span>
+            </li>
+          </ul>
         </div>
       </div>
-
-      <div class="card" id="dsAdb" hidden>
-        <h2 data-en="ADB" data-zh="ADB 无线调试">ADB</h2>
-        <!-- 常驻状态（v0.20.2）：agent 自己探 adb，门户和手机 App 显示同一套状态。
-             旧 agent 不报状态，这一行藏起来，配对表单直接摆出来。 -->
-        <div class="row adb-state" id="dsAdbState" hidden>
-          <span class="dot" id="dsAdbDot"></span>
-          <svg class="adb-ok" id="dsAdbOk" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" hidden><circle cx="10" cy="10" r="10"/><path d="m5.6 10.3 3 3 5.8-6.2" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span class="txt"><b id="dsAdbHead"></b><br><span class="dim" id="dsAdbSay"></span>
-            <details class="adb-why" id="dsAdbWhy" hidden><summary data-en="Details" data-zh="详情"></summary><code id="dsAdbReason"></code></details></span>
-          <button class="btn" id="dsAdbRepair" type="button"></button>
-        </div>
-        <div id="dsAdbPairBox">
-          <p class="note" data-en="On the phone, connect to Wi-Fi and open Developer options → Wireless debugging → Pair device with pairing code. Keep that dialog open and enter its port and six-digit code here."
-             data-zh="手机连接 Wi-Fi 后，打开「开发者选项 → 无线调试 → 使用配对码配对设备」。保持弹窗打开，在这里填写弹窗中的端口和六位配对码。"></p>
-          <form id="dsAdbForm" class="adb-pair-form">
-            <label><span data-en="Pairing port" data-zh="配对端口"></span><input id="dsAdbPort" type="text" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" required autocomplete="off" placeholder="37129"></label>
-            <label><span data-en="Pairing code" data-zh="六位配对码"></span><input id="dsAdbCode" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off"></label>
-            <button class="btn" id="dsAdbSubmit" type="submit" data-en="Pair" data-zh="配对"></button>
-          </form>
-          <p class="note" data-en="Use the port in the pairing dialog, not the connection port on the Wireless debugging page."
-             data-zh="注意使用配对弹窗的端口，不是无线调试首页的连接端口。"></p>
-        </div>
-        <p class="note" id="dsAdbResult" role="status" aria-live="polite"></p>
+      <div class="pane" data-pane="all">
+        <div class="asks" id="asks"></div>
+      </div>
+      <div class="pane" data-pane="asks">
+        <div class="asks" id="dAsks"></div>
+        <div class="blank" id="dBlank" hidden></div>
       </div>
 
-      <div class="card" id="dsPhone" hidden>
-        <div class="row">
-          <span class="txt" id="dsPhoneTxt"></span>
-          <button class="sw" id="dsPhoneSw"></button>
+      <div class="pane" data-pane="trust">
+        <!-- 「谁能进」和「进来能做什么」是同一件事的两半，以前拆成两个 tab。 -->
+        <h2 data-en="Trusted controllers" data-zh="已信任的控制端">Trusted controllers</h2>
+        <p class="tcap" data-en="Who can drive this device. Revoke at any time."
+                        data-zh="谁能远程控制这台设备。可随时撤销。">Who can drive this device. Revoke at any time.</p>
+        <table>
+          <thead><tr>
+            <th data-en="Controller" data-zh="控制端">Controller</th>
+            <th data-en="Fingerprint" data-zh="指纹">Fingerprint</th>
+            <th data-en="Last seen" data-zh="最近">Last seen</th>
+            <th></th>
+          </tr></thead>
+          <tbody id="trusted"></tbody>
+        </table>
+
+        <div class="vhead" style="margin:34px 0 12px">
+          <h2 data-en="Rules" data-zh="规则">Rules</h2>
+          <button class="btn soft" id="rAdd" data-en="Add rule" data-zh="加规则">Add rule</button>
         </div>
-        <p class="note" id="dsPhoneNote"></p>
+        <p class="tcap" data-en="A rule covers one command, not one machine. Anything it matches runs without asking."
+                        data-zh="规则管的是一条命令，不是一台机器。命中的操作直接放行，不再问你。">A rule covers one command, not one machine.</p>
+        <table>
+          <thead><tr>
+            <th data-en="Kind" data-zh="类型">Kind</th>
+            <th data-en="Pattern" data-zh="模式">Pattern</th>
+            <th data-en="Scope" data-zh="作用域">Scope</th>
+            <th></th>
+          </tr></thead>
+          <tbody id="rules"></tbody>
+        </table>
       </div>
 
-      <div class="card" id="dsNotify" hidden>
-        <div class="row">
-          <span class="txt" id="dsNotifyTxt"></span>
-          <button class="sw" id="dsNotifySw"></button>
+      <div class="pane" data-pane="log">
+        <div class="vhead log-head">
+          <button class="btn soft" id="logReload" data-en="Refresh" data-zh="刷新">Refresh</button>
         </div>
-        <p class="note" id="dsNotifyHealth"></p>
+        <p class="tcap" data-en="Every command and file operation on this device, newest first."
+                        data-zh="这台设备每一次命令与文件操作的裁决与结果，从新到旧。">Every command and file operation on this device, newest first.</p>
+        <table>
+          <thead><tr>
+            <th data-en="When" data-zh="时间">When</th>
+            <th data-en="What" data-zh="内容">What</th>
+            <th data-en="From" data-zh="来源">From</th>
+            <th data-en="Verdict" data-zh="裁决">Verdict</th>
+            <th data-en="Exit" data-zh="退出码">Exit</th>
+          </tr></thead>
+          <tbody id="devlog"></tbody>
+        </table>
       </div>
+      <div class="pane" data-pane="versions">
+        <dl class="device-versions">
+          <div><dt>wanctl</dt><dd id="dWanctlVersion"></dd><button class="btn ghost" id="dUpgrade" hidden data-en="Upgrade" data-zh="升级">Upgrade</button></div>
+          <div id="dOpenCURow" hidden><dt>OpenCU</dt><dd id="dOpenCUVersion"></dd><button class="btn ghost" id="dOpenCUInstall" hidden></button></div>
+        </dl>
+        <p class="install-status" id="dInstallHint" hidden></p>
+        <p class="install-status" id="dInstallProgress" role="status" aria-live="polite" hidden></p>
+      </div>
+      <div class="pane" data-pane="settings">
+        <div class="card">
+          <div class="row">
+            <span class="txt">
+              <b data-en="Alias" data-zh="别名"></b><br>
+              <span class="dim" data-en="Your own name for this device. It works wherever the device name does, --target included."
+                                data-zh="你给这台设备起的名字。设备名能用的地方它都能用，包括 --target。"></span>
+            </span>
+          </div>
+          <div class="row fieldrow">
+            <input data-lbl-en="Alias" data-lbl-zh="别名" id="dsAliasIn" type="text" maxlength="40" autocomplete="off" spellcheck="false">
+            <button class="btn soft" id="dsAliasSave" data-en="Save" data-zh="保存"></button>
+          </div>
+        </div>
 
-      <div class="card">
-        <div class="row">
-          <span class="txt">
-            <b data-en="Remove this device" data-zh="解除设备"></b><br>
-            <span class="dim" data-en="It leaves your namespace. Running wanctl on it again brings it back."
-                              data-zh="它会离开你的命名空间。在那台机器上重新运行 wanctl 可再次纳管。"></span>
-          </span>
-          <button class="btn danger" id="dsRemove" data-en="Remove" data-zh="解除"></button>
+        <div class="card" id="dsAdb" hidden>
+          <h2 data-en="ADB" data-zh="ADB 无线调试">ADB</h2>
+          <!-- 常驻状态（v0.20.2）：agent 自己探 adb，门户和手机 App 显示同一套状态。
+               旧 agent 不报状态，这一行藏起来，配对表单直接摆出来。 -->
+          <div class="row adb-state" id="dsAdbState" hidden>
+            <span class="dot" id="dsAdbDot"></span>
+            <svg class="adb-ok" id="dsAdbOk" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" hidden><circle cx="10" cy="10" r="10"/><path d="m5.6 10.3 3 3 5.8-6.2" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="txt"><b id="dsAdbHead"></b><br><span class="dim" id="dsAdbSay"></span>
+              <details class="adb-why" id="dsAdbWhy" hidden><summary data-en="Details" data-zh="详情"></summary><code id="dsAdbReason"></code></details></span>
+            <button class="btn" id="dsAdbRepair" type="button"></button>
+          </div>
+          <div id="dsAdbPairBox">
+            <p class="note" data-en="On the phone, connect to Wi-Fi and open Developer options → Wireless debugging → Pair device with pairing code. Keep that dialog open and enter its port and six-digit code here."
+               data-zh="手机连接 Wi-Fi 后，打开「开发者选项 → 无线调试 → 使用配对码配对设备」。保持弹窗打开，在这里填写弹窗中的端口和六位配对码。"></p>
+            <form id="dsAdbForm" class="adb-pair-form">
+              <label><span data-en="Pairing port" data-zh="配对端口"></span><input id="dsAdbPort" type="text" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" required autocomplete="off" placeholder="37129"></label>
+              <label><span data-en="Pairing code" data-zh="六位配对码"></span><input id="dsAdbCode" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off"></label>
+              <button class="btn" id="dsAdbSubmit" type="submit" data-en="Pair" data-zh="配对"></button>
+            </form>
+            <p class="note" data-en="Use the port in the pairing dialog, not the connection port on the Wireless debugging page."
+               data-zh="注意使用配对弹窗的端口，不是无线调试首页的连接端口。"></p>
+          </div>
+          <p class="note" id="dsAdbResult" role="status" aria-live="polite"></p>
+        </div>
+
+        <div class="card" id="dsPhone" hidden>
+          <div class="row">
+            <span class="txt" id="dsPhoneTxt"></span>
+            <button class="sw" id="dsPhoneSw" role="switch" aria-checked="false" aria-labelledby="dsPhoneTxt"></button>
+          </div>
+          <p class="note" id="dsPhoneNote"></p>
+        </div>
+
+        <div class="card" id="dsNotify" hidden>
+          <div class="row">
+            <span class="txt" id="dsNotifyTxt"></span>
+            <button class="sw" id="dsNotifySw" role="switch" aria-checked="false" aria-labelledby="dsNotifyTxt"></button>
+          </div>
+          <p class="note" id="dsNotifyHealth"></p>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <span class="txt">
+              <b data-en="Remove this device" data-zh="解除设备"></b><br>
+              <span class="dim" data-en="It leaves your namespace. Running wanctl on it again brings it back."
+                                data-zh="它会离开你的命名空间。在那台机器上重新运行 wanctl 可再次纳管。"></span>
+            </span>
+            <button class="btn danger" id="dsRemove" data-en="Remove" data-zh="解除"></button>
+          </div>
         </div>
       </div>
     </div>
-  </section>
-
-</main>
+  </div>
+</div>
 
 <!-- ══ 更新日志。以前它是一个顶级导航项 —— 一年看几次的东西不配。 ══ -->
-<div class="ov" id="clSheet">
+<div class="ov" id="clSheet" role="dialog" aria-modal="true" aria-labelledby="clTitle">
   <div class="modal sheet">
-    <div class="vhead"><h1 data-en="Release notes" data-zh="更新日志">Release notes</h1></div>
+    <div class="vhead"><h1 id="clTitle" data-en="Release notes" data-zh="更新日志">Release notes</h1></div>
     <!-- 只有这一层滚。标题和「完成」钉住 —— 以前整块浮层是内容高的，
          于是手机上「完成」压在十几张版本卡底下，要滚到最后才够得着。 -->
     <div class="sbody" id="cl"></div>
@@ -540,7 +566,7 @@
 </div>
 
 <!-- ══ 确认 / 表单 / 配对 ══ -->
-<div class="ov" id="ask">
+<div class="ov" id="ask" role="dialog" aria-modal="true" aria-labelledby="askT">
   <div class="modal">
     <h2 id="askT"></h2>
     <!-- 只有 .mbody 会滚。标题和那排按钮钉住 —— 更新日志那张浮层已经是这个形状，
@@ -554,7 +580,7 @@
   </div>
 </div>
 
-<div class="ov" id="form">
+<div class="ov" id="form" role="dialog" aria-modal="true" aria-labelledby="formT">
   <div class="modal">
     <h2 id="formT"></h2>
     <div class="mbody"><div class="form" id="formF"></div></div>
@@ -566,9 +592,9 @@
 </div>
 
 <!-- 从 AI 的拒绝消息里点进来的配对确认。 -->
-<div class="ov" id="pair">
+<div class="ov" id="pair" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
   <div class="modal">
-    <h2 data-en="A controller wants in" data-zh="控制端想连进来">A controller wants in</h2>
+    <h2 id="pairTitle" data-en="A controller wants in" data-zh="控制端想连进来">A controller wants in</h2>
     <div class="mbody">
       <p id="pairM"></p>
       <dl class="kv" id="pairKV"></dl>
@@ -580,7 +606,7 @@
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <script src="/assets/app.js?v=__V__"></script>
 </body>

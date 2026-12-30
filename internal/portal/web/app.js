@@ -27,8 +27,24 @@
      与官网 site/assets/app.js 同一套机制。 */
   var T = {
     en: {
+      owner: 'Owner', sharedUse: 'Use access', sharedManage: 'Management access',
+      deviceInfo: 'Device details', console: 'Open console', checkIdentity: 'Review identity',
+      activity: 'Activity', viewActivity: 'View activity', recent: 'Recent activity',
+      review: 'Review requests', requests: 'Waiting', trust: 'Trust & rules', allWaiting: 'All requests',
+      pendingCount: function (n) { return n === 1 ? '1 request waiting' : n + ' requests waiting'; },
+      onDevices: function (n) { return n === 1 ? 'on 1 device' : 'on ' + n + ' devices'; },
+      lastSeen: 'Last seen', noContact: 'Last seen unknown', retry: 'Try again', stillOffline: 'Still offline',
+      packageTitle: 'Install & upgrade', deviceSettings: 'Device settings', modeNormal: 'Ask me', modeBypass: 'Allow all',
+      quickHint: 'Device name, alias, ID or owner', ambiguous: 'This name is shared by several devices. In the CLI, specify',
+      phoneRole: 'Approval phone', phoneStandby: 'Approvals off', phoneLost: 'Approvals offline',
+      checking: 'Checking…', unavailable: 'Unavailable', unreported: 'Not reported', virtualScreen: 'Virtual display',
+      consoleReady: 'Console connected', managePhone: 'Manage phone',
+      logError: 'Could not load activity', controller: 'Controller pairing',
+      installBusy: 'Installing…', installFailure: 'Install failed',
+      disconnected: 'Console unavailable', changed: 'Identity changed',
+
       never: 'never', justNow: 'just now', min: 'm ago', hour: 'h ago', day: 'd ago',
-      offline: 'offline', online: 'online', waiting: 'waiting', shared: 'shared by',
+      offline: 'Offline', online: 'Online', waiting: 'waiting', shared: 'shared by',
       noDevices: 'No devices yet.',
       firstDevice: 'Install wanctl on a machine, then run it there to bring it in.',
       install: 'Install',
@@ -37,6 +53,7 @@
       noneOnDevice: 'Nothing waiting on this device.',
       cantReach: 'Cannot reach this device — it may be offline.',
       cantList: 'Cannot reach the relay, so the device list is unavailable. Nothing has been removed.',
+      cantIdentify: 'Account details unavailable', identityRetry: 'We’ll try again automatically.',
       kind: { exec: 'command', 'exec-elevated': 'ELEVATED command', read: 'read a file', write: 'write a file', logs: 'read the event log' },
       wantsTo: function (d) { return d; },
       from: 'from', cwd: 'in',
@@ -55,12 +72,12 @@
       idAccept: 'I reinstalled it — accept',
       idAcceptT: 'Accept the new identity?',
       idAcceptM: 'Run wanctl on that machine and check the fingerprint it prints matches the new one here, then confirm.',
-      roConsole: 'Only the owner can answer this.',
-      roBanner: function (o) { return 'Shared with you by ' + o + '. Approvals and activity belong to the owner; use the CLI or MCP for what you were granted.'; },
+      roConsole: 'Only the owner or a manager can answer this.',
+      roBanner: function (o) { return 'Shared with you by ' + o + '. You can view activity here and use the device through CLI or MCP. Ask the owner to manage approvals and rules.'; },
       // 能管的那一台。第一句先说清这是谁的机器 —— 底下这一屏和自己的设备
       // 一模一样，不说的话你会以为在管自己的。
       manageBanner: function (o) { return "You are managing " + o + "'s device. Approvals, trust, rules and mode here are the same ones the owner sees, and apply to everyone using it. Only " + o + ' can rename or unbind it.'; },
-      roGuard: 'Shared device, read-only. Ask the owner.',
+      roGuard: 'This action needs additional access. Ask the owner.',
       allowed: 'Allowed', refused: 'Refused',
       trusted: 'Trusted', refusedPair: 'Refused',
       webConsole: 'this portal', revoke: 'Revoke', remove: 'Remove', del: 'Delete',
@@ -174,7 +191,7 @@
       dlDesktopSub: 'The installer carries the release public key and checks the signature, size and SHA-256 before it writes anything.',
       dlJoin: 'Point it at this instance (once; change it later with wanctl config)',
       dlAll: 'All builds',
-      pairOwnerOnly: function (o) { return 'This device is shared with you by ' + o + '. Only the owner can add a controller to its allow-list — forward this link to them.'; },
+      pairOwnerOnly: function (o) { return 'This device is shared with you by ' + o + '. Forward this link to the owner or a manager to approve the pairing.'; },
       ok: 'Got it', trustedNow: 'Trusted. Ask the AI to run the command again.',
       telOn: 'Cloud telemetry — on', telOff: 'Cloud telemetry — off',
       telOnHint: 'Uploading sanitized metrics to your own relay while keeping local metrics.jsonl.',
@@ -189,6 +206,22 @@
       telDial: 'Dial', telFirstByte: 'First byte', telChunk: 'Chunk'
     },
     zh: {
+      owner: '自有', sharedUse: '可使用', sharedManage: '可管理',
+      deviceInfo: '设备详情', console: '打开控制台', checkIdentity: '核对设备身份',
+      activity: '活动日志', viewActivity: '查看活动日志', recent: '最近活动',
+      review: '处理待审批', requests: '待审批', trust: '信任与规则', allWaiting: '全部待审批',
+      pendingCount: function (n) { return n + ' 项待审批'; },
+      onDevices: function (n) { return '涉及 ' + n + ' 台设备'; },
+      lastSeen: '上次在线', noContact: '上次在线时间未知', retry: '重试', stillOffline: '设备仍然离线',
+      packageTitle: '安装与升级', deviceSettings: '设备设置', modeNormal: '逐条确认', modeBypass: '全放行',
+      quickHint: '设备名、别名、ID 或所属用户', ambiguous: '多台设备同名，请在 CLI 中指定',
+      phoneRole: '审批手机', phoneStandby: '未设为审批手机', phoneLost: '审批手机离线',
+      checking: '检查中…', unavailable: '暂不可用', unreported: '未上报', virtualScreen: '后台虚拟屏',
+      consoleReady: '控制台已连接', managePhone: '管理手机',
+      logError: '暂时无法读取活动', controller: '控制端配对',
+      installBusy: '安装中…', installFailure: '安装失败',
+      disconnected: '控制台暂不可用', changed: '设备身份已变化',
+
       never: '从未', justNow: '刚刚', min: ' 分钟前', hour: ' 小时前', day: ' 天前',
       offline: '离线', online: '在线', waiting: '在等你', shared: '来自',
       noDevices: '还没有设备。',
@@ -199,6 +232,7 @@
       noneOnDevice: '这台设备没有待审批。',
       cantReach: '连不上这台设备，它可能不在线。',
       cantList: '连不上中继，暂时列不出设备。什么都没有丢。',
+      cantIdentify: '暂时无法读取账号信息', identityRetry: '稍后会自动重试。',
       kind: { exec: '命令', 'exec-elevated': '提权命令', read: '读取文件', write: '写入文件', logs: '读取事件日志' },
       wantsTo: function (d) { return d; },
       from: '来自', cwd: '工作目录',
@@ -217,12 +251,12 @@
       idAccept: '是我重装的，接受新身份',
       idAcceptT: '接受新的设备身份？',
       idAcceptM: '先到那台机器上跑一次 wanctl，核对它打印的指纹跟这里的新指纹一致，再确认。',
-      roConsole: '只有设备主人能回答。',
-      roBanner: function (o) { return o + ' 把这台设备共享给你。审批和活动属于设备主人；你被授予的操作请直接用 CLI 或 MCP。'; },
+      roConsole: '只有设备主人或管理者能回答。',
+      roBanner: function (o) { return o + ' 把这台设备共享给你。你可以在这里查看活动，通过 CLI 或 MCP 使用设备。审批和规则由设备主人或管理者处理。'; },
       // 能管的那一台。第一句先说清这是谁的机器 —— 底下这一屏和自己的设备
       // 一模一样，不说的话你会以为在管自己的。
       manageBanner: function (o) { return '你正在管理 ' + o + ' 的设备。这里的审批、信任、规则和模式就是设备主人看到的那一套，对所有使用者一起生效。改名和解绑仍然只有 ' + o + ' 能做。'; },
-      roGuard: '共享设备只读，请联系设备主人。',
+      roGuard: '当前权限不支持此操作，请联系设备主人。',
       allowed: '已允许', refused: '已拒绝',
       trusted: '已信任', refusedPair: '已拒绝',
       webConsole: '本门户', revoke: '撤销', remove: '解除', del: '删除',
@@ -349,7 +383,7 @@
       dlDesktopSub: '安装脚本自带发布公钥，落盘前核对签名、大小和 SHA-256，核不上就不装。',
       dlJoin: '装完接入这个实例（一次配置，之后 wanctl config 随时改）',
       dlAll: '全部构建产物',
-      pairOwnerOnly: function (o) { return '这台设备是 ' + o + ' 共享给你的。把新控制端加进白名单只能由设备主人来做 —— 请把这条链接原样转给 ta。'; },
+      pairOwnerOnly: function (o) { return '这台设备是 ' + o + ' 共享给你的。请将此链接转给设备主人或管理者确认配对。'; },
       ok: '知道了', trustedNow: '已信任。回去让 AI 再跑一次命令。',
       telOn: '云端遥测 —— 已开启', telOff: '云端遥测 —— 已关闭',
       telOnHint: '正在向你自己的中继上传脱敏指标，同时保留本机 metrics.jsonl。',
@@ -430,8 +464,8 @@
     try { e.data = JSON.parse(text); } catch (_) {}
     return e;
   }
-  function jget(u) {
-    return fetch(u).then(function (r) {
+  function jget(u, signal) {
+    return fetch(u, { signal: signal }).then(function (r) {
       if (!r.ok) return r.text().then(function (x) { throw httpErr(r.status, x); });
       return r.json();
     });
@@ -542,23 +576,72 @@
   }
 
   /* ── 确认 / 表单 ─────────────────────────────────────────────────── */
+  // Device sheets can open a confirmation or a form. Only the top layer owns
+  // focus, Escape and the backdrop, including while a request is in flight.
+  var layers = [];
+  function activeLayer() { return layers[layers.length - 1]; }
+  function syncLayers() {
+    var top = activeLayer();
+    $('main').inert = $('.top').inert = !!top;
+    layers.forEach(function (item) { item.el.inert = item !== top; });
+    document.body.classList.toggle('locked', !!top);
+  }
+  function present(el, cancel, focus) {
+    if (drag) resetMotion();
+    layers.push({ el: el, cancel: cancel, from: document.activeElement });
+    el.classList.add('show');
+    el.tabIndex = -1;
+    el.onclick = function (e) { if (e.target === el) cancel(); };
+    syncLayers();
+    (focus || el).focus({ preventScroll: true });
+  }
+  function dismiss(el) {
+    var i = layers.findIndex(function (item) { return item.el === el; });
+    if (i < 0) return;
+    var item = layers.splice(i, 1)[0];
+    el.classList.remove('show');
+    el.onclick = null;
+    el.inert = false;
+    syncLayers();
+    if (i !== layers.length) return;
+    var from = item.from;
+    if (!from || from === document.body || from.disabled || !from.isConnected || !from.getClientRects().length) {
+      from = activeLayer() ? activeLayer().el : galleryFocusTarget();
+    }
+    from.focus({ preventScroll: true });
+  }
+  document.addEventListener('keydown', function (e) {
+    var top = activeLayer();
+    if (!top || e.defaultPrevented || e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      top.cancel();
+    } else if (e.key === 'Tab') {
+      var controls = $$('button:not(:disabled),input:not(:disabled),select,textarea,summary,a[href]', top.el)
+        .filter(function (el) { return el.tabIndex >= 0 && el.getClientRects().length; });
+      var index = controls.indexOf(document.activeElement);
+      if (!controls.length || index < 0 || (e.shiftKey ? index === 0 : index === controls.length - 1)) {
+        e.preventDefault();
+        (controls[e.shiftKey ? controls.length - 1 : 0] || top.el).focus();
+      }
+    }
+  });
+
+
   function confirmBox(title, msg, okLabel) {
     return new Promise(function (res) {
       var ov = $('#ask');
       $('#askT').textContent = title;
       $('#askM').textContent = msg;
       $('#askYes').textContent = okLabel || t().confirm;
-      ov.classList.add('show');
+      present(ov, function () { done(false); }, $('#askNo'));
       function done(v) {
-        ov.classList.remove('show');
+        dismiss(ov);
         $('#askYes').onclick = $('#askNo').onclick = ov.onclick = null;
-        document.onkeydown = null;
         res(v);
       }
       $('#askYes').onclick = function () { done(true); };
       $('#askNo').onclick = function () { done(false); };
-      ov.onclick = function (e) { if (e.target === ov) done(false); };
-      document.onkeydown = function (e) { if (e.key === 'Escape') done(false); };
     });
   }
   function formBox(title, okLabel, fields) {
@@ -579,15 +662,12 @@
               return '<option value="' + esc(typeof o === 'string' ? o : o.value) + '">' + esc(typeof o === 'string' ? o : o.label) + '</option>';
             }).join('') + '</select>'
           : '<input data-k="' + f.key + '" type="' + (f.type || 'text') + '" placeholder="' + esc(f.hint || '') + '"' + (f.min != null ? ' min="' + f.min + '"' : '') + '>';
-        return '<div class="field"><label>' + esc(f.label) + '</label>' + input + '</div>';
+        return '<label class="field"><span>' + esc(f.label) + '</span>' + input + '</label>';
       }).join('');
-      ov.classList.add('show');
-      var first = $('input,select', $('#formF'));
-      if (first) setTimeout(function () { first.focus(); }, 60);
+      present(ov, function () { done(null); }, $('input,select', $('#formF')));
       function done(v) {
-        ov.classList.remove('show');
+        dismiss(ov);
         $('#formYes').onclick = $('#formNo').onclick = ov.onclick = null;
-        document.onkeydown = null;
         res(v);
       }
       $('#formYes').onclick = function () {
@@ -598,8 +678,6 @@
         done(v);
       };
       $('#formNo').onclick = function () { done(null); };
-      ov.onclick = function (e) { if (e.target === ov) done(null); };
-      document.onkeydown = function (e) { if (e.key === 'Escape') done(null); };
     });
   }
 
@@ -619,19 +697,15 @@
     }).join('');
   }
 
-  /* ── 待审批：门户的主体 ──────────────────────────────────────────────
-     一个组件，两处挂载：主屏顶部（跨设备聚合）与设备下钻的待审批页
-     （过滤到这一台）。 */
-  function askCard(p, dev, readOnly, hideHost) {
+  // Both the owner aggregate and a managed device can show the same request.
+  function askCard(p, dev, hideHost) {
     // 提权命令也是命令：卡片要把命令本身画出来，否则待审批里只剩一个 '—'，
     // 人没法批（issue #71）。
     var isExec = p.kind === 'exec' || p.kind === 'exec-elevated';
     var kv = '<dt>' + esc(t().from) + '</dt><dd>' + esc(cut(p.peer || '—', 40)) + '</dd>';
     if (p.cwd) kv += '<dt>' + esc(t().cwd) + '</dt><dd>' + esc(p.cwd) + '</dd>';
     // 层级按后果排。三个次级动作等重，作用域写在标签旁边让后果看得见。
-    var acts = readOnly
-      ? '<span class="dim">' + esc(t().roConsole) + '</span>'
-      : '<button class="btn" data-v="y">' + esc(t().once) + '</button>' +
+    var acts = '<button class="btn" data-v="y">' + esc(t().once) + '</button>' +
         '<button class="btn soft" data-v="a">' + esc(t().dir) +
           '<span class="scope">' + esc(t().scopeDir(p.cwd)) + '</span></button>' +
         '<button class="btn soft" data-v="g">' + esc(t().global) + '</button>' +
@@ -647,13 +721,11 @@
       '<div class="acts">' + acts + '</div></div>';
   }
 
-  function pairCard(pr, dev, readOnly, hideHost) {
+  function pairCard(pr, dev, hideHost) {
     var kv = '';
     if (pr.name) kv += '<dt>' + esc(t().kName) + '</dt><dd>' + esc(pr.name) + '</dd>';
     kv += '<dt>' + esc(t().kFP) + '</dt><dd>' + esc(pr.fp || '') + '</dd>';
-    var acts = readOnly
-      ? '<span class="dim">' + esc(t().roConsole) + '</span>'
-      : '<button class="btn" data-pv="y">' + esc(t().trustIt) + '</button>' +
+    var acts = '<button class="btn" data-pv="y">' + esc(t().trustIt) + '</button>' +
         '<button class="btn soft spacer" data-pv="n">' + esc(t().refuse) + '</button>';
     var dn = devName(dev);
     return '<div class="ask" data-fp="' + esc(pr.fp) + '" data-dev="' + esc(dev) + '">' +
@@ -666,41 +738,34 @@
       '<div class="acts">' + acts + '</div></div>';
   }
 
+  var deciding = new Set();
   function bindAsks(root) {
-    $$('.ask', root).forEach(function (el) {
-      $$('.btn[data-v]', el).forEach(function (b) {
-        b.onclick = function () { decide(el.dataset.dev, el.dataset.pid, b.dataset.v, el); };
+    $$('.ask[data-dev]', root).forEach(function (el) {
+      var dev = el.dataset.dev, fp = el.dataset.fp, id = el.dataset.pid;
+      var key = JSON.stringify([dev, id, fp]);
+      $$('.btn', el).forEach(function (b) {
+        b.disabled = deciding.has(key);
+        b.onclick = function () {
+          if (deciding.has(key) || adminGuard(dev)) return;
+          var v = b.dataset.v || b.dataset.pv;
+          var body = fp ? { device: dev, fp: fp, verdict: v } : { device: dev, id: id, verdict: v };
+          deciding.add(key);
+          $$('.btn', el).forEach(function (button) { button.disabled = true; });
+          jpost(fp ? '/api/devices/pair' : '/api/devices/decide', body).then(function () {
+            el.classList.add('gone');
+            toast(v === 'n' ? (fp ? t().refusedPair : t().refused) : (fp ? t().trusted : t().allowed), v === 'n');
+          }).catch(function (e) {
+            if (e.status === 404) el.classList.add('gone');
+            oops(e);
+          }).finally(function () {
+            // A different client may have answered first. Reconcile both views
+            // after a 404 as well as after our own successful decision.
+            deciding.delete(key);
+            if (!el.classList.contains('gone')) bindAsks(root);
+            refreshAsks();
+          });
+        };
       });
-      $$('.btn[data-pv]', el).forEach(function (b) {
-        b.onclick = function () { pairDecide(el.dataset.dev, el.dataset.fp, b.dataset.pv, el); };
-      });
-    });
-  }
-
-  function decide(dev, id, v, el) {
-    if (adminGuard(dev)) return;
-    jpost('/api/devices/decide', { device: dev, id: id, verdict: v }).then(function () {
-      if (el) el.classList.add('gone');
-      toast(v === 'n' ? t().refused : t().allowed, v === 'n');
-      setTimeout(refreshAsks, 340);
-    }).catch(function (e) {
-      // 404 request_gone：审批手机或别处先答了，这张卡已经作废，重读一遍。
-      oops(e);
-      setTimeout(refreshAsks, 340);
-    });
-  }
-  function pairDecide(dev, fp, v, el) {
-    if (adminGuard(dev)) return;
-    jpost('/api/devices/pair', { device: dev, fp: fp, verdict: v }).then(function () {
-      if (el) el.classList.add('gone');
-      toast(v === 'n' ? t().refusedPair : t().trusted, v === 'n');
-      setTimeout(refreshAsks, 340);
-    }).catch(function (e) {
-      // 失败的那一路也要再读一遍。这张卡是一份快照，而它刚刚被证明是过期的
-      // （404 pairing_gone）：不重读，人就只拿到一句话，那张已经作废的卡还
-      // 留在屏幕上等着被再点一次（issue #79）。
-      oops(e);
-      setTimeout(refreshAsks, 340);
     });
   }
 
@@ -712,178 +777,546 @@
     });
   }, 1000);
 
-  /* ── 设备 ────────────────────────────────────────────────────────── */
-  // name -> {shared, owner, manage}；自有设备优先（与后端 requireDevice 一致）。
-  // manage 只对共享设备有意义：使用权是无条件继承的，而「能不能管这台机器」
-  // （审批、信任与规则、模式）是每一份共享授权上的一个开关，默认关。
-  var devMeta = {};
-  var devices = [];
-  var me = null;
+  // A display name is never a route. The relay resolves a bare name to our
+  // own device first, and rejects multiple shares with the same name.
+  var devices = [], me = null, ready = false;
+  var starting = false, identityError = '';
+  var routes = new Map(), duplicates = new Set(), labels = new Map(), platforms = new Map();
+  var latestWanctlVersion = '', deviceListVersion = 0, devLoadFailed = false, listing = false;
+  var cur = null, selected = null, lastKey = '', pollGen = 0;
+  var lastState = null, identityChange = null, consoleFailed = false, curMode = 'normal';
+  var pending = [], waitCount = new Map(), pendingRequest = null;
+  var installStates = new Map(), installWrites = new Set(), installRead;
+  var panel = '', consoleTimer, consoleRequest, logRequest, deviceRequests;
 
-  /* 一台设备在门户里只有一种叫法：别名当显示名，机器自己报的那个名字跟在旁边。
-     设备卡、设备页标题、聚合待审批、设备待审批四处都从这里取 —— 各写各的就会各漂各的。 */
-  function devName(name) {
-    var a = aliasOf(name), row = devRow(name);
-    var label = (row && row.display_name) || name;
-    var shown = a || label;
-    var duplicate = devices.filter(function (x) { return (x.alias || x.display_name || x.name) === shown; }).length > 1;
-    var detail = a ? label : '';
-    if (duplicate && row && row.device_id) detail = (detail ? detail + ' · ' : '') + row.device_id.slice(0, 8);
-    return { label: shown, real: detail };
+  function keyOf(d) { return JSON.stringify([d.owner, d.name]); }
+  function deviceLabel(d) { return d.alias || d.display_name || d.name; }
+  function devRow(name) { return routes.get(name); }
+  function aliasOf(name) { var d = devRow(name); return (d && d.alias) || ''; }
+  function isOwner(d) { return !!(d && !d.shared && me && (!d.owner || d.owner === me.namespace)); }
+  function ambiguous(d) { return !isOwner(d) && duplicates.has(d.name); }
+  function mayAdminister(name) {
+    var d = devRow(name);
+    return isOwner(d) || !!(d && !ambiguous(d) && d.shared && d.manage === true);
   }
-  function realHTML(d) { return d.real ? '<span class="real">' + esc(d.real) + '</span>' : ''; }
-
-  // 这台机器的控制面 —— 审批、配对、信任与规则、模式、活动 —— 归谁。
-  // 自己的设备当然归自己；共享来的设备只有在那份授权带着 manage 时才归你。
-  // 与后端 requireConsoleAdmin 同一个判据，前端只是别把点不动的按钮画出来。
-  function mayAdminister(dev) {
-    var m = devMeta[dev];
-    if (!m) return false;
-    return !m.shared || m.manage === true;
-  }
-
-  // 控制面动作的门。挡住的是「这台设备的主人没把管理权给你」。
-  function adminGuard(dev) {
-    if (mayAdminister(dev)) return false;
+  function adminGuard(name) {
+    if (mayAdminister(name)) return false;
     toast(t().roGuard, true);
     return true;
   }
-
-  // 属主动作的门。别名、解绑、通知、ADB 配对是设备主人的东西，
-  // 不是这台机器的控制面 —— 拿到 manage 也够不着它们（后端 requireOwnedConsole
-  // 同样拦着）。所以这一道只看「是不是你的设备」，不看 manage。
-  function roGuard(dev) {
-    var m = devMeta[dev];
-    if (m && m.shared) { toast(t().roGuard, true); return true; }
-    return false;
+  function roGuard(name) {
+    if (isOwner(devRow(name))) return false;
+    toast(t().roGuard, true);
+    return true;
   }
+  function deviceRole(d) {
+    if (isOwner(d)) return t().owner;
+    return (d.owner || '—') + ' · ' + (d.manage ? t().sharedManage : t().sharedUse);
+  }
+  function devName(name, row) {
+    var d = row || devRow(name);
+    if (!d) return { label: name, real: '' };
+    var label = deviceLabel(d), real = d.alias ? (d.display_name || d.name) : '';
+    if (labels.get(label) > 1 && d.device_id) real += (real ? ' · ' : '') + d.device_id.slice(0, 8);
+    return { label: label, real: real };
+  }
+  function realHTML(d) { return d.real ? '<span class="real">' + esc(d.real) + '</span>' : ''; }
 
   function noteDevices(xs) {
     devices = xs || [];
-    devMeta = {};
-    devices.forEach(function (x) {
-      var sh = x.shared === true;
-      if (!(x.name in devMeta) || !sh) {
-        devMeta[x.name] = { shared: sh, owner: x.owner || '', manage: x.manage === true };
-      }
+    routes.clear();
+    duplicates.clear();
+    labels.clear();
+    devices.forEach(function (d) {
+      var label = deviceLabel(d);
+      labels.set(label, (labels.get(label) || 0) + 1);
+      if (routes.has(d.name)) duplicates.add(d.name);
+      if (!routes.has(d.name) || isOwner(d)) routes.set(d.name, d);
     });
+    // A previous owner's platform or install state cannot describe a new device.
+    var keys = new Set(devices.map(keyOf));
+    platforms.forEach(function (_, key) { if (!keys.has(key)) platforms.delete(key); });
+    installStates.forEach(function (_, key) { if (!keys.has(key)) installStates.delete(key); });
   }
 
-  var waitCount = {};   // device -> 待审批条数，用于设备卡上的角标
-  var latestWanctlVersion = '';
-  var deviceListVersion = 0;
-  var devLoadFailed = false;   // 上一次拉设备清单失败了吗（空清单和拉不到是两回事）
-
-  function renderDevices() {
-    var xs = devices;
-    // 拉不到清单 ≠ 一台都没有。这两种「空」以前渲染成同一屏：loadDevices 的
-    // catch 先写上「连不上」，紧接着 refreshAsks → renderDevices 看见空数组，
-    // 把它换成了「装好 wanctl，然后在那儿运行它」—— 一次中继抖动于是长得像
-    // 「你的设备都没了，从头装一台吧」。
-    if (!xs.length && devLoadFailed) {
-      $('#onboard').hidden = true;
-      $('#grid').innerHTML = '<div class="blank">' + esc(t().cantList) + '</div>';
-      return;
-    }
-    $('#onboard').hidden = xs.length > 0;
-    if (!xs.length) {
-      $('#onboard').innerHTML = '<div class="onboard"><p>' + esc(t().firstDevice) + '</p>' +
-        '<button class="btn" id="obGo">' + esc(t().install) + '</button></div>';
-      $('#obGo').onclick = function () { go('settings/downloads'); };
-      $('#grid').innerHTML = '';
-      return;
-    }
-    $('#grid').innerHTML = xs.map(function (x) {
-      var on = x.online;
-      var n = waitCount[x.name] || 0;
-      var d = devName(x.name);
-      var name = x.ambiguous ? (d.label + ' · ' + (x.owner || '')) : d.label;
-      return '<button class="dev' + (on ? '' : ' offline') + '" data-dev="' + esc(x.name) + '">' +
-        '<span class="nm"><span class="dot' + (on ? '' : ' off') + '"></span>' + esc(name) +
-          (n ? '<span class="badge waiting">' + n + ' ' + esc(t().waiting) + '</span>' : '') + '</span>' +
-        // 别名是显示名，不是替身：机器自己报的名字始终在旁边。
-        realHTML(d) +
-        (x.wanctl_status === 'behind' && latestWanctlVersion ? '<span class="seen">' + esc(t().versionUpdate(latestWanctlVersion)) + '</span>' : '') +
-        // 「最近」只在离线时出现：在线设备这一行永远是「刚刚」，等于空转。
-        (on ? '' : '<span class="seen">' + esc(t().offline) + ' · ' + esc(ago(x.last_seen)) + '</span>') +
-        (x.shared ? '<span class="shared">' + esc(t().shared) + ' ' + esc(x.owner || '—') +
-          (x.perms ? ' · ' + esc(x.perms) : '') + '</span>' : '') +
-        '</button>';
-    }).join('');
-    $$('#grid .dev').forEach(function (c) {
-      c.onclick = function () { openDevice(c.dataset.dev); };
-    });
-  }
-
-  function loadDevices() {
+  function loadDevices(quiet) {
     var version = ++deviceListVersion;
+    listing = true;
     return jget('/api/devices').then(function (d) {
       if (version !== deviceListVersion) return;
       devLoadFailed = false;
       latestWanctlVersion = d.latest_wanctl_version || '';
+      var oldIndex = devices.indexOf(selected);
       noteDevices(d.devices);
-      renderDevices();
-      // route() can beat this request: setting a hash while the page is still
-      // loading queues a hashchange that fires as soon as the listener exists.
-      // The device screen is then already up, drawn from an empty list — and an
-      // alias field showing "" for a device that has one would wipe that alias
-      // on the next Save.
-      //
-      // 名字和别名以前是这里唯一补的两样，可那一刻空着的不止它们：devMeta 空
-      // 着，于是一台共享设备被当成自己的画完 —— 齿轮在、模式能点、横幅没有、
-      // 指纹空着，而且再也不会自己好（issue #48）。门禁整套重算一遍，
-      // 该开的控制台补开，该只读的补上那句话。
-      if (cur) {
-        paintDeviceName(cur);
-        $('#dsAliasIn').value = aliasOf(cur);
-        if (applyDeviceGating(cur)) {
-          startConsole(cur);
-        } else {
-          showReadOnlyConsole();
-          // 清单迟到时这一屏可能停在待审批上，而那一页刚刚被藏起来了。
-          if ($('.tab[data-tab="asks"]').classList.contains('on')) selTab('log');
-        }
+      if (!ready) return;
+      // Keep a live sheet intact on a normal refresh (especially unsaved input).
+      var next = selected && devices.find(function (x) { return keyOf(x) === keyOf(selected); });
+      if (selected && !next) {
+        cancelLayers();
+        closeDevice();
+        history.replaceState(null, '', '#devices');
       }
-    }).catch(function (e) {
+      if (!galleryVisible()) return;
+      if (next) {
+        openDevice(next);
+        if (devices.indexOf(next) !== oldIndex) centerDock();
+      } else if (!activeLayer()) route();
+      applyPending(pending);
+    }, function (e) {
       if (version !== deviceListVersion) return;
-      oops(e);
       devLoadFailed = true;
-      renderDevices();
+      if (!quiet) oops(e);
+      if (ready && !devices.length) renderDevices();
+    }).finally(function () {
+      if (version === deviceListVersion) listing = false;
     });
   }
 
-  /* ── 跨设备聚合待审批 ────────────────────────────────────────────────
-     打开门户第一眼该是「有没有人在等我」，不是「我有几台机器」。
-     服务端做扇出：门户本来就为每台在线设备维持着 deviceConn，
-     从浏览器打 N 个请求是白费一轮往返。 */
-  function refreshAsks() {
-    if (cur) return renderConsole();
-    return jget('/api/pending').then(function (d) {
-      var items = (d.items || []).filter(function (item) { return devices.some(function (device) { return device.name === item.device; }); });
-      waitCount = {};
-      items.forEach(function (i) { waitCount[i.device] = (waitCount[i.device] || 0) + 1; });
-      $('#asks').innerHTML = items.map(function (i) {
-        var ro = !mayAdminister(i.device);
-        return i.fp ? pairCard(i, i.device, ro) : askCard(i, i.device, ro);
+  function galleryVisible() {
+    return ready && $('[data-view="devices"]').classList.contains('show');
+  }
+
+  function renderDevices() {
+    var empty = !me || !devices.length, board = $('#onboard');
+    $('#gallery').hidden = empty;
+    $('#jump').hidden = !galleryVisible() || devices.length < 2;
+    board.hidden = !empty;
+    if (empty) {
+      $('#grid').replaceChildren();
+      var retry = !me || devLoadFailed;
+      var title = !me ? t()[identityError] : devLoadFailed ? t().cantList : t().noDevices;
+      var hint = !retry ? t().firstDevice : !me && identityError === 'cantIdentify' ? t().identityRetry : '';
+      board.innerHTML = '<div class="onboard"><h1>' + esc(title) +
+        '</h1>' + (hint ? '<p>' + esc(hint) + '</p>' : '') +
+        '<button class="btn" id="obGo">' + esc(retry ? t().retry : t().install) + '</button></div>';
+      $('#obGo').onclick = function () {
+        if (!retry) return go('settings/downloads');
+        this.disabled = true;
+        this.textContent = t().loading;
+        if (!me) startPortal();
+        else loadDevices();
+      };
+      return;
+    }
+    paintDock();
+    if (selected) paintDevice();
+  }
+
+  // The aggregate is owner-only, even when a shared console is manageable.
+  // Do not rebuild focused controls when an identical snapshot arrives.
+  var pendingSignature = '';
+  function applyPending(items) {
+    pending = items.filter(function (p) {
+      var d = devRow(p.device);
+      return isOwner(d) && d.online;
+    });
+    waitCount.clear();
+    pending.forEach(function (p) { waitCount.set(p.device, (waitCount.get(p.device) || 0) + 1); });
+    var button = $('#allWaiting');
+    button.hidden = !pending.length;
+    button.textContent = pending.length ? t().pendingCount(pending.length) + ' · ' + t().onDevices(waitCount.size) : '';
+    var signature = JSON.stringify([lang, pending, pending.map(function (p) { return devName(p.device); })]);
+    if (signature !== pendingSignature) {
+      pendingSignature = signature;
+      $('#asks').innerHTML = pending.map(function (p) {
+        return p.fp ? pairCard(p, p.device) : askCard(p, p.device);
       }).join('');
       bindAsks($('#asks'));
-      renderDevices();
-    }).catch(function () { /* 瞬时失败下轮再来，不要在页面上闪一条错误 */ });
+    }
+    if (panel === 'all' && !pending.length) closePanel();
+    if (selected) paintDock();
+  }
+  function refreshPending(force) {
+    if (!galleryVisible() || !devices.some(function (d) { return isOwner(d) && d.online; }) || (pendingRequest && !force)) return;
+    var request = {};
+    pendingRequest = request;
+    return jget('/api/pending').then(function (data) {
+      if (pendingRequest === request && galleryVisible()) applyPending(data.items || []);
+    }).catch(function () { /* Keep the last snapshot until the next poll. */ })
+      .finally(function () { if (pendingRequest === request) pendingRequest = null; });
+  }
+  function refreshAsks() {
+    refreshPending(true);
+    return renderConsole();
   }
 
-  /* ── 设备下钻 ────────────────────────────────────────────────────── */
-  var installStates = {}, installPolling = false;
-  var cur = null, pollGen = 0, curMode = 'normal';
-
-  function devRow(name) { return devices.filter(function (x) { return x.name === name; })[0]; }
-  function aliasOf(name) { var d = devRow(name); return (d && d.alias) || ''; }
-
-  function paintDeviceName(name) {
-    var d = devName(name);
-    $('#dName').textContent = d.label;
-    $('#dReal').textContent = d.real;
-    $('#dReal').hidden = !d.real;
+  function platformOf(d) {
+    var known = platforms.get(keyOf(d));
+    return known && known.fp === d.fingerprint ? known.platform : '';
   }
+  function archetype(d) {
+    if (!d.online) return 'sleep';
+    if (!mayAdminister(d.name)) return d === selected ? 'server' : 'device';
+    var os = platformOf(d);
+    if (os === 'android') return 'phone';
+    if (os === 'windows' || os === 'darwin') return 'desktop';
+    if (os || (d === selected && lastState)) return 'server';
+    return 'device';
+  }
+  function deviceWait(d) {
+    if (d === selected && lastState) return (lastState.pending || []).length + (lastState.pending_pairings || []).length;
+    return isOwner(d) && d.online ? waitCount.get(d.name) || 0 : 0;
+  }
+  function galleryFocusTarget() {
+    var current = $('#grid [aria-current="true"]');
+    if (current && current.getClientRects().length) return current;
+    return $('#dInfo').getClientRects().length ? $('#dInfo') : $('#home');
+  }
+  function paintDock() {
+    var dock = $('#grid'), index = devices.indexOf(selected);
+    var focused = document.activeElement, inDock = dock.contains(focused);
+    devices.forEach(function (d, i) {
+      var b = dock.children[i];
+      if (!b) {
+        b = document.createElement('button');
+        b.className = 'dev';
+        b.innerHTML = '<span class="thumb" aria-hidden="true"><i></i></span><span class="dock-label"></span><span class="dock-count" aria-hidden="true"></span>';
+        b.onclick = function () { choose(i); };
+        dock.appendChild(b);
+      }
+      var n = deviceWait(d), label = deviceLabel(d);
+      var desc = [label, devName(d.name, d).real, d.online ? t().online : t().offline, deviceRole(d)];
+      if (n) desc.push(t().pendingCount(n));
+      if (d.wanctl_status === 'behind' && latestWanctlVersion) desc.push(t().versionUpdate(latestWanctlVersion));
+      b.dataset.dev = d.name;
+      b.dataset.type = archetype(d);
+      b.title = desc.filter(Boolean).join(' · ');
+      b.setAttribute('aria-label', b.title);
+      b.setAttribute('aria-current', String(i === index));
+      b.tabIndex = i === index ? 0 : -1;
+      $('.dock-label', b).textContent = cut(label, 9);
+      $('.dock-count', b).hidden = !n;
+      $('.dock-count', b).textContent = n ? String(n) : '';
+    });
+    while (dock.children.length > devices.length) dock.lastElementChild.remove();
+    $('#prevDevice').disabled = index <= 0;
+    $('#nextDevice').disabled = index >= devices.length - 1;
+    $('#prevDevice').hidden = $('#nextDevice').hidden = devices.length < 2;
+    if (inDock || (focused && focused.disabled && focused.matches('.arrow'))) {
+      galleryFocusTarget().focus({ preventScroll: true });
+    }
+  }
+
+  // A stage visualizes the information the agent actually reports. There is
+  // no screen stream, remote shell or virtual display probe in the portal API.
+  function lastSeen(d) {
+    return d.last_seen ? t().lastSeen + ' · ' + ago(d.last_seen) : t().noContact;
+  }
+  function activityLines() {
+    if (!shownLog || !shownLog.length) {
+      return '<span class="terminal-ready">' + esc(logFailed ? t().logError : shownLog ? t().noLog : t().loading) + '</span>';
+    }
+    return shownLog.slice(0, 5).reverse().map(function (e) {
+      var detail = e.detail || (e.type === 'connect' ? t().connected : e.type);
+      var verdict = e.exit != null ? 'exit ' + e.exit : verdictText(e.decision);
+      return '<div class="terminal-line"><time>' + esc(fmt(e.ts).slice(11)) + '</time><span title="' + esc(detail) + '">' +
+        esc(detail) + '</span><span title="' + esc(verdict) + '">' + esc(verdict) + '</span></div>';
+    }).join('');
+  }
+  function phoneStage(d) {
+    var adb = lastState && lastState.adb;
+    var designation = !isOwner(d) ? 'Android' : !phone ? t().checking : phone.failed ? t().unavailable :
+      phone.device !== d.name ? t().phoneStandby : phone.online ? t().phoneRole : t().phoneLost;
+    var adbStatus = adb ? t()['adb' + (adbKey[adb.state] || 'Err')] : t().unreported;
+    return '<div class="phone-frame"><div class="phone-screen"><span>Android</span>' +
+      $('.brand .mk').outerHTML + '<strong>' + esc(designation) + '</strong></div></div>' +
+      '<dl class="phone-links"><div><dt>ADB</dt><dd>' + esc(adbStatus) + '</dd></div>' +
+      '<div><dt>' + esc(t().virtualScreen) + '</dt><dd>' + esc(t().unreported) + '</dd></div></dl>';
+  }
+  function desktopStage(d) {
+    var os = platformOf(d) === 'darwin' ? 'macOS' : 'Windows';
+    var state = installStates.get(keyOf(d));
+    var version = state && state.package === 'opencu' && state.stage === 'done' ? state.version : d.opencu_version;
+    var request = (lastState.pending_pairings || [])[0] || (lastState.pending || [])[0];
+    var title = request ? (request.fp ? t().controller : t().kind[request.kind] || request.kind) : t().consoleReady;
+    var detail = request ? request.cmd || request.path || request.label || request.name || request.peer :
+      (lastState.mode === 'bypass' ? t().modeBypass : t().modeNormal);
+    return '<div class="desktop-window">' +
+      '<span class="mono" title="' + esc(d.display_name || d.name) + '">' + esc(cut(d.display_name || d.name, 20)) + '</span>' +
+      '<strong>OpenCU</strong><span>' + esc(version || t().unreported) + '</span></div>' +
+      '<div class="desktop-card"><strong>' + esc(title) + '</strong><span title="' + esc(detail) + '">' + esc(cut(detail, 58)) + '</span>' +
+      (request ? '<button class="stage-review">' + esc(t().pendingCount(deviceWait(d))) + '</button>' : '') + '</div>' +
+      '<div class="taskbar"><span>' + os + ' · ' + esc(t().online) + '</span><span>wanctl ' +
+      esc(cut(d.wanctl_version || t().versionUnknown, 22)) + '</span></div>';
+  }
+
+  function paintStage() {
+    var d = selected;
+    if (!d) return;
+    var type = archetype(d), stage = $('#stage'), content;
+    if (ambiguous(d) || identityChange || consoleFailed || (mayAdminister(cur) && !lastState && d.online)) {
+      type = 'status';
+      var message = ambiguous(d) ? t().ambiguous : identityChange ? t().changed : consoleFailed ? t().disconnected : t().checking;
+      content = $('.brand .mk').outerHTML + '<strong>' + esc(message) + '</strong>' +
+        (ambiguous(d) ? '<span class="mono">' + esc(d.owner + '/' + d.name) + '</span>' : '');
+    } else if (type === 'sleep') {
+      content = '<div class="sleep-lid" aria-hidden="true">' + $('.brand .mk').outerHTML + '</div>' +
+        '<div class="sleep-base"></div><span title="' + esc(fmt(d.last_seen)) + '">' + esc(lastSeen(d)) + '</span>';
+    } else if (type === 'desktop') {
+      content = desktopStage(d);
+    } else if (type === 'phone') {
+      content = phoneStage(d);
+    } else {
+      // A use-only share may read logs but cannot discover the OS via /console.
+      type = 'server';
+      var os = platformOf(d);
+      var name = d.display_name || d.name;
+      content = '<div class="terminal-head"><span class="mono">' + esc(name) + '</span>' +
+        '<span>' + esc(os === 'linux' ? 'Linux' : os) + '</span></div>' +
+        '<div class="terminal-body mono">' + activityLines() + '</div>' +
+        '<div class="terminal-foot"><span>' + esc(t().recent) + '</span><span>' +
+        esc(lastState ? (lastState.mode === 'bypass' ? t().modeBypass : t().modeNormal) : t().sharedUse) + '</span></div>';
+    }
+    if (stage.dataset.type === type && stage.content === content) return;
+    stage.dataset.type = type;
+    stage.content = content;
+    stage.innerHTML = content;
+    var review = $('.stage-review', stage);
+    if (review) review.onclick = function () { openPanel('asks'); };
+  }
+
+  var actionOrder = $$('#dActions .tab');
+  function paintDevice() {
+    var d = selected, dn = devName(cur, d);
+    var focused = document.activeElement, inSlide = slide.contains(focused);
+    var owner = isOwner(d), usable = !ambiguous(d), admin = usable && mayAdminister(cur);
+    var live = d.online && usable, n = deviceWait(d), type = archetype(d);
+    if ($('#dName').textContent !== dn.label) $('#dName').textContent = dn.label;
+    $('#dName').classList.toggle('long', dn.label.length > 24);
+    if ($('#dReal').textContent !== dn.real) $('#dReal').textContent = dn.real;
+    $('#dReal').hidden = !dn.real;
+    $('#dFp').textContent = d.fingerprint || '';
+    $('#dDot').classList.toggle('off', !d.online);
+    $('#dStatus').textContent = (d.online ? t().online : t().offline) + (owner ? ' · ' + t().owner : '');
+    $('#dShared').hidden = $('#shareNotice').hidden = owner;
+    $('#dShared').textContent = owner ? '' : '· ' + t().shared + ' ' + deviceRole(d);
+    $('#shareNotice').textContent = owner ? '' : (admin ? t().manageBanner : t().roBanner)(d.owner || '—');
+    $('#dInfo').setAttribute('aria-label', [t().deviceInfo, d.online ? t().online : t().offline, deviceRole(d)].join(' · '));
+    $('#dInfo').title = t().deviceInfo;
+    $('#dsName').textContent = dn.label + (dn.real ? ' · ' + dn.real : '');
+    $('#nWait').textContent = n;
+    $('#nWait').hidden = !n || !!identityChange;
+    $('#dGear').hidden = $('#dPackages').hidden = !owner;
+    $('#dMode').disabled = !admin || !lastState;
+    $('#policy').hidden = !lastState || (panel !== 'asks' && panel !== 'trust');
+    $('#rAdd').disabled = !admin || !lastState;
+    var asks = $('[data-tab="asks"]'), log = $('[data-tab="log"]');
+    asks.hidden = !admin || !live;
+    $('[data-tab="trust"]').hidden = !admin || !live || !!identityChange || consoleFailed;
+    log.hidden = !live || !!identityChange;
+    $('#dRetry').hidden = d.online || !usable;
+    var primary = !usable ? null : !d.online ? $('#dRetry') :
+      !admin ? log : identityChange || n || consoleFailed ? asks :
+      type === 'server' ? log : type === 'phone' && owner ? $('#dGear') : asks;
+    $('#waitingLabel').textContent = identityChange ? t().checkIdentity : n ? t().review :
+      primary === asks ? t().console : t().requests;
+    $('#dGear').textContent = primary === $('#dGear') ? t().managePhone : t().deviceSettings;
+    $('#logLabel').textContent = primary === log ? t().viewActivity : t().activity;
+    actionOrder.forEach(function (b) { b.classList.toggle('primary', b === primary); });
+    // Keep keyboard and visual order identical, even when the active task changes.
+    var actions = $('#dActions');
+    if (primary && actions.firstElementChild !== primary) {
+      actions.replaceChildren(primary, ...actionOrder.filter(function (b) { return b !== primary; }));
+    }
+    paintDeviceVersions(d);
+    paintStage();
+    if (inSlide) {
+      var target = focused.disabled || !focused.getClientRects().length ? galleryFocusTarget() : focused;
+      if (document.activeElement !== target) target.focus({ preventScroll: true });
+    }
+  }
+
+  // Keep one live slide regardless of fleet size. During the transition only,
+  // an inert copy of the outgoing slide moves out under the pointer.
+  var track = $('#track'), slide = $('#slide'), dock = $('#grid');
+  var reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  var drag = null, wheelDistance = 0, wheelLocked = false, wheelTimer;
+  function centerDock(instant) {
+    var current = $('[aria-current="true"]', dock);
+    if (!current || !dock.clientWidth) return;
+    var width = current.offsetWidth;
+    dock.scrollTo({
+      left: current.offsetLeft - (dock.clientWidth - width) / 2,
+      behavior: instant || reduceMotion.matches ? 'instant' : 'smooth'
+    });
+  }
+  window.addEventListener('resize', function () { centerDock(true); });
+
+  function animateSlide(el, from, to) {
+    return el.animate([{ transform: 'translateX(' + from + 'px)' }, { transform: 'translateX(' + to + 'px)' }],
+      { duration: 420, easing: 'cubic-bezier(.22,1,.36,1)' });
+  }
+  function resetMotion() {
+    drag = null;
+    track.classList.remove('dragging');
+    slide.style.transform = '';
+    slide.getAnimations().forEach(function (a) { a.cancel(); });
+    if (track.lastElementChild !== slide) track.lastElementChild.remove();
+  }
+  function choose(index, offset) {
+    var d = devices[index], dir = Math.sign(index - devices.indexOf(selected));
+    resetMotion();
+    offset = offset || 0;
+    if (!d || d === selected) {
+      if (offset && !reduceMotion.matches) animateSlide(slide, offset, 0);
+      centerDock();
+      return;
+    }
+    var outgoing;
+    if (!reduceMotion.matches) {
+      outgoing = slide.cloneNode(true);
+      outgoing.inert = true;
+      outgoing.setAttribute('aria-hidden', 'true');
+      outgoing.removeAttribute('id');
+      $$('[id]', outgoing).forEach(function (e) { e.removeAttribute('id'); });
+      track.appendChild(outgoing);
+    }
+    // A swipe is a selection, not a navigation stack of every device crossed.
+    history.replaceState(null, '', ambiguous(d) ? '#devices' : '#device/' + encodeURIComponent(d.name));
+    openDevice(d);
+    centerDock();
+    if (outgoing) {
+      var width = dir * track.clientWidth;
+      animateSlide(outgoing, offset, -width).onfinish = function () { outgoing.remove(); };
+      animateSlide(slide, width + offset, 0);
+    }
+  }
+  function step(dir, offset) { choose(devices.indexOf(selected) + dir, offset); }
+  $('#prevDevice').onclick = function () { step(-1); };
+  $('#nextDevice').onclick = function () { step(1); };
+
+  // The adjacent device is visible while the finger is still down. Only use
+  // list metadata here: starting a console for a cancelled swipe would also
+  // be wrong for an offline device or a use-only share.
+  function previewNeighbor(d, direction) {
+    if (drag.preview) drag.preview.remove();
+    drag.preview = null;
+    drag.direction = direction;
+    if (!d) return;
+    var preview = document.createElement('div');
+    preview.className = 'slide neighbor';
+    preview.inert = true;
+    preview.setAttribute('aria-hidden', 'true');
+    var dn = devName(d.name, d);
+    var status = (d.online ? t().online : lastSeen(d)) + ' · ' + deviceRole(d);
+    var type = archetype(d);
+    var mark = $('.brand .mk').outerHTML;
+    var hardware = type === 'phone' ? '<div class="phone-frame"><div class="phone-screen">' + mark + '</div></div>' :
+      type === 'server' ? '<strong class="mono">&gt;_</strong>' :
+      '<div class="sleep-lid">' + mark + '</div><div class="sleep-base"></div>';
+    preview.innerHTML = '<div class="stage" data-type="' + type + '">' + hardware + '</div>' +
+      '<div class="device-side"><div class="identity"><h1>' + esc(dn.label) + '</h1>' +
+      realHTML(dn) + '<span class="device-meta">' + esc(status) + '</span></div></div>';
+    track.appendChild(preview);
+    drag.preview = preview;
+  }
+
+  track.addEventListener('pointerdown', function (e) {
+    if (devices.length < 2 || e.button !== 0 || !e.isPrimary || e.target.closest('button')) return;
+    resetMotion();
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, start: e.timeStamp, dx: 0, width: track.clientWidth };
+    track.setPointerCapture(e.pointerId);
+  });
+  track.addEventListener('pointermove', function (e) {
+    if (!drag || drag.id !== e.pointerId) return;
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.dx && Math.abs(dx) < 6) return;
+    if (!drag.dx && Math.abs(dy) > Math.abs(dx)) return resetMotion();
+    track.classList.add('dragging');
+    var direction = -Math.sign(dx), next = direction && devices[devices.indexOf(selected) + direction];
+    if (!next) dx *= .2;
+    drag.dx = Math.max(-drag.width, Math.min(drag.width, dx));
+    if (reduceMotion.matches) return;
+    if (direction !== drag.direction) previewNeighbor(next, direction);
+    slide.style.transform = 'translateX(' + drag.dx + 'px)';
+    if (drag.preview) drag.preview.style.transform = 'translateX(' + (direction * drag.width + drag.dx) + 'px)';
+  });
+  track.addEventListener('pointerup', function (e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var distance = Math.abs(drag.dx), fast = distance > 32 && distance / (e.timeStamp - drag.start) > .45;
+    step(fast || distance > Math.min(100, track.clientWidth * .14) ? -Math.sign(drag.dx) : 0, drag.dx);
+  });
+  track.addEventListener('lostpointercapture', function () { if (drag) resetMotion(); });
+  track.addEventListener('pointercancel', resetMotion);
+  $('#carousel').addEventListener('wheel', function (e) {
+    if (devices.length < 2 || e.ctrlKey || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(function () { wheelLocked = false; wheelDistance = 0; }, 180);
+    if (wheelLocked) return;
+    wheelDistance += e.deltaX * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? track.clientWidth : 1);
+    if (Math.abs(wheelDistance) >= 36) {
+      wheelLocked = true;
+      step(Math.sign(wheelDistance));
+    }
+  }, { passive: false });
+
+  var jumpInput = $('#jumpInput'), jumpList = $('#jumpList'), jumpIndex = 0;
+  function highlightMatch(i) {
+    var rows = jumpList.children;
+    if (!rows.length) return jumpInput.removeAttribute('aria-activedescendant');
+    if (rows[jumpIndex]) rows[jumpIndex].setAttribute('aria-selected', 'false');
+    jumpIndex = (i + rows.length) % rows.length;
+    rows[jumpIndex].setAttribute('aria-selected', 'true');
+    rows[jumpIndex].scrollIntoView({ block: 'nearest' });
+    jumpInput.setAttribute('aria-activedescendant', rows[jumpIndex].id);
+  }
+  function pickMatch(row) {
+    var index = devices.findIndex(function (d) { return keyOf(d) === row.dataset.key; });
+    closeJump();
+    if (index >= 0) choose(index);
+  }
+  function renderMatches() {
+    var query = jumpInput.value.toLowerCase().trim(), found = 0;
+    jumpList.innerHTML = devices.map(function (d, i) {
+      var info = [d.name, d.display_name, d.alias, d.device_id, d.owner, d.legacy_name].join(' ').toLowerCase();
+      if (!info.includes(query)) return '';
+      if (d === selected) found = i;
+      var dn = devName(d.name, d);
+      return '<button role="option" aria-selected="false" id="match-' + i + '" tabindex="-1" data-key="' +
+        esc(keyOf(d)) + '"><span class="dot' + (d.online ? '' : ' off') + '"></span><span>' +
+        esc(dn.label) + (dn.real ? '<small>' + esc(dn.real) + '</small>' : '') + '</span><small>' +
+        esc(deviceRole(d)) + '</small></button>';
+    }).join('');
+    $('#jumpEmpty').hidden = !!jumpList.children.length;
+    var initial = query ? 0 : found;
+    highlightMatch(initial);
+  }
+  function closeJump() { dismiss($('#jumpSheet')); }
+  $('#jump').onclick = function () {
+    jumpInput.value = '';
+    jumpInput.placeholder = t().quickHint;
+    present($('#jumpSheet'), closeJump, jumpInput);
+    renderMatches();
+  };
+  $('#jumpClose').onclick = closeJump;
+  jumpInput.oninput = renderMatches;
+  jumpList.onclick = function (e) {
+    var row = e.target.closest('[role="option"]');
+    if (row) pickMatch(row);
+  };
+  jumpInput.onkeydown = function (e) {
+    if (e.isComposing || !jumpList.children.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      highlightMatch(jumpIndex + (e.key === 'ArrowDown' ? 1 : -1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      pickMatch(jumpList.children[jumpIndex]);
+    }
+  };
+  document.addEventListener('keydown', function (e) {
+    if (activeLayer() || !selected || !galleryVisible() || e.defaultPrevented || e.isComposing ||
+        (e.target instanceof Element && e.target.closest('input,select,textarea,[contenteditable]'))) return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !$('#jump').hidden) {
+      e.preventDefault();
+      $('#jump').click();
+    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey &&
+               (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      step(e.key === 'ArrowLeft' ? -1 : 1);
+    }
+  });
 
   function paintDeviceVersions(d) {
     var installed = d.wanctl_version || t().versionUnknown;
@@ -891,22 +1324,25 @@
     if (d.wanctl_status === 'latest') status = t().versionLatest;
     if (d.wanctl_status === 'behind' && latestWanctlVersion) status = t().versionUpdate(latestWanctlVersion);
     $('#dWanctlVersion').textContent = installed + (status ? ' · ' + status : '');
-    var owner = !!d.name && !d.shared && (!d.owner || me && d.owner === me.namespace);
-    var state = installStates[cur] || {};
-    var windows = !!d.opencu_version || (consoleFor === cur && lastState && lastState.info && lastState.info.platform === 'windows');
+    var owner = isOwner(d);
+    var state = owner && installStates.get(keyOf(d)) || {};
+    // Android also reports opencu_version. Only the Windows agent installs it.
+    var windows = platformOf(d) === 'windows';
     var openVersion = state.package === 'opencu' && state.stage === 'done' ? state.version : d.opencu_version;
     $('#dOpenCURow').hidden = !(d.opencu_version || (owner && windows));
     $('#dOpenCUVersion').textContent = openVersion || (owner && windows ? (lang === 'zh' ? '未安装' : 'not installed') : '');
     $('#dUpgrade').hidden = !owner;
     $('#dOpenCUInstall').hidden = !owner || !windows;
     $('#dOpenCUInstall').textContent = openVersion ? (lang === 'zh' ? '更新到最新版' : 'Update to latest') : (lang === 'zh' ? '安装' : 'Install');
-    var active = state.stage === 'downloading' || state.stage === 'installing';
+    var active = installActive(state);
+    $('#upgradeNote').textContent = active ? t().installBusy : state.stage === 'failed' ? t().installFailure :
+      d.wanctl_status === 'behind' && latestWanctlVersion ? latestWanctlVersion : '';
     $('#dUpgrade').disabled = $('#dOpenCUInstall').disabled = !d.online || active;
     $('#dInstallHint').hidden = !owner || !!d.online;
     $('#dInstallHint').textContent = lang === 'zh' ? '设备离线，上线后即可安装。' : 'Device offline. Install when it is back online.';
     $('#dInstallProgress').hidden = !owner || !state.stage;
     var stages = lang === 'zh' ? {downloading:'正在下载', installing:'正在安装', done:'已完成', failed:'失败'} : {downloading:'Downloading', installing:'Installing', done:'Done', failed:'Failed'};
-    $('#dInstallProgress').textContent = state.stage ? (state.package === 'opencu' ? 'OpenCU' : state.package) + ' · ' + stages[state.stage] + (state.stage === 'done' ? ' ' + state.version : state.stage === 'failed' ? (lang === 'zh' ? '：' : ': ') + installReason(state.reason) : '…') : '';
+    $('#dInstallProgress').textContent = state.stage ? (state.package === 'opencu' ? 'OpenCU' : state.package) + ' · ' + (stages[state.stage] || t().versionUnknown) + (state.stage === 'done' ? ' ' + state.version : state.stage === 'failed' ? (lang === 'zh' ? '：' : ': ') + installReason(state.reason) : '…') : '';
   }
 
   function installReason(reason) {
@@ -949,19 +1385,54 @@
     for (var i = 0; i < translations.length; i++) if (translations[i][0].test(reason || '')) return translations[i][1];
     return reason || '安装失败，请在设备上运行 wanctl logs 查看日志。';
   }
-  function submitInstall(name, pkg, version) {
-    installStates[name] = {package:pkg, version:version, stage:'downloading'};
-    if (cur === name) paintDeviceVersions(devRow(name) || {});
-    jpost('/api/devices/install?device=' + encodeURIComponent(name), {package:pkg, version:version}).then(function (state) {
-      installStates[name] = state;
-      if (cur === name) paintDeviceVersions(devRow(name) || {});
-    }).catch(function (e) {
-      installStates[name] = {package:pkg, version:version, stage:'failed', reason:e.message};
-      if (cur === name) paintDeviceVersions(devRow(name) || {});
-    });
+  function installActive(state) {
+    return state && (state.stage === 'downloading' || state.stage === 'installing');
   }
+  function recordInstall(key, state) {
+    var previous = installStates.get(key) || {};
+    installStates.set(key, state);
+    if (!selected || !isOwner(selected) || keyOf(selected) !== key) return;
+    paintDeviceVersions(selected);
+    paintStage();
+    if (state.stage === 'done' && previous.stage !== 'done') loadDevices(true);
+  }
+  function submitInstall(name, pkg, version) {
+    if (!selected || cur !== name || !selected.online || roGuard(name)) return;
+    var key = keyOf(selected);
+    if (installWrites.has(key) || installActive(installStates.get(key))) return;
+    if (pkg === 'opencu' && platformOf(selected) !== 'windows') return;
+    installWrites.add(key);
+    recordInstall(key, { package: pkg, version: version, stage: 'downloading' });
+    // jpost also serves endpoints with empty success bodies. Only this endpoint
+    // returns an Install, and a 200 response can already contain stage=failed.
+    jpost('/api/devices/install?device=' + encodeURIComponent(name), { package: pkg, version: version })
+      .then(function (response) { return response.json(); })
+      .then(function (state) { recordInstall(key, state); })
+      .catch(function (e) {
+        recordInstall(key, { package: pkg, version: version, stage: 'failed', reason: e.message });
+      }).finally(function () { installWrites.delete(key); });
+  }
+  function pollInstall() {
+    var d = selected;
+    if (!isOwner(d) || installRead) return;
+    var key = keyOf(d), before = installStates.get(key), gen = pollGen;
+    if (installWrites.has(key)) return;
+    var request = {};
+    installRead = request;
+    jget('/api/devices/install?device=' + encodeURIComponent(d.name), deviceRequests.signal).then(function (state) {
+      // A read begun before POST can resolve after it. Never roll that write back.
+      if (gen !== pollGen || before !== installStates.get(key) || installWrites.has(key)) return;
+      recordInstall(key, state);
+    }).catch(function () { /* The next poll will reconcile the status. */ })
+      .finally(function () { if (installRead === request) installRead = null; });
+  }
+  setInterval(function () {
+    if (selected && (panel === 'versions' || installActive(installStates.get(keyOf(selected))))) pollInstall();
+  }, 2000);
+
   $('#dUpgrade').onclick = function () {
-    var name = cur, d = devRow(name) || {};
+    if (!selected || roGuard(cur)) return;
+    var name = cur, d = selected;
     var label = lang === 'zh' ? '升级 wanctl' : 'Upgrade wanctl';
     var promise = formBox(label, lang === 'zh' ? '升级' : 'Upgrade', [{key:'version', label:lang === 'zh' ? '版本（必须比当前版本新）' : 'Version (must be newer than installed)', hint:'v0.27.0-beta.1'}]);
     $('#formF input').value = d.wanctl_status === 'behind' ? latestWanctlVersion : '';
@@ -969,144 +1440,113 @@
     promise.then(function (v) { if (v) submitInstall(name, 'wanctl', v.version); });
   };
   $('#dOpenCUInstall').onclick = function () { submitInstall(cur, 'opencu', 'latest'); };
-  setInterval(function () {
-    var name = cur, d = devRow(name);
-    if (!name || !d || d.shared || (d.owner && (!me || d.owner !== me.namespace)) || installPolling) return;
-    installPolling = true;
-    jget('/api/devices/install?device=' + encodeURIComponent(name)).then(function (state) {
-      var previous = installStates[name] || {};
-      installStates[name] = state;
-      if (cur === name) paintDeviceVersions(devRow(name) || {});
-      if (state.stage === 'done' && previous.stage !== 'done') loadDevices();
-    }).catch(function () {}).then(function () { installPolling = false; });
-  }, 2000);
 
-  // 这一屏上「你是谁」决定的每一处，都在这里，一次算完。
-  // 它要能跑两遍：设备页可能在设备清单到达之前就画完了（见 loadDevices），
-  // 而这些结论一条都不能停在「清单还没到」那一刻的样子 —— 那一刻 devMeta 是
-  // 空的，于是共享设备看起来像自己的：齿轮在、模式能点、横幅没有、指纹空着。
-  function applyDeviceGating(name) {
-    var m = devMeta[name] || {};
-    var admin = mayAdminister(name);
-    // 横幅在每一台共享设备上都出现，但说的不是同一件事：能管的那台要先说清
-    // 你在管**谁**的机器，因为接下来这一屏和自己的设备长得一模一样。
-    $('#dShared').hidden = !m.shared;
-    if (m.shared) {
-      $('#dShared').textContent = (admin ? t().manageBanner : t().roBanner)(m.owner || '—');
-    }
-    // 齿轮后面那一屏整页都是设备主人的东西（别名、通知、ADB、解绑），
-    // manage 一条也够不着，所以共享设备上它照旧不出现 —— 少一屏点不动的开关。
-    $('#dGear').hidden = !!m.shared;
-    $('#dMode').disabled = !admin;
-    // 待审批和信任与规则是「改这台机器」，跟着 manage 走。活动是「这台机器
-    // 做过什么」，那是使用权的一部分：CLI 上的 wanctl logs 每个被授权方本来
-    // 就有，同一份日志在门户里反而看不到，就又变成两套说法（ADR 0007）。
-    // 点不动的两页直接不摆出来，而不是摆出来再说一句「你不能」。
-    $$('.tab[data-tab="asks"],.tab[data-tab="trust"]').forEach(function (b) { b.hidden = !admin; });
-    var d = devRow(name);
-    $('#dFp').textContent = d ? (d.fingerprint || '') : '';
-    paintDeviceVersions(d || {});
-    return admin;
+  function closeDevice() {
+    pollGen++;
+    notifySequence++;
+    clearTimeout(consoleTimer);
+    if (deviceRequests) deviceRequests.abort();
+    cur = selected = lastState = identityChange = shownLog = phone = null;
+    consoleFailed = logFailed = false;
+    consoleRequest = logRequest = installRead = phoneRead = null;
+    $('#dAsks').replaceChildren();
+    $('#rules').replaceChildren();
+    $('#trusted').replaceChildren();
+    $('#devlog').replaceChildren();
+    $('#dsAdbForm').reset();
+    $('#dsAdb').hidden = $('#dsPhone').hidden = $('#dsNotify').hidden = true;
+    adbFormFor = null;
+    modeMenu(false);
   }
 
-  // 控制台只开一次。清单迟到时 applyDeviceGating 会重跑，那一遍不该把已经
-  // 在轮询的连接再开一条。
-  var consoleFor = null;
-  function startConsole(name) {
-    if (consoleFor === name) return;
-    consoleFor = name;
-    $('#dAsks').innerHTML = '';
+  function openDevice(d) {
+    var changed = !selected || keyOf(selected) !== keyOf(d) || selected.fingerprint !== d.fingerprint ||
+      selected.shared !== d.shared || selected.manage !== d.manage || selected.online !== d.online ||
+      selected.ambiguous !== d.ambiguous;
+    if (!changed) {
+      selected = d;
+      renderDevices();
+      return;
+    }
+    if (panel) {
+      cancelLayers();
+      if (location.hash.endsWith('/settings')) history.replaceState(null, '', '#device/' + encodeURIComponent(d.name));
+    }
+    closeDevice();
+    selected = d;
+    cur = d.name;
+    lastKey = keyOf(d);
+    deviceRequests = new AbortController();
     $('#dBlank').hidden = false;
     $('#dBlank').textContent = t().loading;
-    renderConsole();
-    // 设置只在自己的设备上加载：那一屏归设备主人，而且拉它会去要通知
-    // 这类属主端点，后端对共享设备一律 403。
-    if (!(devMeta[name] || {}).shared) loadDeviceSettings(name);
-    poll(name);
-  }
-  function showReadOnlyConsole() {
-    $('#dAsks').innerHTML = '';
-    $('#dBlank').hidden = false;
-    $('#dBlank').textContent = t().roConsole;
+    renderDevices();
+    if (ambiguous(d)) return;
+    if (isOwner(d)) pollInstall();
+    if (!d.online) return;
+    if (mayAdminister(cur)) renderConsole();
+    else loadLog();
   }
 
-  function openDevice(name) {
-    cur = name;
-    lastState = null;
-    consoleFor = null;
-    paintDeviceName(name);
-    var admin = applyDeviceGating(name);
-    showView('device');
-    // 只有使用权时第一眼就是活动 —— 那是这一屏上唯一有内容的一页。
-    selTab(admin ? 'asks' : 'log');
-    var h = '#device/' + encodeURIComponent(name);
-    // 设置页是这台设备的子路由。以前这里无条件改写地址，于是直接打开
-    // #device/X/settings 会被换成 #device/X —— 页面对了，地址错了，
-    // 刷新或后退就掉回设备页，收藏和分享出去的链接也不再指向同一屏。
-    if (location.hash !== h && location.hash !== h + '/settings') history.pushState(null, '', h);
-    if (!admin) { showReadOnlyConsole(); return; }
-    startConsole(name);
-  }
-  function closeDevice() { pollGen++; cur = null; consoleFor = null; }
-
-  /* 长轮询快照，而不是依赖异步推送 —— 推送穿不过中继那一跳的 HTTP 长轮询。
-     换设备或离开时用世代号停掉旧循环。 */
-  function poll(name) {
-    var gen = ++pollGen;
-    (function loop() {
-      if (cur !== name || gen !== pollGen) return;
-      setTimeout(function () {
-        if (cur !== name || gen !== pollGen) return;
-        jget('/api/devices/console?device=' + encodeURIComponent(name)).then(function (st) {
-          if (cur !== name || gen !== pollGen) return;
-          applyState(st);
-          loop();
-        }).catch(function (e) {
-          if (cur !== name || gen !== pollGen) return;
-          // 身份变了是终局，交给人决定：显示卡片并停掉轮询，
-          // 而不是每 3 秒在一个过期视图后面重复失败。
-          if (e.data && e.data.error === 'device_identity_changed') return renderIdentityChanged(e.data);
-          loop();
-        });
-      }, 3000);
-    })();
-  }
-
+  // Timer and manual reads follow the same generation checks. A late response
+  // from A must not repaint B, even if the user has already gone A -> B -> A.
   function renderConsole() {
-    if (!cur) return Promise.resolve();
-    return jget('/api/devices/console?device=' + encodeURIComponent(cur))
-      .then(applyState)
-      .catch(function (e) {
-        if (e.data && e.data.error === 'device_identity_changed') return renderIdentityChanged(e.data);
-        $('#dAsks').innerHTML = '';
-        $('#dBlank').hidden = false;
-        $('#dBlank').textContent = t().cantReach;
-      });
+    if (!selected || !selected.online || ambiguous(selected) || !mayAdminister(cur)) return;
+    clearTimeout(consoleTimer);
+    var request = {};
+    consoleRequest = request;
+    return jget('/api/devices/console?device=' + encodeURIComponent(cur), deviceRequests.signal).then(function (st) {
+      if (request !== consoleRequest) return;
+      if (!st || !st.mode) throw new Error('invalid console state');
+      consoleFailed = false;
+      identityChange = null;
+      applyState(st);
+    }).catch(function (e) {
+      if (request !== consoleRequest) return;
+      lastState = null;
+      identityChange = e.data && e.data.error === 'device_identity_changed' ? e.data : null;
+      consoleFailed = !identityChange;
+      modeMenu(false);
+      $('#dAsks').replaceChildren();
+      $('#rules').replaceChildren();
+      $('#trusted').replaceChildren();
+      $('#dsAdb').hidden = $('#dsPhone').hidden = true;
+      $('#dBlank').hidden = false;
+      $('#dBlank').textContent = t().cantReach;
+      if (identityChange) renderIdentityChanged(identityChange);
+      if (panel === 'trust') cancelLayers();
+      paintDevice();
+      paintDock();
+    }).finally(function () {
+      if (request === consoleRequest && !identityChange) consoleTimer = setTimeout(renderConsole, 3000);
+    });
   }
 
-  var lastState = null;
-  function applyState(st) {
-    if (!st || !st.mode) return;
+  function applyState(st, relocalize) {
+    var previous = lastState;
     lastState = st;
-    paintDeviceVersions(devRow(cur) || {});
-    $('#dsAdb').hidden = !(st.info && st.info.adb_pair) || !!(devMeta[cur] || {}).shared;   // 属主专属，与 manage 无关
-    paintAdb(st.adb);
-    // 审批手机只能是自己的安卓设备：只有 app 托管的 agent 收得了推送（ADR 0015）
-    $('#dsPhone').hidden = !(st.info && st.info.platform === 'android') || !!(devMeta[cur] || {}).shared;
+    var info = st.info || {}, owner = isOwner(selected);
+    platforms.set(keyOf(selected), { fp: selected.fingerprint, platform: info.platform || '' });
     curMode = st.mode;
-    setModeUI(st.mode);
+    setModeUI(curMode);
+    $('#dsAdb').hidden = !owner || !info.adb_pair;
+    paintAdb(st.adb);
+    if (owner && info.platform === 'android' && !phone && !previous) loadPhone();
+    $('#dsPhone').hidden = !owner || info.platform !== 'android' || !phone || !!phone.failed;
+    if (archetype(selected) !== 'desktop' && info.platform !== 'android' && !previous) loadLog();
+    paintDevice();
+    if (!previous || previous.mode !== st.mode) paintDock();
 
     var pend = st.pending || [], pairs = st.pending_pairings || [];
     var total = pend.length + pairs.length;
-    $('#nWait').hidden = !total;
-    $('#nWait').textContent = total;
-    var ro = !mayAdminister(cur);
-    $('#dAsks').innerHTML =
-      pairs.map(function (p) { return pairCard(p, cur, ro, true); }).join('') +
-      pend.map(function (p) { return askCard(p, cur, ro, true); }).join('');
-    bindAsks($('#dAsks'));
+    if (relocalize || !previous || JSON.stringify([pend, pairs]) !== JSON.stringify([previous.pending || [], previous.pending_pairings || []])) {
+      $('#dAsks').innerHTML = pairs.map(function (p) { return pairCard(p, cur, true); }).join('') +
+        pend.map(function (p) { return askCard(p, cur, true); }).join('');
+      bindAsks($('#dAsks'));
+      paintDock();
+    }
     $('#dBlank').hidden = total > 0;
     $('#dBlank').textContent = t().noneOnDevice;
+    if (!relocalize && previous && JSON.stringify([previous.rules, previous.trusted]) === JSON.stringify([st.rules, st.trusted])) return;
 
     var rules = st.rules || [];
     $('#rules').innerHTML = rules.length ? rules.map(function (r, i) {
@@ -1166,19 +1606,66 @@
         if (!ok) return;
         jpost('/api/devices/identity/accept', { device: cur, fingerprint: d.offered }).then(function () {
           toast(t().saved);
-          var n = cur; renderConsole(); poll(n);
+          renderConsole(); loadDevices(true);
         }).catch(oops);
       });
     };
   }
 
-  function selTab(name) {
-    $$('.tab').forEach(function (x) { x.classList.toggle('on', x.dataset.tab === name); });
-    $$('.pane').forEach(function (p) { p.classList.toggle('show', p.dataset.pane === name); });
-    if (name === 'log') loadLog();
+  function closePanel(navigating) {
+    var settings = panel === 'settings';
+    modeMenu(false);
+    dismiss($('#deviceSheet'));
+    panel = '';
+    if (settings) {
+      notifySequence++;
+      $('#dsAdbForm').reset();
+      adbFormFor = null;
+      if (navigating !== true && cur && location.hash.endsWith('/settings')) history.replaceState(null, '', '#device/' + encodeURIComponent(cur));
+    }
   }
-  $$('.tab').forEach(function (x) { x.onclick = function () { selTab(x.dataset.tab); }; });
-  $('#back').onclick = function () { go('devices'); };
+  function openPanel(name) {
+    var d = selected;
+    if (!d) return;
+    if (name === 'all' && !pending.length) return;
+    if (name === 'settings' && !isOwner(d)) return;
+    if ((name === 'asks' || name === 'trust') && (!mayAdminister(cur) || ambiguous(d))) return;
+    if ((name === 'log' || name === 'trust' || name === 'asks') && (!d.online || ambiguous(d))) return;
+    if (panel) closePanel();
+    panel = name;
+    var titles = { all: t().allWaiting, asks: identityChange ? t().checkIdentity : t().requests, trust: t().trust, log: t().activity,
+      versions: isOwner(d) ? t().packageTitle : t().deviceInfo, settings: t().deviceSettings };
+    $('#panelTitle').textContent = titles[name];
+    $('#deviceSheet').setAttribute('aria-labelledby', name === 'all' ? 'panelTitle' : 'panelTitle dsName');
+    $('#dsName').hidden = $('#panelIdentity').hidden = name === 'all';
+    $('#policy').hidden = !lastState || (name !== 'asks' && name !== 'trust');
+    $$('.pane').forEach(function (p) { p.classList.toggle('show', p.dataset.pane === name); });
+    if (name === 'settings') loadDeviceSettings(cur);
+    if (name === 'log') loadLog();
+    if (name === 'versions' && isOwner(d)) pollInstall();
+    present($('#deviceSheet'), closePanel, $('#dsClose'));
+    $('#panelBody').scrollTop = 0;
+  }
+  $('#dInfo').onclick = function () { openPanel('versions'); };
+  $('#allWaiting').onclick = function () { openPanel('all'); };
+  $('#dsClose').onclick = closePanel;
+  $$('#dActions [data-tab]').forEach(function (b) {
+    b.onclick = function () {
+      if (b.hidden) return;
+      if (b.dataset.tab === 'settings') go('device/' + encodeURIComponent(cur) + '/settings');
+      else openPanel(b.dataset.tab);
+    };
+  });
+  $('#dRetry').onclick = function () {
+    var name = cur;
+    this.disabled = true;
+    this.textContent = t().checking;
+    loadDevices().then(function () {
+      $('#dRetry').disabled = false;
+      $('#dRetry').textContent = $('#dRetry').getAttribute('data-' + lang);
+      if (cur === name && !devLoadFailed && !selected.online) toast(t().stillOffline);
+    });
+  };
 
   /* ── 执行模式菜单 ──────────────────────────────────────────────────
      以前这里是一个原生 <select> 的 onchange。换掉的理由是弹层的形状：
@@ -1208,16 +1695,10 @@
     modeOpen = show;
     modeList.hidden = !show;
     modeBtn.setAttribute('aria-expanded', show ? 'true' : 'false');
-    modeList.style.left = '0';
     if (!show) {
       modeOpts.forEach(function (o) { o.classList.remove('on'); });
       return;
     }
-    // 左对齐胶囊是常态；只有胶囊靠得太右、菜单会顶出屏幕时才往回收。
-    // 横向溢出在手机上不只是被切掉一块：Chrome 会把布局视口跟着撑宽，
-    // 然后所有 position:fixed 的浮层按那个被撑坏的宽度居中（见 app.css 的手机断点）。
-    var r = modeList.getBoundingClientRect(), over = r.right - (window.innerWidth - 8);
-    if (over > 0) modeList.style.left = -Math.min(over, Math.max(0, r.left - 8)) + 'px';
   }
 
   function modeFocus(i) {
@@ -1229,17 +1710,20 @@
   function pickMode(next) {
     modeMenu(false);
     modeBtn.focus();
-    if (next === curMode) return;
-    if (adminGuard(cur)) return;
+    if (next === curMode || !lastState || adminGuard(cur)) return;
+    var name = cur, gen = pollGen;
     var apply = function () {
-      jpost('/api/devices/mode', { device: cur, mode: next }).then(renderConsole).catch(function (e) {
+      if (gen !== pollGen || adminGuard(name)) return;
+      jpost('/api/devices/mode', { device: name, mode: next }).then(function () {
+        if (gen === pollGen) renderConsole();
+      }).catch(function (e) {
+        if (gen !== pollGen) return;
         setModeUI(curMode); oops(e);
       });
     };
-    setModeUI(next);
     if (next === 'bypass') {
       confirmBox(t().bypassT, t().bypassM, t().confirm).then(function (ok) {
-        if (ok) apply(); else setModeUI(curMode);
+        if (ok) apply();
       });
       return;
     }
@@ -1266,7 +1750,11 @@
     else if (e.key === 'End') { e.preventDefault(); modeFocus(modeOpts.length - 1); }
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickMode(modeOpts[modeIx].dataset.v); }
     else if (e.key === 'Escape') { e.preventDefault(); modeMenu(false); modeBtn.focus(); }
-    else if (e.key === 'Tab') modeMenu(false);
+    else if (e.key === 'Tab') {
+      // Resume the sheet's Tab order from the trigger as the option disappears.
+      modeMenu(false);
+      modeBtn.focus({ preventScroll: true });
+    }
   };
   modeOpts.forEach(function (o) {
     o.onclick = function () { pickMode(o.dataset.v); };
@@ -1326,21 +1814,35 @@
     relabel();
   }
 
+  var logFailed = false;
   function loadLog() {
-    if (!cur) return;
-    shownLog = null;
-    $('#devlog').innerHTML = '<tr><td colspan="5" class="tempty">' + esc(t().loading) + '</td></tr>';
-    jget('/api/devices/logs?device=' + encodeURIComponent(cur)).then(function (d) {
+    if (!selected || !selected.online || ambiguous(selected) || logRequest || identityChange) return;
+    var request = {};
+    logRequest = request;
+    if (!shownLog) $('#devlog').innerHTML = '<tr><td colspan="5" class="tempty">' + esc(t().loading) + '</td></tr>';
+    $('#logReload').disabled = true;
+    jget('/api/devices/logs?device=' + encodeURIComponent(cur), deviceRequests.signal).then(function (d) {
+      if (request !== logRequest) return;
+      logFailed = false;
       paintLog((d.logs || []).slice().reverse());
+      paintStage();
     }).catch(function (e) {
+      if (request !== logRequest) return;
+      shownLog = null;
+      logFailed = true;
       $('#devlog').innerHTML = '<tr><td colspan="5" class="tempty">' + esc(t().cantReach) + '</td></tr>';
-      oops(e);
+      paintStage();
+      if (panel === 'log') oops(e);
+    }).finally(function () {
+      if (request !== logRequest) return;
+      logRequest = null;
+      $('#logReload').disabled = false;
     });
   }
   $('#logReload').onclick = loadLog;
 
   /* ── 设备设置（齿轮在哪一层就是哪一层的设置） ─────────────────────── */
-  var devNotify = {};
+  var devNotify = {}, notifySequence = 0, notifyWrites = new Map();
 
   function health(el, h, empty) {
     if (!h) { el.className = 'note'; el.textContent = empty || t().noAttempts; return; }
@@ -1355,30 +1857,49 @@
   }
 
   function loadDeviceSettings(name) {
-    $('#dsName').textContent = devName(name).label;
-    $('#dsAdb').hidden = true;
+    var seq = ++notifySequence;
+    $('#dsNotify').hidden = true;
+    $('#dsAdb').hidden = !(lastState && lastState.info && lastState.info.adb_pair);
+    paintAdb(lastState && lastState.adb);
     $('#dsAdbForm').reset();
     $('#dsAdbResult').textContent = '';
     $('#dsAliasIn').value = aliasOf(name);
     $('#dsAliasIn').placeholder = t().aliasNone;
 
-    jget('/api/devices/notify?device=' + encodeURIComponent(name)).then(function (c) {
-      if (cur !== name) return;
+    // Reopening the same device does not change pollGen. Wait for its pending
+    // save before reading, and only let the latest request update this sheet.
+    Promise.resolve(notifyWrites.get(name)).then(function () {
+      if (seq !== notifySequence) return;
+      return jget('/api/devices/notify?device=' + encodeURIComponent(name), deviceRequests.signal);
+    }).then(function (c) {
+      if (seq !== notifySequence) return;
       devNotify = c; $('#dsNotify').hidden = false; paintDevNotify();
-    }).catch(function () { $('#dsNotify').hidden = true; });
-    loadPhone(name);
+    }).catch(function () { if (seq === notifySequence) $('#dsNotify').hidden = true; });
+    loadPhone();
   }
 
   /* 审批手机：每个命名空间一台，开关在那台安卓设备的设置里 */
-  var phone = {}, phoneBusy = false;
-  function loadPhone(name) {
-    jget('/api/approval-phone').then(function (c) {
-      if (cur !== name) return;
-      phone = c; paintPhone();
-    }).catch(function () { $('#dsPhone').hidden = true; });
+  var phone = null, phoneBusy = false, phoneRead;
+  function loadPhone() {
+    if (!isOwner(selected) || !lastState || platformOf(selected) !== 'android' || phoneBusy || phoneRead) return;
+    var request = {};
+    phoneRead = request;
+    jget('/api/approval-phone', deviceRequests.signal).then(function (c) {
+      if (request !== phoneRead) return;
+      phone = c;
+      $('#dsPhone').hidden = !lastState;
+      paintPhone();
+    }).catch(function () {
+      if (request !== phoneRead) return;
+      phone = { failed: true };
+      $('#dsPhone').hidden = true;
+      paintStage();
+    }).finally(function () { if (request === phoneRead) phoneRead = null; });
   }
   function paintPhone(extra) {
     var mine = !!phone.device && phone.device === cur;
+    paintStage();
+    $('#dsPhoneSw').setAttribute('aria-checked', String(mine));
     $('#dsPhoneSw').className = 'sw' + (mine ? ' on' : '');
     $('#dsPhoneTxt').textContent = mine ? t().phoneOn : t().phoneOff;
     var note = $('#dsPhoneNote');
@@ -1387,19 +1908,25 @@
       : (phone.device ? t().phoneElsewhere(devName(phone.device).label) : t().phoneHint));
   }
   $('#dsPhoneSw').onclick = function () {
-    if (!cur || roGuard(cur) || phoneBusy) return;
-    var name = cur, on = phone.device !== cur;
+    if (!cur || !phone || phone.failed || roGuard(cur) || phoneBusy) return;
+    var name = cur, gen = pollGen, on = phone.device !== cur;
+    phoneRead = null;
     phoneBusy = true;
+    $('#dsPhoneSw').disabled = true;
     jpost('/api/approval-phone', { device: on ? name : '' }).then(function () {
-      if (cur !== name) return;
+      if (gen !== pollGen) return;
       phone = { device: on ? name : '', online: on };
       paintPhone(on ? t().phoneSent : '');
     }).catch(function (e) {
-      if (cur !== name) return;
+      if (gen !== pollGen) return;
       var k = errSay[errCode(e)];
       paintPhone(k ? t()[k] : t().failedGeneric);
       $('#dsPhoneNote').className = 'note warn';
-    }).finally(function () { phoneBusy = false; });
+    }).finally(function () {
+      phoneBusy = false;
+      $('#dsPhoneSw').disabled = false;
+      if (gen !== pollGen) loadPhone();
+    });
   };
   /* ADB 常驻状态（v0.20.2）。agent 每分钟、端口一变、配对一完成就探一次 adb，
      随控制台快照带过来；手机 App 的提权通道那一行用的是同一个值。旧 agent
@@ -1457,16 +1984,25 @@
 
   function paintDevNotify() {
     var on = !!devNotify.enabled;
+    $('#dsNotifySw').setAttribute('aria-checked', String(on));
     $('#dsNotifySw').className = 'sw' + (on ? ' on' : '');
     $('#dsNotifyTxt').textContent = on ? t().notifyDevOn : t().notifyDevOff;
     health($('#dsNotifyHealth'), devNotify.health);
   }
   $('#dsNotifySw').onclick = function () {
-    if (roGuard(cur)) return;
-    jpost('/api/devices/notify', { device: cur, enabled: !devNotify.enabled })
+    if (roGuard(cur) || $('#dsNotify').hidden || notifyWrites.has(cur)) return;
+    var name = cur, seq = ++notifySequence;
+    var write = jpost('/api/devices/notify', { device: name, enabled: !devNotify.enabled })
       .then(function (r) { return r.json(); })
-      .then(function (saved) { saved.health = devNotify.health; devNotify = saved; paintDevNotify(); })
-      .catch(oops);
+      .then(function (saved) {
+        if (seq !== notifySequence) return;
+        saved.health = devNotify.health;
+        devNotify = saved;
+        paintDevNotify();
+      })
+      .catch(function (e) { if (seq === notifySequence) oops(e); })
+      .finally(function () { notifyWrites.delete(name); });
+    notifyWrites.set(name, write);
   };
 
   // 中继把这三种拒绝写成裸 token；照着翻成一句人话，其余错误照常走 oops。
@@ -1489,30 +2025,29 @@
         // Commit the confirmed deletion locally before navigation. Ignore any
         // list response that started before it, then reconcile with the server.
         deviceListVersion++;
-        noteDevices(devices.filter(function (device) { return device.name !== name; }));
-        delete waitCount[name];
-        renderDevices();
+        noteDevices(devices.filter(function (device) { return device.name !== name || !isOwner(device); }));
+        applyPending(pending.filter(function (item) { return item.device !== name; }));
         toast(t().remove);
-        if (cur === name) go('devices');
+        if (cur === name) {
+          history.replaceState(null, '', '#devices');
+          route();
+        }
         return loadDevices();
       }).catch(oops);
     });
   };
 
-  /* ── 设置 ────────────────────────────────────────────────────────────
-     设置和设备设置都是页面，顶栏因此一直在 —— 覆盖层会把「你是谁」盖掉。
-     更新日志仍是浮层：它是只读速览，不值得一个地址。 */
+  // Account settings keep their own routes. Device settings stay in the gallery.
   $('#gear').onclick = function () { go('settings'); };
   $('#webfetchConnect').onclick = function () { location.href = '/webfetch/connect'; };
   $('#sClose').onclick = function () { go('devices'); };
   $('#sBack').onclick = function () { go('settings'); };
-  $('#dGear').onclick = function () { go('device/' + encodeURIComponent(cur) + '/settings'); };
-  $('#dsClose').onclick = function () { go('device/' + encodeURIComponent(cur)); };
-  $('#clClose').onclick = function () { $('#clSheet').classList.remove('show'); };
-  $('#ver').onclick = function () { $('#clSheet').classList.add('show'); loadChangelog(); };
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') $('#clSheet').classList.remove('show');
-  });
+  function closeChangelog() { dismiss($('#clSheet')); }
+  $('#clClose').onclick = closeChangelog;
+  $('#ver').onclick = function () {
+    present($('#clSheet'), closeChangelog, $('#clClose'));
+    loadChangelog();
+  };
 
   var curSet = 'tokens';
   var setLoaders = {
@@ -1524,7 +2059,7 @@
   // （TestInvitesRejectNonAdmin 断言 403，relay 根本没被碰到），漏的是路由：
   // 直接敲 #settings/invites 就能把管理员视图打开。见 issue #10。
   function allowedSet(s) {
-    if (!setLoaders[s]) return 'tokens';
+    if (!Object.prototype.hasOwnProperty.call(setLoaders, s)) return 'tokens';
     if (s === 'invites' && !(me && me.role === 'admin')) return 'tokens';
     if (s === 'email' && !(me && me.mail)) return 'tokens';
     return s;
@@ -2188,16 +2723,21 @@
     // 状态还在路上的那几百毫秒里，按钮留在原地但按不下去。先画两个按钮、
     // 再抽掉一个，那一下闪动读起来像门户自己拿不定主意。
     yes.disabled = no.disabled = true;
+    var target = devRow(p.device);
+    var sharing = target && target.shared ? ' · ' + deviceRole(target) : '';
     $('#pairM').textContent = t().pairMsg;
     $('#pairKV').innerHTML =
-      '<dt>' + esc(t().kDevice) + '</dt><dd>' + esc(devName(p.device).label) + realHTML(devName(p.device)) + '</dd>' +
+      '<dt>' + esc(t().kDevice) + '</dt><dd>' + esc(devName(p.device).label) + realHTML(devName(p.device)) + esc(sharing) + '</dd>' +
       '<dt>' + esc(t().kController) + '</dt><dd>' + esc(p.label || p.name || '—') + '</dd>' +
       '<dt>' + esc(t().kFP) + '</dt><dd>' + esc(p.fp) + '</dd>';
-    $('#pair').classList.add('show');
+    present($('#pair'), hidePair);
     var answer = function (v) {
+      if (gen !== pairGen || adminGuard(p.device)) return;
       yes.disabled = no.disabled = true;
       jpost('/api/devices/pair', { device: p.device, fp: p.fp, verdict: v }).then(function () {
+        if (gen !== pairGen) return;
         hidePair();
+        refreshAsks();
         toast(v === 'y' ? t().trustedNow : t().refusedPair, v === 'n');
         setTimeout(function () { try { window.close(); } catch (_) {} }, 1400);
       }).catch(function (e) {
@@ -2205,7 +2745,8 @@
         // 或者另一个标签页答过。设备回 404 就是「这条已经不在了」：收掉
         // 浮层，剩下那一句话，而不是把两个按钮重新点亮再让人点一遍
         // （issue #79：那是一张关不掉的浮层，盖住底下真的待审批清单）。
-        if (e && e.status === 404) { hidePair(); return oops(e); }
+        if (gen !== pairGen) return;
+        if (e && e.status === 404) { hidePair(); refreshAsks(); return oops(e); }
         yes.disabled = no.disabled = false;
         oops(e);
       });
@@ -2223,18 +2764,13 @@
       no.onclick = hidePair;
     };
     var askable = function () { yes.disabled = no.disabled = false; };
-    // 谁能发这把钥匙，是设备主人说了算（后端 requireDeviceConsole 同样强制）。
-    // 被授予方拿到的是使用权，不是发钥匙的权力 —— 所以别先把按钮给他，
-    // 等点下去才回一句 403：那读起来像门户坏了，而不像「这本来就不归你管」。
-    // 这一句在三种状态之前：转给设备主人这件事，不因为那条配对是死是活而变。
-    var gate = function () {
-      var m = devMeta[p.device];
-      if (!m || !m.shared) return false;
-      settled(t().pairOwnerOnly(m.owner || '—'));
-      return true;
-    };
+    // Deep links and in-console pairing use the same requireDeviceConsole gate.
     var resolve = function () {
-      if (gate()) return;
+      if (gen !== pairGen) return;
+      var device = devRow(p.device);
+      if (!device) return settled(devLoadFailed ? t().cantList : t().eNoDevice);
+      if (ambiguous(device)) return settled(t().ambiguous + ' owner/' + p.device);
+      if (!mayAdminister(p.device)) return settled(t().pairOwnerOnly(device.owner || '—'));
       // 设备页那份快照里就有答案，不必新开一个接口：待答的配对在
       // pending_pairings，已经信过的在 trusted，两处都没有就是没了。
       jget('/api/devices/console?device=' + encodeURIComponent(p.device)).then(function (st) {
@@ -2253,25 +2789,17 @@
         if (gen === pairGen && $('#pair').classList.contains('show')) askable();
       });
     };
-    if (devMeta[p.device] !== undefined) resolve();
-    else loadDevices().then(resolve, resolve);
+    resolve();
   }
-  function hidePair() {
-    $('#pair').classList.remove('show');
-    if (location.hash.indexOf('#pair') === 0) history.replaceState(null, '', '#devices');
+  function hidePair(navigating) {
+    pairGen++;
+    dismiss($('#pair'));
+    if (navigating !== true && location.hash.indexOf('#pair') === 0) history.replaceState(null, '', '#devices');
   }
-  // 这是四张浮层里唯一一张没有出口的：确认框和表单都吃 Esc，它不吃。一张
-  // 从链接里画出来的、答不掉也关不掉的浮层，会一直盖在待审批清单上 —— 人
-  // 去点底下那张卡，点到的是遮罩，三次都没有任何请求发出去（issue #79）。
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && $('#pair').classList.contains('show')) hidePair();
-  });
 
-  /* ── 路由 ────────────────────────────────────────────────────────── */
   function showView(v) {
     $$('.view').forEach(function (x) { x.classList.toggle('show', x.dataset.view === v); });
-    // 换屏时把执行模式菜单收起来：它是绝对定位在设备标题行上的，
-    // 那一行一藏，开着的菜单就成了一块无主的浮层。
+    $('#jump').hidden = v !== 'devices' || devices.length < 2;
     modeMenu(false);
   }
   function go(v) {
@@ -2279,55 +2807,72 @@
     if (location.hash !== h) history.pushState(null, '', h);
     route();
   }
+  function cancelLayers() {
+    while (layers.length) {
+      if (activeLayer().el === $('#pair')) hidePair(true);
+      else if (activeLayer().el === $('#deviceSheet')) closePanel(true);
+      else activeLayer().cancel();
+    }
+  }
   function route() {
+    if (!ready) return;
     var h = location.hash;
-    if (h.indexOf('#pair?') === 0) {
-      closeDevice(); showView('devices');
-      var q = new URLSearchParams(h.slice('#pair?'.length));
-      var p = { device: q.get('device') || '', fp: q.get('fp') || '', name: q.get('name') || '', label: q.get('label') || '' };
-      if (p.device && p.fp) showPair(p);
-      return;
+    if (h !== '#settings/tokens') {
+      $('#tVal').textContent = '';
+      $('#tSlip').classList.remove('show');
     }
-    if (h.indexOf('#device/') === 0) {
-      var rest = h.slice('#device/'.length);
-      var settings = /\/settings$/.test(rest);
-      var name = decodeURIComponent(settings ? rest.slice(0, -'/settings'.length) : rest);
-      if (cur !== name) openDevice(name);
-      // 共享给你的那台设备没有「设备设置」这一屏：那一页从上到下都是设备主人
-      // 的开关（改别名、通知、解除设备），中继对它们一律 403。
-      // 以前这里照样切过去，而 openDevice 对共享设备是提前返回的 —— 它根本
-      // 没走到 loadDeviceSettings，于是那一屏上留着的是**上一台**设备的名字、
-      // 别名与通知卡片，还有一枚「解除设备」。用户点齿轮看见别人那台
-      // 机器的设置，就是这么来的。按门户已有的做法（allowedSet 把非管理员从
-      // 邀请退回令牌）退回设备页，地址一并改掉，收藏和刷新才落在同一屏。
-      if (settings && (devMeta[name] || {}).shared) {
-        history.replaceState(null, '', '#device/' + encodeURIComponent(name));
-        showView('device');
-        return;
-      }
-      // 设备的待审批要接着轮询，所以进它的设置页时不断开连接，只换显示的那一屏。
-      showView(settings ? 'devsettings' : 'device');
-      return;
-    }
-    // 设置有自己的地址：刷新、后退、把链接发给自己都该回到同一页。
-    if (h.indexOf('#settings') === 0) {
+    cancelLayers();
+    resetMotion();
+    if (h === '#settings' || h.startsWith('#settings/')) {
       closeDevice();
-      // '#settings' 和 '#settings/' 切完都是空串，那就是清单那一级。
       openSheet(h.slice('#settings/'.length));
       return;
     }
-    closeDevice();
     showView('devices');
-    refreshAsks();
+    var requested, settings = false;
+    if (h.startsWith('#device/')) {
+      var rest = h.slice('#device/'.length);
+      settings = rest.endsWith('/settings');
+      try { requested = devRow(decodeURIComponent(settings ? rest.slice(0, -9) : rest)); } catch (_) {}
+      if (!requested) {
+        if (devices.length) toast(t().eNoDevice, true);
+        history.replaceState(null, '', '#devices');
+      } else if (settings && !isOwner(requested)) {
+        history.replaceState(null, '', '#device/' + encodeURIComponent(requested.name));
+        settings = false;
+      }
+    }
+    var device = requested || devices.find(function (d) { return keyOf(d) === lastKey; }) || devices[0];
+    if (device) {
+      openDevice(device);
+      centerDock(true);
+      if (requested && settings) openPanel('settings');
+      refreshPending();
+    } else {
+      closeDevice();
+      renderDevices();
+    }
+    if (h.startsWith('#pair?')) {
+      var q = new URLSearchParams(h.slice('#pair?'.length));
+      var p = { device: q.get('device') || '', fp: q.get('fp') || '', name: q.get('name') || '', label: q.get('label') || '' };
+      if (p.device && p.fp) showPair(p);
+    }
   }
   window.addEventListener('hashchange', route);
   $('#home').onclick = function () { go('devices'); };
 
-  /* 语言切换后重画所有 JS 生成的内容 */
   function repaint() {
-    if (cur) paintDeviceVersions(devRow(cur) || {});
-    if (cur && lastState) applyState(lastState);
-    else renderDevices();
+    if (!ready) {
+      if (!me && identityError) renderDevices();
+      return;
+    }
+    if (galleryVisible()) {
+      renderDevices();
+      applyPending(pending);
+      if (lastState) applyState(lastState, true);
+      else if (identityChange) renderIdentityChanged(identityChange);
+      else if (consoleFailed) $('#dBlank').textContent = t().cantReach;
+    }
     $('#dsAliasIn').placeholder = t().aliasNone;
     dlDone = false; clDone = false;
     if ($('[data-view="settings"]').classList.contains('show') && setLoaders[curSet]) {
@@ -2342,23 +2887,33 @@
   applyLang(saved === 'zh' || saved === 'en' ? saved
     : (navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
 
-  // 路由要等身份到手：allowedSet 靠 me.role 判断，me 还是 null 时
-  // #settings/invites 会被放行，那正是 issue #10 那个洞。
-  var whoami = jget('/api/me').then(function (m) {
-    me = m;
-    paintWho(m);
-    if (m.role === 'admin') $('#sInvites').hidden = false;
-    if (m.mail) $('#sEmail').hidden = false;
-  }).catch(function (e) {
-    // 页面本身是门后面的，正常走不到这里；开着的旧标签页在门立起来之后
-    // 刷新数据时会碰到，送它去门页。
-    if (e && e.status === 403 && ('' + e.message).trim() === 'email-required') {
-      location.href = '/auth/email?next=%2F';
-      return;
-    }
-    $('#who').hidden = false;
-    $('#whoName').textContent = t().notSignedIn;
-  });
+  // Keep owner settings and pairing links intact until the account is known.
+  // Retrying both reads also resolves duplicate device names in the right namespace.
+  function startPortal() {
+    if (ready || starting) return;
+    starting = true;
+    $('#gear').disabled = true;
+    var whoami = jget('/api/me').then(function (m) {
+      if (!m || !m.namespace) { identityError = 'cantIdentify'; return; }
+      me = m;
+      paintWho(m);
+      $('#sInvites').hidden = m.role !== 'admin';
+      $('#sEmail').hidden = !m.mail;
+    }, function (e) {
+      if (e.status === 403 && ('' + e.message).trim() === 'email-required') {
+        location.href = '/auth/email?next=' + encodeURIComponent('/' + (location.hash.startsWith('#pair?') ? location.hash : ''));
+      }
+      identityError = e.status === 401 || e.status === 403 ? 'notSignedIn' : 'cantIdentify';
+    });
+    Promise.all([loadDevices(), whoami]).then(function () {
+      starting = false;
+      if (!me) return renderDevices();
+      noteDevices(devices);
+      ready = true;
+      $('#gear').disabled = false;
+      route();
+    });
+  }
 
   function paintWho(m) {
     var login = m.login || m.identity || '';
@@ -2393,6 +2948,17 @@
     if (d && d.current) { $('#ver').textContent = d.current; $('#ver').hidden = false; }
   }).catch(function () {});
 
-  Promise.all([loadDevices(), whoami]).then(route);
-  setInterval(function () { if (!cur) refreshAsks(); }, 4000);
+  startPortal();
+  setInterval(function () { if (!document.hidden) refreshPending(); }, 4000);
+  function refreshGallery() {
+    if (document.hidden) return;
+    if (!ready) return startPortal();
+    if (!galleryVisible()) return;
+    if (!listing) loadDevices(true);
+    if (panel !== 'settings') loadPhone();
+    if (selected && (archetype(selected) === 'server' || !mayAdminister(cur))) loadLog();
+  }
+  setInterval(refreshGallery, 15000);
+  document.addEventListener('visibilitychange', refreshGallery);
+  window.addEventListener('online', refreshGallery);
 })();

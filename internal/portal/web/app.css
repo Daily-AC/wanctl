@@ -1,10 +1,4 @@
-/* wanctl 门户
-   视觉真源 docs/design/DESIGN.md。改这里之前先改那里。
-   与官网 site/assets/app.css 同一套 token、同一套字体、同一套语法，两种密度：
-   官网极疏（一屏一个主体、正文 17px），门户中密（一屏看完六台、正文 15px）。
-
-   门户没有「产品渲染」，所以这里**一处阴影都没有**——官网那道唯一的投影
-   只属于停在桌面上的那两块屏。 */
+/* Shared portal typography and controls. See docs/design/DESIGN.md. */
 
 /* ── fonts ─────────────────────────────────────────────────────────── */
 /* 自托管，不走 Google Fonts。ls 在大陆，访客拉不稳。
@@ -142,6 +136,7 @@ a:hover{text-decoration:underline}
    这里随手写一句 display:block 就会把它盖掉，图没加载出来时留下一个碎图标。 */
 .ava img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .top .tools{display:flex;align-items:center;gap:6px;flex:none}
+.top .who[hidden]+.tools{margin-left:auto}
 /* 头部的三个次级控件（版本号 / 语言 / 齿轮）共用一个形状。
    圆角 999 在这套语法里本来只给主 CTA 和 pill —— 它们是 pill。 */
 .chip{
@@ -291,70 +286,230 @@ h2{margin:0;font-size:20px;font-weight:600;line-height:1.2;letter-spacing:-.3px}
   padding:clamp(34px,6vw,60px) 0;text-align:center;color:var(--ink-2);font-size:14px;
 }
 
-/* ── 设备 ──────────────────────────────────────────────────────────── */
-.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
-.dev{
-  /* 网格把同一行的卡片拉成等高；button 默认把内容垂直居中，于是有别名的
-     那张（两行）和没有的（一行）名字不在同一条基线上。列排从顶开始。 */
-  display:flex;flex-direction:column;justify-content:flex-start;
-  width:100%;text-align:left;font:inherit;color:inherit;cursor:pointer;
-  background:var(--canvas);border:1px solid var(--hairline);border-radius:18px;
-  padding:14px 16px;transition:border-color .16s var(--ease),background .16s var(--ease);
+/* Spotlight Gallery. Only the equipment illustrations use a blue wallpaper. */
+.portal{
+  --screen:#1d1d1f;--on-screen:#f5f5f7;--screen-muted:#b5b5ba;
+  --wallpaper:linear-gradient(134deg,#093c89,var(--blue) 53%,#79baff);
+  --aluminium:#d2d2d7;
+  --chevron:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2386868b' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
 }
-.dev:hover{border-color:var(--ink-3);background:var(--canvas-2)}
-.dev:active{transform:scale(.995)}
-.dev .nm{display:flex;align-items:center;gap:8px;font-size:16px;font-weight:600;letter-spacing:-.3px}
-/* 在线 = 实心墨点，离线 = 空心发丝圈。实心 vs 空心是无色的强区分，
-   不必为「活着」发明一个绿色。 */
-.dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--ink)}
+.portal:lang(zh),.portal :is(button,h1,h2):lang(zh){letter-spacing:0}
+.portal:lang(zh){line-height:1.6}
+.portal .who .nm,.portal .who .ns{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.portal .ava{font-size:12px}
+.portal .chip,.portal .brand{min-height:34px}
+.portal .chip.icon svg{width:18px;height:18px}
+#jump{display:inline-flex;align-items:center;justify-content:center;gap:6px;color:var(--ink-2)}
+#jump svg{width:18px;height:18px}
+#jump kbd{font:inherit}
+.portal main:has([data-view="devices"].show){
+  padding-top:0;padding-bottom:var(--safe-bottom);
+}
+#gallery,#onboard{
+  display:flex;flex-direction:column;justify-content:center;
+  min-height:calc(100vh - 48px - var(--safe-top) - var(--safe-bottom));
+  min-height:calc(100svh - 48px - var(--safe-top) - var(--safe-bottom));
+  padding:22px 0 clamp(28px,8vh,88px);
+}
+#onboard{text-align:center}
+.onboard{align-self:center;max-width:30rem}
+.onboard h1{color:var(--ink);text-wrap:balance}
+.onboard p{margin:12px 0 0}
+.onboard .btn{margin-top:24px;min-height:44px;padding-inline:30px}
+.pending-link,.tab,.device-meta,.dev,.arrow,#jumpList button,.stage-review{
+  appearance:none;font:inherit;color:inherit;border:none;background:none;padding:0;
+  cursor:pointer;transition:background-color .16s var(--ease),color .16s var(--ease);
+}
+.pending-link{
+  align-self:center;display:inline-flex;align-items:center;gap:10px;max-width:100%;min-height:44px;
+  color:var(--blue);background:var(--blue-wash);border-radius:999px;padding:8px 19px;
+  margin-bottom:clamp(24px,5vh,54px);font-size:14px;font-weight:600;
+}
+.pending-link:hover,.stage-review:hover{text-decoration:underline}
+.pending-link::after,.tab:not(.primary)::after{
+  content:"";width:14px;height:14px;flex:none;background:currentColor;
+  mask:var(--chevron) center/contain no-repeat;-webkit-mask:var(--chevron) center/contain no-repeat;
+}
+.carousel{position:relative;padding-inline:52px;overscroll-behavior-x:contain}
+.arrow{
+  position:absolute;top:50%;transform:translateY(-50%);border-radius:50%;
+  display:grid;place-items:center;width:44px;height:44px;color:var(--ink-2);background:var(--canvas-2);
+}
+.arrow.prev{left:0}
+.arrow.next{right:0}
+.arrow:hover{color:var(--ink)}
+.arrow:disabled{opacity:.35;cursor:default}
+.arrow svg,.device-meta svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.track{position:relative;overflow:hidden;touch-action:pan-y pinch-zoom;user-select:none;-webkit-user-select:none}
+.carousel:has(.arrow:not([hidden])) .track{cursor:grab}
+.carousel .track.dragging{cursor:grabbing}
+.slide{
+  display:grid;align-items:center;grid-template-columns:minmax(0,1.85fr) minmax(238px,1fr);
+  gap:clamp(32px,5vw,68px);padding:8px 14px;
+}
+/* On a subsequent swipe, Chromium can reuse a transform animation's
+   inherited inert state from behind a sheet. Make the live slide explicit. */
+.portal:not(.locked) #slide{interactivity:auto}
+.slide[inert]{position:absolute;inset:0;pointer-events:none}
+.device-side{min-width:0;overflow-wrap:anywhere}
+.identity h1{line-height:1.18;text-wrap:balance}
+.identity h1.long{font-size:26px;text-wrap:pretty}
+.identity .real{display:block;color:var(--ink-2);font-size:13px;margin-top:5px}
+.device-meta{
+  display:inline-flex;align-items:center;gap:5px;min-height:40px;max-width:100%;text-align:left;
+  color:var(--ink-2);font-size:14px;
+}
+.device-meta:hover{color:var(--blue)}
+.device-meta svg{width:14px;height:14px;flex:none}
+.dot{display:inline-block;width:7px;height:7px;margin-right:3px;flex:none;border-radius:50%;background:currentColor}
 .dot.off{background:none;border:1.5px solid var(--ink-3)}
-.dev.offline{color:var(--ink-2)}
-.dev.offline .nm{color:var(--ink-2);font-weight:400}
-/* 「最近」只在离线时出现。在线设备这一行永远是「刚刚」，等于空转。 */
-.dev .seen,.dev .real{display:block;margin-top:8px;font-size:12px;color:var(--ink-2)}
-.dev .badge{
-  margin-left:auto;font-size:11.5px;color:var(--ink-2);font-weight:400;
-  border:1px solid var(--hairline);border-radius:999px;padding:1px 8px;white-space:nowrap;
+.device-actions{display:flex;flex-direction:column;gap:2px;margin-top:12px}
+.tab{
+  display:flex;align-items:center;gap:10px;min-height:42px;width:100%;padding:8px 10px;
+  border-radius:8px;text-align:left;font-size:15px;
 }
-/* 有人在等这台设备。数字比任何图标都直接。 */
-.dev .badge.waiting{color:var(--blue);border-color:var(--blue)}
-.dev .shared{display:block;margin-top:8px;font-size:12px;color:var(--ink-2)}
-
-/* 首台设备的引导。只在一台都没有时出现——有设备之后它就是常驻噪声。 */
-.onboard{
-  border:1px solid var(--hairline);border-radius:18px;padding:22px 24px;
-  display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+.tab:not(.primary)::after{color:var(--ink-3);margin-left:auto}
+.tab:hover{background-color:var(--canvas-2)}
+.tab.primary{
+  justify-content:center;min-height:46px;margin-bottom:12px;text-align:center;
+  color:var(--canvas);background:var(--blue);border-radius:999px;font-weight:600;
 }
-.onboard p{margin:0;flex:1 1 20rem;min-width:0;color:var(--ink-2)}
+.tab.primary:hover{background:var(--blue-hi)}
+.tab.primary:active,.pending-link:active{transform:scale(.98)}
+#nWait{font-variant-numeric:tabular-nums}
+#nWait::before{content:"· ";margin-left:-6px}
+#upgradeNote{margin-left:auto;color:var(--blue);font-size:13px;text-align:right}
+#dPackages:not(.primary)::after{margin-left:0}
+#dRetry.primary{color:var(--ink);background:var(--canvas-2)}
+#dRetry.primary:hover{color:var(--blue)}
 
-/* ── 设备下钻 ──────────────────────────────────────────────────────── */
+/* Keep the frame stable as the platform, pending state and activity arrive. */
+.stage{
+  position:relative;width:100%;aspect-ratio:16 / 10;container-type:inline-size;
+  display:flex;align-items:center;justify-content:center;overflow:hidden;isolation:isolate;
+  border-radius:18px;background:var(--canvas-2);font-size:14px;
+}
+.stage[data-type="status"]{flex-direction:column;gap:12px;padding:6%;text-align:center;overflow-wrap:anywhere}
+.stage[data-type="status"] .mk{width:52px;height:52px;color:var(--ink-2)}
+.stage[data-type="desktop"]{background:var(--wallpaper)}
+.desktop-window,.desktop-card{
+  position:absolute;width:51%;display:flex;flex-direction:column;align-items:flex-start;
+  padding:4cqw;gap:1.1cqw;border-radius:clamp(8px,2.4cqw,18px);
+  font-size:clamp(12px,2.3cqw,15px);overflow-wrap:anywhere;
+}
+.desktop-window{
+  left:8%;top:16%;min-height:57%;background:var(--screen);color:var(--on-screen);
+}
+.desktop-window .mono{font-size:clamp(12px,2cqw,14px);color:var(--screen-muted);width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.desktop-window strong{margin-top:3cqw;font-size:clamp(16px,3.6cqw,24px)}
+.desktop-window span:last-child{max-width:72%}
+.desktop-card{
+  right:7%;bottom:21%;width:46%;min-height:36%;justify-content:center;
+  background:var(--canvas);color:var(--ink);line-height:1.45;
+}
+.desktop-card strong:lang(en)::first-letter{text-transform:uppercase}
+.desktop-card strong{font-size:clamp(14px,2.8cqw,19px)}
+.desktop-card span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--ink-2)}
+.stage-review{display:flex;align-items:center;font-weight:600;color:var(--blue);min-height:44px;margin-bottom:-1.5cqw}
+.taskbar{
+  position:absolute;inset:auto 0 0;display:flex;align-items:center;justify-content:space-between;
+  min-height:10%;padding:1.4cqw 3.5cqw;background:var(--blue-wash);font-size:clamp(12px,2.2cqw,14px);
+}
+.stage[data-type="server"]{background:var(--screen);color:var(--on-screen);display:grid;grid-template-rows:auto minmax(0,1fr) auto;grid-template-columns:minmax(0,1fr)}
+.terminal-head,.terminal-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:16px;color:var(--screen-muted);
+  padding:2.5cqw 4.5cqw;font-size:clamp(12px,2.35cqw,15px);
+}
+.terminal-head .mono,.terminal-line span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.terminal-head .mono{color:var(--on-screen)}
+.terminal-body{
+  min-height:0;display:flex;flex-direction:column;justify-content:flex-end;
+  gap:2.7cqw;padding:1.5cqw 4.5cqw;font-size:clamp(12px,2.3cqw,16px);
+}
+.terminal-line{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,24%);gap:2cqw;align-items:center}
+.terminal-line time,.terminal-line span:last-child,.terminal-ready{color:var(--screen-muted)}
+.terminal-line span:last-child{text-align:right}
+.terminal-ready{align-self:center;margin:auto}
+.stage[data-type="phone"]{gap:7%}
+.phone-frame{
+  position:relative;height:84%;aspect-ratio:1 / 2.05;display:flex;background:var(--screen);
+  padding:clamp(4px,.95cqw,6px);border-radius:5cqw;
+}
+.phone-screen{
+  width:100%;border-radius:4.15cqw;display:flex;flex-direction:column;align-items:center;
+  justify-content:space-between;gap:1cqw;padding:5cqw 1.5cqw 3cqw;text-align:center;color:var(--canvas);
+  font-size:clamp(12px,2.2cqw,15px);background:var(--wallpaper);line-height:1.25;
+}
+.phone-screen::before{
+  content:"";position:absolute;top:2.3cqw;left:50%;transform:translateX(-50%);
+  width:1.3cqw;height:1.3cqw;border-radius:50%;background:var(--screen);
+}
+.phone-screen .mk{width:50%;height:auto}
+.phone-screen strong{background:var(--canvas);color:var(--ink);padding:1.5cqw;border-radius:8px;font-weight:600}
+.phone-links{margin:0;max-width:33%;font-size:clamp(13px,2.65cqw,16px)}
+.phone-links div+div{margin-top:4cqw}
+.phone-links dt{font-weight:600}
+.phone-links dd{margin:2px 0 0;color:var(--ink-2);font-size:clamp(12px,2.2cqw,14px)}
+.stage[data-type="sleep"]{flex-direction:column;color:var(--ink-2);font-size:clamp(13px,2.4cqw,15px)}
+.sleep-lid{
+  width:42%;aspect-ratio:16/10;display:grid;place-items:center;color:var(--screen-muted);background:var(--screen);
+  border:solid var(--aluminium);border-width:.65cqw .65cqw 0;border-radius:2cqw 2cqw 0 0;
+}
+.sleep-lid .mk{width:25%;height:auto}
+.sleep-base{width:50%;height:2.1cqw;background:var(--aluminium);border-radius:0 0 2cqw 2cqw;margin-bottom:4cqw}
+
+/* Metadata-only neighbor while dragging, without opening another console. */
+.neighbor .stage{display:flex;flex-direction:column}
+.neighbor .stage[data-type="desktop"]{background:var(--canvas-2)}
+.neighbor .stage:not([data-type="sleep"]) .sleep-lid{background:var(--wallpaper);color:var(--canvas)}
+.neighbor .sleep-base{margin:0}
+.neighbor .phone-screen{justify-content:center}
+.neighbor .stage strong{font-size:clamp(24px,6cqw,36px)}
+
+/* Center within the strip, clamping to the first and last device. */
+.dock{
+  position:relative;display:flex;justify-content:safe center;gap:10px;max-width:100%;
+  margin-top:clamp(32px,7vh,78px);padding-block:10px;overflow-x:auto;overscroll-behavior-x:contain;
+  scrollbar-width:none;scroll-padding-inline:8px;
+}
+.dock::-webkit-scrollbar{display:none}
+.dock:has(.dev:only-child){display:none}
+.dev{
+  position:relative;flex:0 0 94px;display:flex;flex-direction:column;align-items:center;
+  min-width:0;gap:10px;padding:4px 0;font-size:12px;color:var(--ink-2);border-radius:8px;
+}
+.dock-label{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.thumb{
+  width:68px;height:44px;border-radius:8px;background:var(--canvas-2);display:grid;place-items:center;
+  color:var(--ink-2);outline:2px solid transparent;outline-offset:3px;
+  transition:outline-color .18s var(--ease),transform .2s var(--ease);
+}
+.dev:hover{color:var(--ink)}
+.dev:hover .thumb{transform:translateY(-2px)}
+.dev[aria-current="true"]{color:var(--ink);font-weight:600}
+.dev[aria-current="true"] .thumb{outline-color:var(--blue)}
+.dev[data-type="desktop"] .thumb{background:var(--wallpaper)}
+.dev[data-type="server"] .thumb{background:var(--screen);color:var(--on-screen)}
+.dev[data-type="server"] i::after{content:">_";font:600 16px var(--mono)}
+.dev[data-type="phone"] i{width:16px;height:31px;border:2px solid var(--screen);border-radius:4px;background:var(--wallpaper)}
+.dev[data-type="device"] i,.dev[data-type="sleep"] i{
+  width:32px;height:20px;border-radius:3px;border:1.5px solid var(--ink-2);position:relative;
+}
+.dev[data-type="device"] i::after,.dev[data-type="sleep"] i::after{
+  content:"";position:absolute;bottom:-4px;left:-4px;right:-4px;height:2px;border-radius:2px;background:var(--ink-2);
+}
+.dev[data-type="sleep"] i{background:var(--ink-2)}
+.dock-count{
+  position:absolute;right:6px;top:-4px;min-width:20px;padding:0 4px;line-height:17px;border-radius:999px;
+  border:2px solid var(--canvas);font-size:12px;color:var(--canvas);background:var(--blue);font-weight:600;
+}
+
+
 .back{
   font:inherit;font-size:13px;color:var(--ink-2);background:none;border:0;
   padding:0 0 14px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;
 }
 .back:hover{color:var(--ink)}
-.dhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px}
-/* 收缩得下去，也断得开。以前是 flex:0 0 auto —— 一个 32 字的机器名
-   （DESKTOP-RQFV0SH-workstation-long）于是保持 max-content 宽，把整页顶宽。 */
-.dhead h1{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
-.dhead .fp{
-  color:var(--ink-2);flex:1 1 100%;order:9;margin-top:2px;
-  /* 指纹是拿来跟终端里那串逐字符核对的，所以整串可见、不截断、不藏在一次点击后面
-     —— enroll 页早就是这么处理的（.auth .fp），同一个东西在两个表面上不该有两种脾气。
-     51 个字符（SHA256: + 44）在 390px 的手机上按 12px 要 367px，而内容宽只有 350，
-     于是它把整个页面撑宽，手机 Chrome 跟着把布局视口一起撑宽，浮层就按那个被撑坏的
-     宽度居中 —— 甲方那张「确认框被推到右边、右缘切掉」的截图就是这么来的。
-     字号跟着视口缩，让这一串在任何手机上都落成一行；break-all 是兜底，
-     万一还是放不下，它宁可折行也不许顶破页面。 */
-  font-size:min(12px,2.85vw);word-break:break-all;
-}
-.dhead .real{font-size:13px;color:var(--ink-2);min-width:0;overflow-wrap:anywhere}
-/* 执行模式是这台设备的一个属性，不是一个页面 —— 所以它住在标题行，
-   而不是像以前那样独占一个 tab。
-
-   胶囊是原来那个 <select> 的形状（同样的字号、圆角、发丝线边框、红色变体），
-   只是里面换成了一个按钮加一张自绘的菜单：原生下拉在 macOS Chrome 上是一张
-   系统菜单，浮在胶囊左上方盖住设备名，看着不属于这一行。 */
 .modemenu{position:relative;flex:none}
 .dhead .modesel{
   width:auto;flex:none;font:inherit;font-size:13px;color:var(--ink);background:var(--canvas);
@@ -376,12 +531,9 @@ h2{margin:0;font-size:20px;font-weight:600;line-height:1.2;letter-spacing:-.3px}
 .dhead .modesel .cv{flex:none;opacity:.5;transition:transform .16s var(--ease)}
 .dhead .modesel[aria-expanded="true"] .cv{transform:rotate(180deg)}
 
-/* 菜单贴着胶囊的下沿开、左缘对齐 —— 它是这个控件长出来的，不是飘在页面上的
-   另一块东西。整份样式表一处阴影都没有，这里也不破例：白底加一圈发丝线就够分层。
-   left 由 app.js 在打开时校一次：胶囊靠得太右时把菜单往回收，
-   横向溢出在手机上会把布局视口一起撑坏（见本文件末尾断点里的账）。 */
+/* Right alignment keeps the list inside its scrollable sheet. */
 .modelist{
-  position:absolute;top:calc(100% + 6px);left:0;z-index:var(--z-overlay);
+  position:absolute;top:calc(100% + 6px);right:0;z-index:var(--z-overlay);
   margin:0;padding:4px;list-style:none;min-width:100%;
   background:var(--canvas);border:1px solid var(--hairline);border-radius:12px;
 }
@@ -397,20 +549,6 @@ h2{margin:0;font-size:20px;font-weight:600;line-height:1.2;letter-spacing:-.3px}
 .modeopt .ck{flex:none;visibility:hidden}
 .modeopt[aria-selected="true"] .ck{visibility:visible}
 
-.tabs{display:flex;gap:2px;border-bottom:1px solid var(--hairline);margin:20px 0 22px}
-.tab{
-  font:inherit;font-size:14px;color:var(--ink-2);background:none;border:0;
-  padding:9px 14px;cursor:pointer;position:relative;white-space:nowrap;
-  display:inline-flex;align-items:center;gap:7px;
-}
-.tab:hover{color:var(--ink)}
-.tab.on{color:var(--ink);font-weight:600}
-/* 当前项的下划线压在容器那条发丝线上 —— 颜色变化就是分隔，不另加边框 */
-.tab.on::after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:2px;background:var(--ink)}
-.tab .n{
-  font-size:11.5px;font-weight:400;color:#fff;background:var(--blue);
-  border-radius:999px;padding:0 6px;min-width:17px;text-align:center;
-}
 .pane{display:none}
 .pane.show{display:block}
 
@@ -506,7 +644,7 @@ td.tempty{padding:26px 0;color:var(--ink-2);font-size:13.5px;text-align:center}
 /* ── 表单 ──────────────────────────────────────────────────────────── */
 .form{display:grid;gap:14px;max-width:34rem}
 .field{display:grid;gap:5px}
-.field label{font-size:13px;color:var(--ink-2)}
+.field label,label.field>span{font-size:13px;color:var(--ink-2)}
 input,select,textarea{
   font:inherit;font-size:14px;color:var(--ink);background:var(--canvas);
   border:1px solid var(--hairline);border-radius:8px;padding:8px 11px;width:100%;
@@ -831,7 +969,6 @@ pre code{background:none;padding:0;font-size:1em}
      负外边距要跟着改，否则齿轮的墨迹会比底下的卡片往里缩 12px。 */
   .top .tools > .chip.icon:last-child{margin-right:-12px}
   .back{padding:9px 8px 14px;margin-left:-8px}
-  .tab{padding:11px 14px}
   .dhead .modesel{padding:9px 12px;min-height:40px}
   /* 菜单里的两条也是手指靶子：13px 的字加 11px 上下内边距正好 40。 */
   .modeopt{padding:11px 12px}
@@ -927,10 +1064,130 @@ pre code{background:none;padding:0;font-size:1em}
 /* Installed versions stay readable for offline and shared devices. */
 .device-versions{margin:0 0 28px;color:var(--ink-2);font-size:13px}
 .device-versions div{display:flex;align-items:center;gap:12px;margin-top:6px;min-height:40px}
-.device-versions dt{flex:0 0 60px}
+.device-versions dt{flex:0 0 60px;white-space:nowrap}
 .device-versions dd{margin:0;overflow-wrap:anywhere;min-width:0}
 
 .device-versions dd{flex:1}
 .device-versions .btn{flex:none;min-height:40px;white-space:normal;max-width:150px}
 .install-status{font-size:13px;color:var(--ink-2);margin:-14px 0 28px;overflow-wrap:anywhere;line-height:1.6}
-@media(max-width:480px){.device-versions div{gap:8px}.device-versions dt{flex-basis:48px}.device-versions .btn{max-width:120px}}
+@media(max-width:480px){.device-versions div{gap:8px}.device-versions .btn{max-width:120px}}
+
+/* The sheet owns scroll and focus. A nested form takes over both until dismissed. */
+.portal.locked{overflow:hidden}
+.portal [inert] .tab.primary,.portal [inert] .btn:not(.ghost):not(.danger){background:var(--canvas-2);color:var(--ink)}
+.portal .ov:focus{outline:0}
+.portal .ov.show .modal{animation:open-panel .2s var(--ease)}
+@keyframes open-panel{from{opacity:.7;transform:translateY(10px)}}
+.portal .modal :is(input,select,textarea){font-size:16px}
+.sheet-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px}
+.sheet-head .btn{margin:-8px -8px 0 0;min-height:44px}
+.sheet-head h2{margin:0;line-height:1.25}
+.sheet-head>div{min-width:0}
+#dsName{display:block;margin-top:5px;overflow-wrap:anywhere;color:var(--ink-2);font-size:14px}
+.device-panel .sbody{padding:4px;margin:-4px;max-height:68vh;max-height:68svh}
+#panelIdentity{margin-bottom:18px}
+#dFp{display:block;font-size:13px;overflow-wrap:anywhere;color:var(--ink-2);user-select:all}
+#shareNotice{margin:10px 0 0}
+#policy{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;font-size:14px}
+.device-panel .asks{margin-bottom:0}
+.device-panel .ask .head{flex-wrap:wrap;overflow-wrap:anywhere}
+.device-panel .ask .head .host{max-width:100%}
+.device-panel .ask .head .what{flex:auto;white-space:normal;overflow:visible}
+.device-panel .ask .acts .btn{white-space:normal;overflow-wrap:anywhere;max-width:100%;min-height:44px}
+.device-panel .ask .scope{font-size:12px}
+.device-panel .ask .cmd{color:var(--ink);white-space:pre-wrap}
+.device-panel .ask .body p{color:var(--ink)}
+.device-panel .ask:not(:first-child) .acts .btn:first-child,.reqbox .ask .acts .btn:first-child{background:var(--canvas);color:var(--blue)}
+.device-panel .btn.soft{min-height:44px}
+.device-panel .card{border:none;border-radius:0;padding:16px 0}
+.device-panel .card+.card{margin:0;border-top:1px solid var(--hairline)}
+.device-panel .log-head{justify-content:flex-end;margin:0 0 10px}
+.device-panel .note{font-size:13px}
+.device-panel td,.device-panel td .sub{overflow-wrap:anywhere;font-size:13px}
+.device-panel td .act{margin:0;min-height:36px}
+.device-panel .blank{padding:36px 0}
+.device-panel .install-status{margin:12px 0 0;line-height:1.6}
+.device-panel .device-versions{margin:0}
+.jump-panel{max-width:32rem}
+#jumpInput{min-height:44px}
+#jumpList{margin-top:12px;max-height:52vh;max-height:52svh}
+#jumpList button{display:flex;align-items:center;gap:10px;width:100%;min-height:50px;text-align:left;padding:10px;border-radius:8px}
+#jumpList button:hover{background:var(--canvas-2)}
+#jumpList button[aria-selected="true"]{color:var(--blue);background:var(--blue-wash)}
+#jumpList button span:nth-child(2){flex:1;min-width:0;overflow-wrap:anywhere}
+#jumpList small{display:block;font-size:13px;color:var(--ink-2)}
+#jumpList [aria-selected="true"] small{color:var(--blue)}
+#jumpList button>small{max-width:42%;text-align:right;overflow-wrap:anywhere}
+
+@media(max-width:960px){
+  .carousel{padding-inline:42px}
+  .slide{gap:28px}
+  .arrow{width:38px;height:38px}
+}
+@media(max-width:760px){
+  .carousel{padding:0}
+  .arrow{display:none}
+  .track{margin-inline:-6px}
+  .slide{grid-template-columns:minmax(0,1fr);padding:6px;gap:22px}
+  .neighbor{align-content:start}
+  #gallery{padding:14px 0 14px;justify-content:flex-start}
+  .pending-link{margin-bottom:12px}
+  .dock{margin:auto 0 0;padding-top:22px;gap:6px}
+  .dev{flex-basis:86px}
+  .thumb{width:62px;height:40px}
+  .device-actions{margin-top:6px}
+  .device-meta,.tab,.portal .chip,.portal .brand,.portal .btn,.portal .modesel,.portal .modeopt{min-height:44px}
+  .tab.primary{margin-bottom:6px}
+  .portal .top .chip{min-width:44px}
+  #jump kbd{display:none}
+  .portal .chip.icon{padding:0}
+  .portal .top .tools>.chip.icon:last-child{margin-right:-13px}
+  .portal .tools{gap:0}
+  .portal .top{gap:8px}
+  .portal .top .who .nm,.portal .top .who .ns{display:none}
+  .portal .top .chip:not(.icon){padding-inline:6px}
+  .portal .ov{
+    padding:calc(12px + var(--safe-top)) calc(12px + var(--safe-right)) calc(12px + var(--safe-bottom)) calc(12px + var(--safe-left));
+  }
+  .portal .modal{padding:20px;max-height:calc(100svh - 24px - var(--safe-top) - var(--safe-bottom))}
+  .device-panel .sbody{max-height:74svh}
+  .device-panel .ask :is(.head,.body,.acts){padding:12px}
+  .device-panel .ask .head{gap:5px 10px}
+  .device-panel .ask .acts{gap:4px}
+  .device-panel .ask .acts .btn{padding:8px 10px}
+  .device-panel .kv{gap:6px 10px}
+  .device-panel .ask .cmd .tok.split{overflow-wrap:anywhere}
+  .device-panel .card .note{line-height:1.55}
+  .device-panel td .act{min-width:44px;min-height:44px}
+  .device-panel .install-status{font-size:13px}
+  #dl p>a:not(.btn),.delegation main p>a:not(.btn){
+    display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;
+    min-width:44px;min-height:44px;max-width:100%;overflow-wrap:anywhere;
+  }
+}
+@media(max-width:360px){
+  .portal .top{gap:4px}
+  .portal .top .brand{gap:4px}
+  .portal .top #ver{max-width:58px;overflow:hidden;text-overflow:ellipsis}
+  .portal .modal{padding:16px}
+  .portal .modal .btns{flex-wrap:wrap}
+}
+@container (max-width:460px){
+  .terminal-line:nth-last-child(n+5){display:none}
+  .terminal-body{gap:2cqw}
+  .desktop-card{width:48%;right:5%;padding:3cqw}
+  .desktop-window{left:6%;top:12%}
+  .desktop-card span{-webkit-line-clamp:1}
+  .desktop-window .mono{font-size:12px}
+}
+@container (max-width:340px){
+  .terminal-line:nth-last-child(n+4){display:none}
+  .phone-screen .mk{width:32%}
+  .phone-screen strong{padding:1cqw}
+  .desktop-card{bottom:16%}
+  .desktop-card .stage-review{margin-bottom:-2cqw}
+}
+@media(prefers-reduced-motion:reduce){
+  .portal .ov.show .modal{animation:none}
+  .dev:hover .thumb,.tab.primary:active,.pending-link:active{transform:none}
+}

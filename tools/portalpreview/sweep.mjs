@@ -7,6 +7,7 @@
  *
  *   tools/portalpreview/serve.sh 8724 &          # 先起预览
  *   node tools/portalpreview/sweep.mjs --out /tmp/sweep
+ *   node tools/portalpreview/sweep.mjs --gallery-only   # Real input and delayed-response checks
  *
  * 量的是六件事，全部是可判真假的数字，没有一条是形容词：
  *   1. 横向溢出   documentElement.scrollWidth > innerWidth
@@ -47,7 +48,7 @@ const CHROME = arg('--chrome', '/Applications/Google Chrome.app/Contents/MacOS/G
 const NOW = arg('--now', '');
 // 附加在每个 SPA 地址上的查询串，例如 --query avatar=off：
 // 想把某一处变化按住不动、只看别处差异时用它。
-const QUERY = arg('--query', '');
+const QUERY = arg('--query', 'avatar=off');
 
 const VIEWPORTS = arg('--viewports', '360x780,390x844,412x915,430x932,768x1024,1200x820,1440x900')
   .split(',').map((s) => { const [w, h] = s.split('x').map(Number); return { w, h }; });
@@ -70,11 +71,22 @@ const STATES = [
   { id: 'devices-noask', q: '&scene=noask' },
   { id: 'devices-empty', q: '&scene=empty' },
   { id: 'devices-down', q: '&scene=down' },
-  { id: 'dev-asks', q: '&view=device/bench-02' },
-  { id: 'dev-asks-long', q: `&view=device/${enc(DEV_LONG)}` },
-  { id: 'dev-asks-blank', q: '&view=device/kestrel' },
+  { id: 'gallery-windows', q: `&view=device/${enc(DEV_LONG)}`, expect: '.stage[data-type=desktop] .stage-review' },
+  { id: 'gallery-linux', q: '&view=device/atlas&scene=noask', expect: '.terminal-line:last-child' },
+  { id: 'gallery-linux-empty', q: '&view=device/atlas&scene=nolog', expect: '.terminal-ready' },
+  { id: 'gallery-android', q: '&adb=connected&scene=noask', expect: '.phone-screen' },
+  { id: 'gallery-many', q: '&scene=many&view=device/worker-25', expect: '.dev[data-dev=worker-25][aria-current=true]' },
+  { id: 'gallery-jump', q: '&scene=many', open: "document.querySelector('#jump').click()", expect: '#jumpSheet.show [aria-selected=true]' },
+  { id: 'gallery-all', q: '', open: "document.querySelector('#allWaiting').click()", expect: '#asks .ask' },
+  { id: 'gallery-identity', q: '&scene=identity', open: "document.querySelector('[data-tab=asks]').click()", expect: '#idOK' },
+  { id: 'gallery-unreachable', q: '&scene=console-down', expect: '.stage[data-type=status]' },
+  { id: 'dev-asks', q: '&view=device/bench-02', open: "document.querySelector('[data-tab=asks]').click()", expect:'#dAsks .ask' },
+  { id: 'dev-asks-long', q: `&view=device/${enc(DEV_LONG)}`, open: "document.querySelector('.stage-review').click()", expect:'#dAsks .ask' },
+  { id: 'dev-asks-blank', q: '&view=device/kestrel', open: "document.querySelector('[data-tab=asks]').click()", expect:'#dBlank' },
   { id: 'dev-trust', q: '&view=device/bench-02', open: `document.querySelector('.tab[data-tab="trust"]').click()` },
   { id: 'dev-trust-long', q: `&view=device/${enc(DEV_LONG)}`, open: `document.querySelector('.tab[data-tab="trust"]').click()` },
+  { id: 'dev-mode-menu', q: '&view=device/bench-02', expect: '#dModeList:not([hidden])',
+    open: "document.querySelector('[data-tab=trust]').click();document.querySelector('#dMode').click()" },
   { id: 'dev-log', q: '&view=device/bench-02', open: `document.querySelector('.tab[data-tab="log"]').click()` },
   { id: 'dev-shared', q: '&view=device/slate' },
   // 共享设备的两种样子。只能用的那台是一句话加一条横幅；能管的那台整屏都在，
@@ -95,6 +107,7 @@ const STATES = [
   { id: 'set-email-edit', q: '&view=settings/email', open: `document.querySelector('#eEdit').click()` },
   { id: 'set-email-pending', q: '&view=settings/email&scene=emailpending' },
   { id: 'set-notify', q: '&view=settings/notify' },
+  { id: 'set-telemetry', q: '&view=settings/telemetry', expect: '#telSessions' },
   { id: 'set-invites', q: '&view=settings/invites' },
   // 申请队列空掉的样子。整块该消失，下面那张邀请表不该因此塌掉。
   { id: 'set-invites-noreq', q: '&view=settings/invites&scene=noask' },
@@ -111,7 +124,7 @@ const STATES = [
 
   // B. 浮层
   { id: 'ask-bypass', q: '&view=device/bench-02',
-    open: `(()=>{const s=document.querySelector('#dMode');s.value='bypass';s.dispatchEvent(new Event('change'))})()` },
+    open: `document.querySelector('[data-tab=trust]').click(); document.querySelector('#dMode').click(); document.querySelector('.modeopt[data-v=bypass]').click()` },
   { id: 'ask-remove', q: '&view=device/bench-02/settings', open: `document.querySelector('#dsRemove').click()` },
   { id: 'ask-remove-long', q: `&view=device/${enc(DEV_LONG)}/settings`, open: `document.querySelector('#dsRemove').click()` },
   { id: 'ask-revoke-trust', q: '&view=device/bench-02',
@@ -140,18 +153,18 @@ const STATES = [
   { id: 'slip-token', q: '&view=settings/tokens',
     open: `document.querySelector('#tAdd').click();await new Promise(r=>setTimeout(r,350));document.querySelector('#formF [data-k]').value='studio';document.querySelector('#formYes').click()`,
     settle: 900 },
-  { id: 'slip-invite', q: '&view=settings/invites',
-    open: `document.querySelector('#iAdd').click();await new Promise(r=>setTimeout(r,350));document.querySelector('#formYes').click()`,
+  { id: 'slip-invite', q: '&view=settings/invites', expect: '#toast.show:not(.no)',
+    open: `document.querySelector('#iAdd').click();document.querySelector('#formF [data-k=login]').value='wren';document.querySelector('#formYes').click()`,
     settle: 900 },
-  { id: 'toast-bad', q: '&view=device/slate',
-    open: `document.querySelector('.tab[data-tab="asks"]').click();window.__t=1;(function(){const s=document.querySelector('#dMode');s.disabled=false;s.value='bypass';s.dispatchEvent(new Event('change'))})()`,
+  { id: 'toast-bad', q: '&view=settings/invites', expect: '#toast.show.no',
+    open: `document.querySelector('#iAdd').click();document.querySelector('#formYes').click()`,
     settle: 600 },
 
   // 顶栏那枚身份章的两种样子。头像挂在外壳上，所以它其实出现在上面每一个
   // 状态里 —— 这两条是把「图加载出来」和「退回字母」两条路各钉死一个状态，
   // 好让它们也各自被量到每一个视口。
-  { id: 'avatar-img', q: '&avatar=on' },
-  { id: 'avatar-letter', q: '&avatar=broken' },
+  { id: 'avatar-img', q: '&avatar=preview', expect: '#avaImg:not([hidden])' },
+  { id: 'avatar-letter', q: '&avatar=invalid', expect: '#avaLtr' },
 
   // D. 认证页（Go 渲染，预览里是静态的）
   ...['delegation', 'delegation-done', 'delegation-error', 'webfetch-connect', 'webfetch-help', 'oauth', 'oauth-error',
@@ -197,7 +210,24 @@ const AUDIT = (REF) => String.raw`(() => {
     cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0' &&
     (r.width > 0 || r.height > 0);
 
-  const over = [], trunc = [], small = [], unbreak = [], scroll = [], clippedControls = [];
+  const over = [], trunc = [], small = [], unbreak = [], scroll = [], clippedControls = [], previews = [];
+  // Only the filmstrip can scroll horizontally. Its container and current item
+  // must fit, and every other item must be reachable within its scroll range.
+  const dock = document.querySelector('#grid.dock');
+  const strip = dock && getComputedStyle(dock).overflowX === 'auto' && dock.scrollWidth > dock.clientWidth;
+  if (strip) {
+    const current = dock.querySelector('[aria-current=true]');
+    if (!current || current.offsetLeft < dock.scrollLeft - 1 ||
+        current.offsetLeft + current.offsetWidth > dock.scrollLeft + dock.clientWidth + 1) {
+      clippedControls.push({sel:'#grid', reason:'selected device outside filmstrip'});
+    }
+    for (const b of dock.children) {
+      if (b.offsetLeft < 0 || b.offsetLeft + b.offsetWidth > dock.scrollWidth + 1 ||
+          b.offsetWidth > dock.clientWidth || b.offsetHeight > dock.clientHeight) {
+        clippedControls.push({sel:sel(b), reason:'unreachable device'});
+      }
+    }
+  }
   /* 藏不住的元素。hidden 是这套界面里唯一的「不存在」开关，可浏览器默认表里
      [hidden]{display:none} 只有 (0,1,0) —— 随手一句带类名的 display 就压得过它，
      而那一句通常离出问题的地方很远（.sgroup button{display:block} 把「邀请」
@@ -216,20 +246,23 @@ const AUDIT = (REF) => String.raw`(() => {
     const cs = getComputedStyle(el);
     if (!vis(el, cs, r)) continue;
 
-    if (r.right > maxRight) maxRight = r.right;
-    if (r.right > vw + 1 || r.left < -1) { over.push(el); overSet.add(el); }
+    const inStrip = strip && el !== dock && dock.contains(el);
+    if (!inStrip && r.right > maxRight) maxRight = r.right;
+    if (!inStrip && (r.right > vw + 1 || r.left < -1)) { over.push(el); overSet.add(el); }
 
     // 截断：装得下才算数，装不下且是有意义的内容（名字/指纹/命令/路径）才上报
     const clipped = cs.overflowX === 'hidden' || cs.overflowX === 'clip' || cs.textOverflow === 'ellipsis';
     if (clipped && el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
       const txt = (el.textContent || '').trim();
-      trunc.push({ sel: sel(el), by: el.scrollWidth - el.clientWidth, text: txt.slice(0, 70),
+      // Stage excerpts have an explicit ellipsis and a full detail sheet.
+      const excerpt = el.matches('#stage [title], .dock-label') && (el.title || el.closest('button')?.title);
+      (excerpt ? previews : trunc).push({ sel: sel(el), by: el.scrollWidth - el.clientWidth, text: txt.slice(0, 70),
                    ellipsis: cs.textOverflow === 'ellipsis' });
     }
 
     // 自己能横向滚的容器：页面不溢出，但读者看不到全部内容。命令、路径、
     // 指纹被藏在右边和被省略号切掉是同一件事，只是形状不同。
-    if ((cs.overflowX === 'auto' || cs.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 1) {
+    if (el !== dock && (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 1) {
       scroll.push({ sel: sel(el), by: el.scrollWidth - el.clientWidth,
                     text: (el.textContent || '').trim().slice(0, 70) });
     }
@@ -242,7 +275,7 @@ const AUDIT = (REF) => String.raw`(() => {
       }
     }
 
-    if (el.matches('button,a[href],select,input,textarea,[role="button"]')) {
+    if (!inStrip && el.matches('button,a[href],select,input,textarea,[role="button"]')) {
       let reason = r.left < -1 || r.right > vw + 1 ? 'viewport' : '';
       let canScrollY = false;
       for (let p = el.parentElement; p && !reason; p = p.parentElement) {
@@ -250,7 +283,13 @@ const AUDIT = (REF) => String.raw`(() => {
         // Vertical scrolling is usable; clipping without a scroll path isn't.
         if (/(hidden|clip|auto|scroll)/.test(ps.overflowX) && (r.left < pr.left - 1 || r.right > pr.right + 1)) reason = sel(p) + ' horizontal';
         if (/(auto|scroll)/.test(ps.overflowY)) canScrollY = true;
-        if (!canScrollY && /(hidden|clip)/.test(ps.overflowY) && (r.top < pr.top - 1 || r.bottom > pr.bottom + 1)) reason = sel(p) + ' vertical';
+        // An open dialog locks the inactive page. Its normal state is swept
+        // separately. Keep checking clipping inside its scroll containers.
+        const behindDialog = p === document.body && p.classList.contains('locked') && el.closest('[inert]');
+        if (!canScrollY && !behindDialog && /(hidden|clip)/.test(ps.overflowY) && (r.top < pr.top - 1 || r.bottom > pr.bottom + 1)) reason = sel(p) + ' vertical';
+        // A fixed overlay is bounded by the viewport, even when the static
+        // document body behind it is shorter. Check its buttons directly below.
+        if (ps.position === 'fixed') break;
       }
       if (reason) clippedControls.push({sel: sel(el), reason});
     }
@@ -280,12 +319,14 @@ const AUDIT = (REF) => String.raw`(() => {
 
   // 浮层
   let modal = null;
-  const ov = [...document.querySelectorAll('.ov')].find((o) => o.classList.contains('show'));
+  const ov = document.querySelector('.ov.show:not([inert])');
   if (ov) {
     const m = ov.querySelector('.modal');
     const r = m.getBoundingClientRect();
-    const btns = [...m.querySelectorAll('.btns .btn')].map((b) => {
+    const btns = [...m.querySelectorAll('.btns .btn,.sheet-head .btn')].filter(b=>b.getClientRects().length).map((b) => {
       const q = b.getBoundingClientRect();
+      const hit = document.elementFromPoint(q.x + q.width/2, q.y + q.height/2);
+      if (!b.disabled && !b.contains(hit)) clippedControls.push({sel:sel(b),reason:'occluded dialog button'});
       return { text: b.textContent.trim().slice(0, 20), left: Math.round(q.left), right: Math.round(q.right),
                top: Math.round(q.top), bottom: Math.round(q.bottom),
                inside: q.left >= -1 && q.right <= vw + 1 && q.top >= -1 && q.bottom <= vh + 1 };
@@ -325,7 +366,7 @@ const AUDIT = (REF) => String.raw`(() => {
                         document.documentElement.scrollWidth - REF, innerWidth - REF),
     maxRight: Math.round(maxRight),
     language: document.documentElement.lang,
-    clippedControls,
+    clippedControls, previews, filmstrip: strip ? dock.scrollWidth : 0,
     over: overLeaf, trunc, small, unbreak, scroll, modal, ghost,
   };
 })()`;
@@ -333,19 +374,17 @@ const AUDIT = (REF) => String.raw`(() => {
 /* 这一屏画完了吗。判据是「地址要求的那个视图正在显示」，设备页还要多问一句
    指纹填上了没有 —— 它是 route() 里最后落下的那一笔。 */
 const READY = String.raw`return (() => {
-  const g = document.querySelector('#grid');
-  if (!g) return false;
-  const listed = g.children.length || document.querySelector('#onboard').children.length || g.querySelector('.blank');
-  if (!listed) return false;
   const shown = document.querySelector('.view.show');
   if (!shown) return false;
   const h = location.hash;
-  const want = h.indexOf('#device/') === 0 ? (/\/settings$/.test(h) ? 'devsettings' : 'device')
-             : h.indexOf('#settings') === 0 ? 'settings' : 'devices';
-  if (shown.dataset.view !== want) return false;
-  if (want === 'device') return !!document.querySelector('#dFp').textContent;
-  if (want === 'devsettings') return !!document.querySelector('#dsName').textContent.replace('—','');
-  return true;
+  if (h.startsWith('#settings')) return shown.dataset.view === 'settings';
+  if (shown.dataset.view !== 'devices') return false;
+  if (document.querySelector('#onboard:not([hidden]) #obGo')) return true;
+  const active = document.querySelector('#grid [aria-current=true]');
+  if (!active || !document.querySelector('#dFp').textContent) return false;
+  if (!h.startsWith('#device/')) return true;
+  if (decodeURIComponent(h.split('/')[1]) !== active.dataset.dev) return false;
+  return !h.endsWith('/settings') || !!document.querySelector('#deviceSheet.show [data-pane=settings].show');
 })()`;
 
 /* 冻结活的东西，好让截图可比：秒表、相对时间、以及正在滑出的 toast。 */
@@ -435,6 +474,16 @@ mkdirSync(OUT, { recursive: true });
 mkdirSync(SHOT_DIR, { recursive: true });
 
 const cdp = await connect(PORT);
+if (argv.includes('--gallery-only')) {
+  try {
+    const { checkGallery } = await import('./gallery-checks.mjs');
+    await checkGallery(cdp, BASE, OUT);
+  } finally {
+    cdp.close();
+    chrome.kill();
+  }
+  process.exit(0);
+}
 if (SAFE.length) {
   const [top, right, bottom, left] = SAFE;
   await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top, right, bottom, left } });
@@ -463,7 +512,7 @@ for (const vp of VIEWPORTS) {
         // `_s` 只为让每次导航的 URL 都不同 —— 同一个地址的 Page.navigate 有时
         // 只是复位滚动，不重新执行脚本，于是上一个状态的浮层会留在页面上。
         : st.hash ? `${BASE}/?lang=${lang}&_s=${st.id}${NOW ? '&now=' + NOW : ''}${QUERY ? '&' + QUERY : ''}`
-                  : `${BASE}/?lang=${lang}&_s=${st.id}${NOW ? '&now=' + NOW : ''}${QUERY ? '&' + QUERY : ''}${st.q || ''}`;
+                  : `${BASE}/?lang=${lang}&_s=${st.id}${NOW ? '&now=' + NOW : ''}${st.q || ''}${QUERY ? '&' + QUERY : ''}`;
 
       // 45s 而不是默认的 20s：机器上同时跑着别的浏览器时，一次导航偶尔会超时。
       // 超时了就记一行接着往下跑 —— 一次瞬时失败不该把整轮普查烧掉。
@@ -500,6 +549,11 @@ for (const vp of VIEWPORTS) {
       }
       await sleep(st.settle ?? 350);
       if (st.open) { await cdp.eval(st.open).catch(e => { navErr = String(e); }); await sleep(st.settle ?? 450); }
+      const expected = st.expect || (st.id.startsWith('ask-') ? '#ask.show' :
+        st.id.startsWith('form-') ? '#form.show' : st.hash ? '#pair.show' : '');
+      if (expected && !await cdp.eval(`return !!document.querySelector(${JSON.stringify(expected)})?.getClientRects().length`)) {
+        navErr = 'State did not appear: ' + expected;
+      }
       await cdp.eval(FREEZE).catch(() => {});
 
 
