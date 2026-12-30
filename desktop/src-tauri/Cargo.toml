@@ -1,0 +1,51 @@
+[package]
+name = "wanctl-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+members = ["compat/*"]
+default-members = [".", "compat/*"]
+resolver = "3"
+
+[build-dependencies]
+tauri-build = { version = "=2.8.1", default-features = false, features = ["config-json"] }
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.4"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "=2.13.1", default-features = false, features = ["wry", "tray-icon", "custom-protocol"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_Pipes",
+  "Win32_System_Threading", "Win32_System_IO"
+] }
+
+# Original, private adapters for the narrow APIs used by these locked
+# Tauri dependencies. See ../README.md before updating the lockfile.
+[patch.crates-io]
+dom_query = { path = "compat/html" }
+option-ext = { path = "compat/option" }
+unicode-ident = { path = "compat/xid" }
+icu_properties = { path = "compat/url-names" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+lto = "thin"

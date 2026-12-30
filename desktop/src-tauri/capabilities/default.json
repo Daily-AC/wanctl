@@ -1,0 +1,15 @@
+{
+  "identifier": "gallery",
+  "description": "Only the bundled main window may read the gallery and exchange typed desktop signals.",
+  "windows": [
+    "main"
+  ],
+  "local": true,
+  "permissions": [
+    "allow-gallery",
+    "allow-desktop-open",
+    "allow-desktop-send",
+    "allow-desktop-receive",
+    "allow-desktop-close"
+  ]
+}
