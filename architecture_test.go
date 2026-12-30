@@ -106,6 +106,7 @@ var archPackageLayers = map[string]int{
 	// Standalone module, still covered by the repository-wide import gate.
 	"plugins/remote-desktop":         5,
 	"plugins/remote-desktop/capture": 2,
+	"plugins/remote-desktop/input":   2,
 }
 
 type archEdge struct {

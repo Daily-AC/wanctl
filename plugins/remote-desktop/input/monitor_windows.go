@@ -25,6 +25,15 @@ type keyHook struct {
 	Extra                  uintptr
 }
 
+// Windows can silently remove a timed-out low-level hook. If the system
+// input clock advances without a corresponding hook callback, disarm too.
+// Read only timestamps, never keyboard state or key contents.
+func lastInputTime() (uint32, bool) {
+	info := [2]uint32{8, 0}
+	ok, _, _ := user.NewProc("GetLastInputInfo").Call(uintptr(unsafe.Pointer(&info)))
+	return info[1], ok != 0
+}
+
 func Arm(m *Monitor) (Injector, func(), error) {
 	ready, stop, done := make(chan bool, 1), make(chan struct{}), make(chan struct{})
 	var beat atomic.Int64
@@ -37,6 +46,11 @@ func Arm(m *Monitor) (Injector, func(), error) {
 		set := user.NewProc("SetWindowsHookExW")
 		remove := user.NewProc("UnhookWindowsHookEx")
 		next := user.NewProc("CallNextHookEx")
+		lastTime, ok := lastInputTime()
+		if !ok {
+			ready <- false
+			return
+		}
 		var last point
 		if ok, _, _ := user.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&last))); ok == 0 {
 			ready <- false
@@ -46,6 +60,7 @@ func Arm(m *Monitor) (Injector, func(), error) {
 		// even for our tagged moves so a remote warp is never counted twice.
 		mouse := windows.NewCallback(func(n int32, msg uintptr, p *mouseHook) uintptr {
 			if n == 0 {
+				lastTime = p.Time
 				x, y := p.Point.X-last.X, p.Point.Y-last.Y
 				last = p.Point
 				switch msg {
@@ -59,6 +74,9 @@ func Arm(m *Monitor) (Injector, func(), error) {
 			return r
 		})
 		keyboard := windows.NewCallback(func(n int32, msg uintptr, p *keyHook) uintptr {
+			if n == 0 {
+				lastTime = p.Time
+			}
 			if n == 0 && (msg == 0x100 || msg == 0x104) {
 				m.Observe(Press, uint64(p.Extra), 0, 0)
 			}
@@ -85,6 +103,7 @@ func Arm(m *Monitor) (Injector, func(), error) {
 		}
 		beat.Store(int64(time.Since(start)))
 		ready <- m.Armed()
+		var missed time.Time
 		for m.Active() {
 			select {
 			case <-stop:
@@ -99,7 +118,20 @@ func Arm(m *Monitor) (Injector, func(), error) {
 			} else {
 				time.Sleep(2 * time.Millisecond)
 			}
-			beat.Store(int64(time.Since(start)))
+			if at, ok := lastInputTime(); !ok {
+				return
+			} else if int32(at-lastTime) > 0 {
+				if missed.IsZero() {
+					missed = time.Now()
+				} else if time.Since(missed) > 50*time.Millisecond {
+					return
+				}
+			} else {
+				missed = time.Time{}
+			}
+			if time.Since(start)-time.Duration(beat.Swap(int64(time.Since(start)))) > 150*time.Millisecond {
+				return
+			}
 		}
 	}()
 	if !<-ready {

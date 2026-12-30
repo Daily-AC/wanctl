@@ -25,7 +25,7 @@ static CFMachPortRef tapCreate(uintptr_t h){
  CGEventMaskBit(kCGEventLeftMouseDragged)|CGEventMaskBit(kCGEventRightMouseDragged)|
  CGEventMaskBit(kCGEventOtherMouseDragged)|CGEventMaskBit(kCGEventScrollWheel)|
  CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventFlagsChanged);
- return CGEventTapCreate(kCGHIDEventTap,kCGHeadInsertEventTap,kCGEventTapOptionListenOnly,mask,observe,(void *)h);
+ return CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,kCGEventTapOptionListenOnly,mask,observe,(void *)h);
 }
 static bool canListen(void){
  if (__builtin_available(macOS 10.15,*)) return CGPreflightListenEventAccess();

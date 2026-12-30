@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pion/webrtc/v4"
 	"wanctl/plugins/remote-desktop/capture"
 	"wanctl/plugins/remote-desktop/input"
 )
@@ -91,5 +94,103 @@ func TestDisplayReleasesBeforeTeardown(t *testing.T) {
 				t.Fatal("held input survived stop")
 			}
 		})
+	}
+}
+
+// Exercise the actual wire and DataChannel callbacks with a recording
+// injector. No native input, hook, permission check or screen is involved.
+func TestDisplayTransportDrains(t *testing.T) {
+	for _, path := range []string{"channel", "stdio", "escape", "tap-disabled", "motion"} {
+		t.Run(path, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			f := &fakeInjector{}
+			d, err := fakeBackend(f).prepare("control", &hello{})
+			must(t, err)
+			defer d.close()
+			s, err := d.session(ctx, openRequest{RequestID: sessionID, Method: "control", Resource: "display/human/19"})
+			must(t, err)
+			s.source = &capture.Synthetic{}
+			pc, err := loopbackAPI().NewPeerConnection(webrtc.Configuration{})
+			must(t, err)
+			defer pc.Close()
+			v := &viewer{pc: pc, frames: make(chan []byte, 8), replies: make(chan reply, 64)}
+			host, child := net.Pipe()
+			defer host.Close()
+			defer child.Close()
+			must(t, host.SetDeadline(time.Now().Add(8*time.Second)))
+			w := newWire(ctx, stdio{child, child})
+			done := make(chan error, 1)
+			go func() { done <- w.stream(ctx, s, maxChunk) }()
+			packets := make(chan frame, 16)
+			go func() {
+				defer close(packets)
+				for {
+					pkt, err := readFrame(host)
+					if err != nil {
+						return
+					}
+					select {
+					case packets <- pkt:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+			var seq uint64
+			v.negotiate(t, ctx, sessionID, func(sig Signal) {
+				seq++
+				sendPacket(t, host, data(seq, jsonPacket(sig).encode()))
+			}, func() Signal {
+				pkt := take(t, packets)
+				var sig Signal
+				must(t, json.Unmarshal(pkt.data[dataHeader+5:], &sig))
+				return sig
+			})
+			state := v.state(t, Human)
+			v.send(t, Input{Type: "keydown", Code: "KeyZ", Seq: 1, Epoch: state.Epoch}, "ack")
+			v.send(t, Input{Type: "pointerdown", Button: new(0), X: new(.1), Y: new(.5), Seq: 2, Epoch: state.Epoch}, "ack")
+			switch path {
+			case "channel":
+				must(t, v.dc.Close())
+			case "stdio":
+				must(t, host.Close())
+			default:
+				if path == "escape" {
+					v.send(t, Input{Type: "keydown", Code: "Escape"}, "state")
+				} else if path == "motion" {
+					s.monitor.Observe(input.Motion, 0, 12, 0)
+				} else {
+					s.monitor.Observe(input.Disabled, 0, 0, 0)
+				}
+				pkt := take(t, packets)
+				var notice stopNotice
+				must(t, strict(pkt.data, &notice))
+				if notice.Op != "input_stopped" || notice.SID != 1 || (notice.Reason == PhysicalInput) != (path != "escape") {
+					t.Fatal("wrong local stop reason")
+				}
+				must(t, host.Close())
+			}
+			_ = take(t, done)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.events) != 4 || f.events[2].Type != "pointerup" || f.events[3].Type != "keyup" {
+				t.Fatal("transport returned before releases")
+			}
+		})
+	}
+}
+
+func TestTapLostBeforeLease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	d, err := fakeBackend(&fakeInjector{}).prepare("control", &hello{})
+	must(t, err)
+	defer d.close()
+	s, err := d.session(ctx, openRequest{RequestID: sessionID, Method: "control", Resource: "display/ai/1"})
+	must(t, err)
+	d.monitor.Observe(input.Disabled, 0, 0, 0)
+	if lease, err := s.control.TryAcquire(ctx, s.approved); err == nil || lease != nil {
+		t.Fatal("issued a lease after hook failure")
 	}
 }

@@ -10,13 +10,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"wanctl/plugins/remote-desktop/input"
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"wanctl/plugins/remote-desktop/capture"
+	"wanctl/plugins/remote-desktop/input"
 )
 
 const (
@@ -161,7 +161,11 @@ func reliable(dc *webrtc.DataChannel) bool {
 // One peer never impersonates OpenCU. Its only possible writer is the
 // particular human lease issued for this open, even when an AI lease exists.
 func (s *session) stopInput(reason Cause) {
+	if s.monitor != nil && !s.monitor.Active() {
+		reason = PhysicalInput
+	}
 	s.control.Revoke(reason)
+	_ = s.control.join()
 	if s.inputStopped != nil {
 		s.inputStopped(reason)
 	}
@@ -191,7 +195,7 @@ func (s *session) input(l *Lease, msg webrtc.DataChannelMessage) reply {
 	return reply{Type: kind, Seq: e.Seq, Status: s.control.status()}
 }
 
-func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signal) error {
+func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signal) (result error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer s.source.Close()
 	defer cancel()
@@ -202,7 +206,12 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	}
 	var workers sync.WaitGroup
 	defer func() { cancel(); pc.Close(); workers.Wait() }()
-	defer s.control.Revoke(Disconnected)
+	defer func() {
+		s.control.Revoke(Disconnected)
+		if err := s.control.join(); err != nil {
+			result = err
+		}
+	}()
 	if s.monitor != nil {
 		workers.Go(func() {
 			select {
@@ -376,6 +385,10 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 			}
 		case dc = <-opened:
 			if s.approved != nil {
+				if s.monitor != nil && !s.monitor.Active() {
+					s.stopInput(PhysicalInput)
+					return errStopped
+				}
 				l, err := s.control.TryAcquire(ctx, s.approved)
 				if err != nil {
 					return err

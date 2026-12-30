@@ -505,6 +505,9 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 				if err := flushStop(); err != nil {
 					return err
 				}
+				if err := s.control.join(); err != nil {
+					return err
+				}
 				return w.finish(parent, true)
 			case "reset", "cancel":
 				if !e.validAbort() {

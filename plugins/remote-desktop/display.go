@@ -88,6 +88,7 @@ func (d *display) session(ctx context.Context, r openRequest) (*session, error) 
 	} else {
 		s.monitor = d.monitor
 		s.control = newControl(func(context.Context, *Lease, Cause) error { return d.tracker.ReleaseAll() })
+		s.control.armed = d.monitor.Active
 		s.apply = func(ctx context.Context, _ *Lease, e Input) error {
 			if ctx.Err() != nil {
 				return errStopped
