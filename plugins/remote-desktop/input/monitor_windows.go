@@ -5,7 +5,6 @@ package input
 import (
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -36,8 +35,6 @@ func lastInputTime() (uint32, bool) {
 
 func Arm(m *Monitor) (Injector, func(), error) {
 	ready, stop, done := make(chan bool, 1), make(chan struct{}), make(chan struct{})
-	var beat atomic.Int64
-	start := time.Now()
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -101,8 +98,7 @@ func Arm(m *Monitor) (Injector, func(), error) {
 			pos     point
 			private uint32
 		}
-		beat.Store(int64(time.Since(start)))
-		ready <- m.Armed()
+		ready <- m.ArmPump(time.Now)
 		var missed time.Time
 		for m.Active() {
 			select {
@@ -129,7 +125,7 @@ func Arm(m *Monitor) (Injector, func(), error) {
 			} else {
 				missed = time.Time{}
 			}
-			if time.Since(start)-time.Duration(beat.Swap(int64(time.Since(start)))) > 150*time.Millisecond {
+			if !m.heartbeat() {
 				return
 			}
 		}
@@ -138,20 +134,5 @@ func Arm(m *Monitor) (Injector, func(), error) {
 		<-done
 		return nil, nil, ErrMonitor
 	}
-	go func() {
-		tick := time.NewTicker(25 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-tick.C:
-				if time.Since(start)-time.Duration(beat.Load()) > 150*time.Millisecond {
-					m.Observe(Disabled, 0, 0, 0)
-					return
-				}
-			}
-		}
-	}()
 	return windowsInjector{}, sync.OnceFunc(func() { close(stop); <-done }), nil
 }

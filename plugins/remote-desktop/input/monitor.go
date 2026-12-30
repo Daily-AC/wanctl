@@ -3,6 +3,7 @@ package input
 import (
 	"math"
 	"sync"
+	"time"
 )
 
 type Activity int
@@ -21,10 +22,41 @@ type Monitor struct {
 	stop     chan struct{}
 	distance float64
 	active   bool
+	now      func() time.Time
+	beat     time.Time
 }
 
 func NewMonitor(nonce uint64) *Monitor { return &Monitor{nonce: nonce, stop: make(chan struct{})} }
-func (m *Monitor) Armed() bool {
+
+const pumpTimeout = 150 * time.Millisecond
+
+// Armed is for simulated monitors without a native event loop.
+func (m *Monitor) Armed() bool { return m.arm(nil) }
+
+// ArmPump starts an independent watchdog. The same deadline is checked
+// synchronously by Active so even a delayed watchdog cannot authorize input.
+func (m *Monitor) ArmPump(now func() time.Time) bool {
+	if now == nil || !m.arm(now) {
+		return false
+	}
+	go func() {
+		tick := time.NewTicker(25 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-m.stop:
+				return
+			case <-tick.C:
+				if !m.Active() {
+					return
+				}
+			}
+		}
+	}()
+	return true
+}
+
+func (m *Monitor) arm(now func() time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	select {
@@ -32,17 +64,40 @@ func (m *Monitor) Armed() bool {
 		return false
 	default:
 	}
-	m.active = m.nonce != 0
-	return m.active
+	if m.active || m.nonce == 0 {
+		return false
+	}
+	m.now = now
+	if now != nil {
+		m.beat = now()
+	}
+	m.active = true
+	return true
 }
-func (m *Monitor) Active() bool {
+
+func (m *Monitor) Active() bool { return m.fresh(false) }
+
+// A late pump cannot revive a timed-out monitor.
+func (m *Monitor) heartbeat() bool { return m.fresh(true) }
+
+func (m *Monitor) fresh(refresh bool) bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.active && m.now != nil {
+		now := m.now()
+		if now.Sub(m.beat) >= pumpTimeout {
+			m.active = false
+			close(m.stop)
+		} else if refresh {
+			m.beat = now
+		}
+	}
 	return m.active
 }
+
 func (m *Monitor) Stopped() <-chan struct{} { return m.stop }
 func (m *Monitor) Observe(kind Activity, tag uint64, dx, dy float64) {
 	m.mu.Lock()

@@ -31,13 +31,17 @@ static bool canListen(void){
  if (__builtin_available(macOS 10.15,*)) return CGPreflightListenEventAccess();
  return false;
 }
-static void pump(void){CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,false);}
+static bool pump(void){
+ CFRunLoopRunResult result=CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,false);
+ return result==kCFRunLoopRunTimedOut || result==kCFRunLoopRunHandledSource;
+}
 */
 import "C"
 import (
 	"runtime"
 	"runtime/cgo"
 	"sync"
+	"time"
 )
 
 //export observeEvent
@@ -76,17 +80,27 @@ func Arm(m *Monitor) (Injector, func(), error) {
 		C.CFRunLoopAddSource(C.CFRunLoopGetCurrent(), source, C.kCFRunLoopDefaultMode)
 		defer C.CFRunLoopRemoveSource(C.CFRunLoopGetCurrent(), source, C.kCFRunLoopDefaultMode)
 		C.CGEventTapEnable(tap, true)
-		ready <- bool(C.CGEventTapIsEnabled(tap)) && m.Armed()
-		for m.Active() && bool(C.CGEventTapIsEnabled(tap)) {
+		ready <- bool(C.CGEventTapIsEnabled(tap)) && m.ArmPump(time.Now)
+		for m.Active() {
 			select {
 			case <-stop:
 				return
 			default:
-				C.pump()
+				if !bool(C.pump()) || !bool(C.CGEventTapIsEnabled(tap)) || !m.heartbeat() {
+					return
+				}
 			}
 		}
 	}()
-	closeTap := sync.OnceFunc(func() { close(stop); <-done })
+	closeTap := sync.OnceFunc(func() {
+		close(stop)
+		// A stalled thread owns its handle until it unwinds. Do not hold
+		// input teardown hostage to CFRunLoop or the OS tap being responsive.
+		select {
+		case <-done:
+		case <-m.Stopped():
+		}
+	})
 	if !<-ready {
 		closeTap()
 		return nil, nil, ErrMonitor

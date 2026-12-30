@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,12 +101,22 @@ func TestDisplayReleasesBeforeTeardown(t *testing.T) {
 // Exercise the actual wire and DataChannel callbacks with a recording
 // injector. No native input, hook, permission check or screen is involved.
 func TestDisplayTransportDrains(t *testing.T) {
-	for _, path := range []string{"channel", "stdio", "escape", "tap-disabled", "motion"} {
+	for _, path := range []string{"channel", "stdio", "escape", "tap-disabled", "pump-stall", "motion"} {
 		t.Run(path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			f := &fakeInjector{}
-			d, err := fakeBackend(f).prepare("control", &hello{})
+			var elapsed atomic.Int64
+			b := fakeBackend(f)
+			if path == "pump-stall" {
+				b.arm = func(m *input.Monitor) (input.Injector, func(), error) {
+					if !m.ArmPump(func() time.Time { return time.Unix(0, elapsed.Load()) }) {
+						return nil, nil, input.ErrMonitor
+					}
+					return f, func() { m.Observe(input.Disabled, 0, 0, 0) }, nil
+				}
+			}
+			d, err := b.prepare("control", &hello{})
 			must(t, err)
 			defer d.close()
 			s, err := d.session(ctx, openRequest{RequestID: sessionID, Method: "control", Resource: "display/human/19"})
@@ -158,12 +169,26 @@ func TestDisplayTransportDrains(t *testing.T) {
 			default:
 				if path == "escape" {
 					v.send(t, Input{Type: "keydown", Code: "Escape"}, "state")
+				} else if path == "pump-stall" {
+					// No callback or input polling: only the independent timer can stop this.
+					elapsed.Store(int64(time.Second))
 				} else if path == "motion" {
 					s.monitor.Observe(input.Motion, 0, 12, 0)
 				} else {
 					s.monitor.Observe(input.Disabled, 0, 0, 0)
 				}
-				pkt := take(t, packets)
+				var pkt frame
+				select {
+				case pkt = <-packets:
+				case <-time.After(time.Second):
+					t.Fatal("no prompt stop notice")
+				}
+				f.mu.Lock()
+				released := len(f.events) == 4
+				f.mu.Unlock()
+				if !released {
+					t.Fatal("stop reported before release")
+				}
 				var notice stopNotice
 				must(t, strict(pkt.data, &notice))
 				if notice.Op != "input_stopped" || notice.SID != 1 || (notice.Reason == PhysicalInput) != (path != "escape") {

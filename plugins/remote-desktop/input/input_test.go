@@ -2,7 +2,9 @@ package input
 
 import (
 	"math"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type recorder struct {
@@ -87,5 +89,31 @@ func TestReleaseEvenAfterFailure(t *testing.T) {
 	r.fail = false
 	if s.ReleaseAll() != nil || s.ReleaseAll() != nil || len(r.events) != 9 || s.Apply(Event{Type: "pointermove"}) == nil {
 		t.Fatal("retry, idempotence or fence")
+	}
+}
+
+func TestHeartbeatFencesBeforeInjection(t *testing.T) {
+	var elapsed atomic.Int64
+	m := NewMonitor(Nonce())
+	if !m.ArmPump(func() time.Time { return time.Unix(0, elapsed.Load()) }) {
+		t.Fatal("arm")
+	}
+	r := &recorder{}
+	s := Track(r, m)
+	elapsed.Store(int64(pumpTimeout - time.Millisecond))
+	if !m.heartbeat() || s.Apply(Event{Type: "keydown", Code: "KeyZ"}) != nil {
+		t.Fatal("fresh pump denied")
+	}
+	elapsed.Add(int64(pumpTimeout))
+	if s.Apply(Event{Type: "pointerdown"}) == nil || len(r.events) != 1 || m.Active() || m.heartbeat() {
+		t.Fatal("stale pump admitted input")
+	}
+	select {
+	case <-m.Stopped():
+	default:
+		t.Fatal("missed stop")
+	}
+	if err := s.ReleaseAll(); err != nil || len(r.events) != 2 || r.events[1].Type != "keyup" {
+		t.Fatal("release blocked")
 	}
 }
