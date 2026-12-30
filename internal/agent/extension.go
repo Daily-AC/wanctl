@@ -134,7 +134,9 @@ func (a *Agent) openExtension(ctx context.Context, p pluginhost.Peer, req plugin
 	}()
 	if req.Plugin == "remote-desktop" {
 		if err := a.openDesktop(p, req, s); err != nil {
-			if errors.Is(err, pluginhost.ErrDenied) || errors.Is(err, pluginhost.ErrBusy) {
+			if errors.Is(err, pluginhost.ErrCooldown) {
+				_ = s.Reset(pluginhost.PhysicalCooldown)
+			} else if errors.Is(err, pluginhost.ErrDenied) || errors.Is(err, pluginhost.ErrBusy) {
 				_ = s.Reset(pluginhost.Denied)
 			} else {
 				_ = s.Reset(pluginhost.Failed)

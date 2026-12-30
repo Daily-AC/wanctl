@@ -19,10 +19,12 @@ import (
 const maxProcesses = 8
 
 type process struct {
-	cmd    *exec.Cmd
-	mux    *Mux
-	cancel context.CancelFunc
-	done   chan struct{}
+	host    *userHost
+	display string
+	cmd     *exec.Cmd
+	mux     *Mux
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 func (p *process) Close() error {
@@ -45,7 +47,7 @@ func (p *pipes) Close() error {
 	return nil
 }
 
-func (h *userHost) start(ctx context.Context, id, method string) (_ *process, err error) {
+func (h *userHost) start(ctx context.Context, id, method, display string) (_ *process, err error) {
 	if disabled() {
 		return nil, ErrPrivilegedHostDisabled
 	}
@@ -95,11 +97,12 @@ func (h *userHost) start(ctx context.Context, id, method string) (_ *process, er
 		root.RemoveAll(name)
 		return nil, err
 	}
-	p, err := spawn(ctx, dir, entry)
+	p, err := spawn(ctx, dir, entry, display)
 	if err != nil {
 		root.RemoveAll(name)
 		return nil, err
 	}
+	p.host, p.display = h, display
 	h.running[p] = id
 	go func() {
 		<-p.mux.done
@@ -116,7 +119,7 @@ func (h *userHost) start(ctx context.Context, id, method string) (_ *process, er
 	return p, nil
 }
 
-func spawn(parent context.Context, dir *os.Root, entry installed) (*process, error) {
+func spawn(parent context.Context, dir *os.Root, entry installed, display string) (*process, error) {
 	a := entry.artifact
 	file, err := localuser.OpenFile(dir, a.Name, os.O_RDONLY, 0700)
 	if err != nil {
@@ -161,7 +164,7 @@ func spawn(parent context.Context, dir *os.Root, entry installed) (*process, err
 		pair.Close()
 		return nil, err
 	}
-	expected := identity{entry.manifest.ID, entry.manifest.Version, HostAPI}
+	expected := identity{entry.manifest.ID, entry.manifest.Version, HostAPI, display}
 	mux, err := newMux(ctx, pair, true, expected, nil, Peer{})
 	if err != nil {
 		cancel()

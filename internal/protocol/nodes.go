@@ -76,6 +76,7 @@ type NodePresenceEvent struct {
 	Transport        string `json:"transport,omitempty"`
 	Delegation       bool   `json:"delegation,omitempty"`
 	ScopedExec       bool   `json:"scoped_exec,omitempty"`
+	DesktopDisplay   string `json:"desktop_display,omitempty"`
 	DesktopSynthetic string `json:"desktop_synthetic,omitempty"`
 	WanctlVersion    string `json:"wanctl_version,omitempty"`
 	OpenCUVersion    string `json:"opencu_version,omitempty"`

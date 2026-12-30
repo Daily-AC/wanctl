@@ -28,6 +28,7 @@ type httpAgent struct {
 	changed          chan struct{}
 	delegation       bool
 	scopedExec       bool
+	display          string
 	desktop          string
 	pendingLANRevoke bool
 	pendingLANReason string
@@ -1021,6 +1022,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	delegationParam, _ := queryParam(rawQuery, "delegation")
 	scopedExecParam, _ := queryParam(rawQuery, "scoped_exec")
 	desktop, _ := queryParam(rawQuery, "desktop_synthetic")
+	display, _ := queryParam(rawQuery, "desktop_display")
 	r.hmu.Lock()
 	if inst != "" {
 		if a.inst != "" && a.inst != inst {
@@ -1037,6 +1039,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 	a.delegation = delegationParam == "1"
 	a.scopedExec = scopedExecParam == "1"
 	a.desktop = desktopPlatform(desktop)
+	a.display = displayPlatform(display)
 	a.lastSeen = r.now()
 	a.polls++
 	r.hagents[key] = a
@@ -1068,6 +1071,7 @@ func (r *Relay) handleHPoll(w http.ResponseWriter, req *http.Request) {
 			Delegation:       delegationParam == "1",
 			ScopedExec:       scopedExecParam == "1",
 			DesktopSynthetic: desktopPlatform(desktop),
+			DesktopDisplay:   displayPlatform(display),
 			WanctlVersion:    wanctlVer,
 			OpenCUVersion:    opencuVer,
 		})
