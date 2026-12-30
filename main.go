@@ -244,6 +244,7 @@ func main() {
 		"relay":             func() error { return cmdRelay(rest) },
 		"portal":            func() error { return cmdPortal(rest) },
 		"agent":             func() error { return cmdAgent(ctx, rest) },
+		"clientd":           func() error { return cmdClientd(ctx, rest) },
 		"exec":              func() error { return cmdExec(ctx, rest) },
 		"workspace":         func() error { return cmdWorkspace(ctx, rest) },
 		"shell":             func() error { return cmdShell(ctx, rest) },
@@ -1056,6 +1057,7 @@ func cmdTrust(args []string) error {
 			if err != nil {
 				return err
 			}
+			invalidateClientd()
 			fmt.Printf("pinned device %q identity %s\n", canonical, *fingerprint)
 			return nil
 		})

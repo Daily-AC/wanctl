@@ -257,7 +257,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 		return printLocalStatus()
 	}
 	return withClient(func(c *client.Client) error {
-		status, err := c.Status(ctx, target)
+		status, err := controllerStatus(ctx, c, target)
 		if err != nil {
 			return fmt.Errorf("remote device %q: %w", target, err)
 		}
@@ -386,6 +386,7 @@ func cmdLogout() error {
 	if err := config.ClearToken(); err != nil {
 		return err
 	}
+	invalidateClientd()
 	fmt.Println("✓ 已登出（已清除本地凭证）")
 	return nil
 }
