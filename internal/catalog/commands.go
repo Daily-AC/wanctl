@@ -119,6 +119,26 @@ var Commands = []Command{
 		Handler: "mcpExec",
 	},
 	{
+		Name:      "tunnel",
+		Group:     GroupControl,
+		IndexLine: "forward loopback TCP or authenticated SOCKS5 to your device",
+		Summary:   "Forward TCP through a paired device over end-to-end mTLS",
+		Desc:      "Choose one of -L or -D. The foreground listener binds only to 127.0.0.1. Stop it with Ctrl-C. Each TCP connection opens a separate stream. Only the device owner can use a tunnel through a previously paired controller. The relay and agent must support extensions and the agent must run as an ordinary user.",
+		CLINote:   "On the device, approve each exact destination with `wanctl rules add --kind network.connect --pattern HOST:PORT`. A DNS name also needs a separate rule for the resolved IP and port. Bypass mode grants no network access. Each stream lasts up to 60 seconds, with a 30-second idle timeout and a 64 MiB total transfer limit. The device accepts at most 16 concurrent streams.",
+		Params: []Param{
+			{Name: "target", CLI: "--target DEVICE", Type: TypeString, CLIOnly: true, Required: true, Desc: "Your own paired device. Shared, delegated, scoped, Portal and workspace sessions are ineligible."},
+			{Name: "L", CLI: "-L [127.0.0.1:]PORT:HOST:PORT", Type: TypeString, CLIOnly: true, Desc: "Forward a local port to an exact destination from the device. Use brackets around IPv6 destinations."},
+			{Name: "D", CLI: "-D [127.0.0.1:]PORT", Type: TypeString, CLIOnly: true, Desc: "Serve authenticated SOCKS5 CONNECT locally. Set WANCTL_SOCKS_PASSWORD in the controller environment. Credentials stay local. BIND, UDP and reverse listeners are unsupported."},
+			{Name: "socks-user", CLI: "--socks-user NAME", Type: TypeString, CLIOnly: true, Desc: "SOCKS5 username, default wanctl. Both credentials must be 1-255 bytes."},
+		},
+		CLIExample: "wanctl tunnel --target lab -L 8080:127.0.0.1:8000\n  wanctl tunnel --target lab -D 1080",
+		Errors: []Failure{
+			{Text: "extension_unsupported", Means: "The device did not negotiate extension v1. Check the agent version."},
+			{Text: "extension_denied", Means: "Check pairing, ownership and relay support for extension authorization."},
+			{Text: "privileged_host_disabled", Means: "Run the device agent in an ordinary user session."},
+		},
+	},
+	{
 		Name:      "shell",
 		Group:     GroupControl,
 		IndexLine: "type commands on a device as if logged in (bypass mode)",
@@ -389,11 +409,11 @@ var Commands = []Command{
 		Desc:      "List the policy rules the agent on THIS machine applies to controllers that dial in. A remote device's rules live on that device: a refusal from it is resolved by its owner approving, not here.",
 		CLINote:   "The CLI also writes: `wanctl rules add` appends a rule and `wanctl rules rm` removes one. Rules are enforced by the agent on THIS machine, so they only mean anything where a device runs.",
 		Params: []Param{
-			{Name: "kind", CLI: "--kind exec|exec-elevated|read|write|logs", Type: TypeString, CLIOnly: true, Desc: "What the rule governs. `exec-elevated` is its own class: an `exec` rule never authorizes the elevated form of the same command, and on a device where bypass mode is on but the elevation channel is off this is the only way to pre-authorize one. `wanctl rules add` only."},
+			{Name: "kind", CLI: "--kind exec|exec-elevated|read|write|logs|network.connect", Type: TypeString, CLIOnly: true, Desc: "What the rule governs. `exec-elevated` requires its own rule or approval unless both bypass and elevation are enabled. `network.connect` always requires an exact host:port. Approve DNS names and their numeric endpoints separately. Wildcards and --dir are refused for network rules."},
 			{Name: "pattern", CLI: "--pattern P", Type: TypeString, CLIOnly: true, Desc: "For exec and exec-elevated, a command prefix with an optional trailing *; for a command sent with --script, the `script:<interp>:<sha256>` token the device names it by (a refusal prints it in full; approval cards abbreviate it). For file kinds, a directory. `wanctl rules add` only."},
 			{Name: "dir", CLI: "--dir D", Type: TypeString, CLIOnly: true, Desc: "For an exec or exec-elevated rule scoped to a working directory. `wanctl rules add` only."},
 		},
-		CLIExample: "wanctl rules\n  wanctl rules add --kind exec --pattern \"git *\"\n  wanctl rules add --kind exec-elevated --pattern \"pm install *\"",
+		CLIExample: "wanctl rules\n  wanctl rules add --kind exec --pattern \"git *\"\n  wanctl rules add --kind exec-elevated --pattern \"pm install *\"\n  wanctl rules add --kind network.connect --pattern 127.0.0.1:8000",
 	},
 	{
 		Name:       "start",
@@ -470,7 +490,7 @@ var Commands = []Command{
 	{
 		Name:    "clientd",
 		Summary: "Keep controller sessions warm for one local profile",
-		Desc:    "Run in the foreground as a normal user. Only local clients under the same login and profile can connect. Set WANCTL_CLIENTD=1 to opt in for status --target. It starts the daemon on demand and uses a direct connection if the daemon is unavailable before submission. After submission, outcome_unknown means the result was lost. Requests are never replayed by clientd.",
+		Desc:    "Run in the foreground as a normal user. Only local clients under the same login and profile can connect. Set WANCTL_CLIENTD=1 or run `wanctl config set clientd=on` to share warm sessions for exec and status --target. WANCTL_CLIENTD=0 disables sharing. Workspace and tunnel connections remain separate. The CLI starts the daemon on demand and can use a direct connection before submission. After submission, outcome_unknown means the result was lost. Never replay the operation automatically.",
 		Params: []Param{
 			{Name: "ping", CLI: "[ping]", Type: TypeString, CLIOnly: true, Desc: "Start if needed and check the local connection without contacting any device."},
 			{Name: "idle", CLI: "--idle", Type: TypeBool, CLIOnly: true, Desc: "Exit after two minutes of inactivity. Used for on-demand startup."},
@@ -589,7 +609,7 @@ var Commands = []Command{
 		Name:       "config",
 		Summary:    "Show or persist relay, portal, transport and telemetry settings",
 		Desc:       "Show the effective settings and where each came from — a flag, an environment variable, the config file or a value baked into the build — then persist or remove the file-backed ones.",
-		CLIExample: "wanctl config\n  wanctl config set relay=https://relay.example.com\n  wanctl config set telemetry=on\n  wanctl config unset portal",
+		CLIExample: "wanctl config\n  wanctl config set relay=https://relay.example.com\n  wanctl config set telemetry=on\n  wanctl config set clientd=on\n  wanctl config unset portal",
 	},
 	{
 		Name:    "profile",

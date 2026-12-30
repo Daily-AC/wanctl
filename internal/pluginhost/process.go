@@ -151,7 +151,7 @@ func spawn(parent context.Context, dir *os.Root, entry installed) (*process, err
 		return nil, err
 	}
 	expected := identity{entry.manifest.ID, entry.manifest.Version, HostAPI}
-	mux, err := newMux(ctx, pair, true, expected)
+	mux, err := newMux(ctx, pair, true, expected, nil, Peer{})
 	if err != nil {
 		cancel()
 		pair.Close()

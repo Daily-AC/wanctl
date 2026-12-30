@@ -13,6 +13,7 @@ import (
 	"wanctl/internal/client"
 	"wanctl/internal/localuser"
 	"wanctl/internal/protocol"
+	"wanctl/internal/transport"
 )
 
 type handler func(context.Context, *client.SessionPool, Start, <-chan []byte, func(Event) error) (json.RawMessage, error)
@@ -143,7 +144,13 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		reject(ErrProtocol.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, budget(parent, req.BudgetMS))
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if req.BudgetMS == 0 { // valid only for an exec with no wire deadline
+		ctx, cancel = context.WithCancel(parent)
+	} else {
+		ctx, cancel = context.WithTimeout(parent, time.Duration(req.BudgetMS)*time.Millisecond)
+	}
 	defer cancel()
 	key, err := s.refresh()
 	if err != nil || req.ConfigEpoch != key.ConfigEpoch || key.Profile != scope {
@@ -166,12 +173,10 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 	}
 	defer l.release()
 	deadline, _ := ctx.Deadline()
-	if c.SetDeadline(deadline) != nil {
-		return
-	}
-	// A revoked lease must also interrupt a blocked acknowledgement.
+	// Keep the handshake deadline through accepted, then switch to the
+	// caller's deadline (possibly none). Lease cancellation still wakes I/O.
 	stopWrite := context.AfterFunc(l.ctx, func() { c.SetWriteDeadline(time.Now()) })
-	if writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil || l.ctx.Err() != nil {
+	if writeJSON(c, control{Kind: "accepted", ID: req.ID}) != nil || c.SetDeadline(deadline) != nil || l.ctx.Err() != nil {
 		stopWrite()
 		return
 	}
@@ -200,7 +205,11 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		return protocol.WriteBoundedFrame(c, t, e.Data)
 	})
 	if stopWrite() && l.ctx.Err() == nil {
-		if err != nil || !json.Valid(result) {
+		if errors.Is(err, client.ErrOutcomeUnknown) {
+			reject(ErrOutcomeUnknown.Error())
+		} else if detail := deviceError(err); detail != "" {
+			_ = writeJSON(c, control{Kind: "error", ID: req.ID, Code: "device_error", Detail: detail})
+		} else if err != nil || !json.Valid(result) {
 			reject("call_failed")
 		} else {
 			_ = writeJSON(c, control{Kind: "result", ID: req.ID, Result: result})
@@ -229,7 +238,7 @@ func readInput(ctx context.Context, c connection, id string, in chan []byte) {
 			}
 		case protocol.FrameJSON:
 			var msg control
-			if protocol.DecodeStrict(data, &msg) != nil || msg.ID != id || msg.Code != "" || len(msg.Result) != 0 {
+			if protocol.DecodeStrict(data, &msg) != nil || msg.ID != id || msg.Code != "" || msg.Detail != "" || len(msg.Result) != 0 {
 				return
 			}
 			if msg.Kind == "cancel" {
@@ -246,16 +255,47 @@ func readInput(ctx context.Context, c connection, id string, in chan []byte) {
 	}
 }
 
-func dispatch(ctx context.Context, pool *client.SessionPool, s Start, _ <-chan []byte, _ func(Event) error) (json.RawMessage, error) {
+// Preserve actionable trust prompts and refusals without serializing arbitrary
+// transport or configuration errors (which can contain local credentials).
+func deviceError(err error) string {
+	switch err.(type) {
+	case *client.TrustRequiredError, *client.RejectError, *transport.MismatchError:
+		if detail := err.Error(); len(detail) <= 8<<10 {
+			return detail
+		}
+	}
+	return ""
+}
+
+func dispatch(ctx context.Context, pool *client.SessionPool, s Start, _ <-chan []byte, emit func(Event) error) (json.RawMessage, error) {
 	switch s.Op {
 	case "ping":
 		return json.RawMessage(`{"ok":true}`), nil
-	case "status":
+	case "status", "exec":
 		c, err := client.New()
 		if err != nil {
 			return nil, err
 		}
-		c.UseSessionPool(pool)
+		c.UseSingleAttemptPool(pool)
+		if s.Op == "exec" {
+			req, err := s.execRequest()
+			if err != nil {
+				return nil, err
+			}
+			out, err := c.ExecOut(ctx, req, outputWriter{"stdout", emit}, outputWriter{"stderr", emit})
+			if !out.Executed {
+				return nil, err
+			}
+			exit := execResult{Executed: true, Code: &out.Code}
+			if err != nil {
+				var warning *client.UnelevatedExitError
+				if !errors.As(err, &warning) {
+					return nil, err
+				}
+				exit.Warning = warningUnelevated
+			}
+			return json.Marshal(exit)
+		}
 		status, err := c.Status(ctx, s.Target)
 		if err != nil {
 			return nil, err

@@ -25,6 +25,7 @@ const (
 
 type Stream interface {
 	io.ReadWriteCloser
+	Context() context.Context
 	CloseWrite() error
 	Reset(Code) error
 }
@@ -50,16 +51,18 @@ func (p Peer) Session() string     { return p.session }
 func (p Peer) Fingerprint() string { return p.fingerprint }
 
 func AuthenticatedPeer(auth sessionauth.Open, device, session, tlsFP, source string) (Peer, error) {
-	if source != "controller" || device == "" || tlsFP == "" || !auth.ValidFor(device) || session != auth.Session ||
+	if source != "controller" || auth.ExtensionSource != source || device == "" || tlsFP == "" || !auth.ValidFor(device) || session != auth.Session ||
 		auth.CallerNamespace != auth.OwnerNamespace || auth.GrantID != "" || auth.CredentialID != "" || auth.ExecOnly != "" ||
 		!auth.ExpiresAt.IsZero() || auth.ControllerFingerprint != "" && auth.ControllerFingerprint != tlsFP ||
-		auth.Op != "" && auth.Op != "open" || auth.Capabilities != sessionauth.FullCapabilities {
+		auth.Op != "" && auth.Op != "open" || auth.LANRequestID != "" || auth.LANTicket != "" || auth.LANReason != "" ||
+		auth.Capabilities != sessionauth.FullCapabilities {
 		return Peer{}, ErrDenied
 	}
 	return Peer{auth.OwnerNamespace, device, session, tlsFP}, nil
 }
 
 type OpenRequest struct {
+	streamID  uint32 // assigned only by the receiving mux
 	RequestID string
 	Plugin    string
 	Method    string
@@ -134,6 +137,10 @@ func (p Policy) allows(ctx context.Context, peer Peer, r OpenRequest) bool {
 func (g *policyGate) Admit(ctx context.Context, p Peer, r OpenRequest) (VerifiedGrant, error) {
 	if time.Until(r.Deadline) > maxGrant || g.policy.Approve == nil {
 		return VerifiedGrant{}, ErrDenied
+	}
+	if r.Capability() == NetworkConnect {
+		// A rule issued after this grant cannot retroactively authorize it.
+		r.Forward.admittedAt = time.Now()
 	}
 	lease, cancel := context.WithDeadline(ctx, r.Deadline)
 	if !g.policy.allows(lease, p, r) || !g.policy.Approve(lease, p, r) || !g.policy.allows(lease, p, r) {

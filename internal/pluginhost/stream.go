@@ -28,6 +28,8 @@ type muxStream struct {
 	err                        error
 }
 
+func (s *muxStream) Context() context.Context { return s.ctx }
+
 func (m *Mux) streamLocked(ctx context.Context, id uint32, r OpenRequest) *muxStream {
 	ctx, cancel := context.WithDeadline(ctx, r.Deadline)
 	s := &muxStream{ctx: ctx, mux: m, id: id, request: r, recvCredit: windowSize,

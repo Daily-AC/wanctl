@@ -698,19 +698,7 @@ func (r *Relay) adminNodesInvalidate(w http.ResponseWriter, req *http.Request) {
 	if body.TokenHash != "" {
 		r.closeLeasesByTokenHash(body.TokenHash)
 	} else if body.Namespace != "" && body.Reason == "token_revoked" {
-		var held []*accessLease
-		r.leaseMu.Lock()
-		for _, l := range r.leases {
-			if l.access.Namespace == body.Namespace {
-				held = append(held, l)
-			}
-		}
-		r.leaseMu.Unlock()
-		for _, l := range held {
-			if _, ok := ResolveAccess(r.ts, l.token); !ok {
-				l.close()
-			}
-		}
+		r.closeRevokedTokenLeases(body.Namespace)
 	}
 	w.WriteHeader(http.StatusOK)
 }

@@ -101,6 +101,10 @@ func OpenFile(root *os.Root, name string, flags int, mode os.FileMode) (*os.File
 
 var ErrLocked = errors.New("local state locked")
 
+// TryLockFile takes an exclusive nonblocking lock on an already open state
+// file. The caller owns the file and releases the lock by closing it.
+func TryLockFile(f *os.File) error { return tryLock(f) }
+
 // TryLock takes an exclusive nonblocking lock until the returned file closes.
 // Never unlink a lock file because another process may already hold its inode.
 func TryLock(root *os.Root, name string) (*os.File, error) {

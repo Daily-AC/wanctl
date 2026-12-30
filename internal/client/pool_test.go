@@ -1224,3 +1224,31 @@ func BenchmarkClientConsecutiveRPCs(b *testing.B) {
 		}
 	}
 }
+
+func TestSingleAttemptPoolDoesNotReplayAStaleHTTPLease(t *testing.T) {
+	for _, op := range []string{"exec", "status"} {
+		t.Run(op, func(t *testing.T) {
+			base, ag, fp, counters, _ := startPoolFixture(t, "http")
+			target := "alice/" + ag.DeviceID()
+			c := makePinnedClient(t, base, "tok-alice", "http", "controller", target, fp)
+			pool := NewSessionPool()
+			defer pool.Close()
+			c.UseSingleAttemptPool(pool)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := c.Status(ctx, target); err != nil {
+				t.Fatal(err)
+			}
+			counters.dropLastSession()
+			var err error
+			if op == "exec" {
+				_, err = c.ExecTo(ctx, ExecRequest{Target: target, Command: "printf fixture", OneShot: true}, io.Discard, io.Discard)
+			} else {
+				_, err = c.Status(ctx, target)
+			}
+			if !errors.Is(err, ErrOutcomeUnknown) || counters.dials.Load() != 1 || pool.idleCount() != 0 {
+				t.Fatalf("stale %s: err=%v dials=%d idle=%d", op, err, counters.dials.Load(), pool.idleCount())
+			}
+		})
+	}
+}

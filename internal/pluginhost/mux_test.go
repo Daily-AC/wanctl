@@ -239,7 +239,7 @@ func rawMux(t *testing.T) (*Mux, net.Conn) {
 	a, b := net.Pipe()
 	t.Cleanup(func() { b.Close() })
 	_ = b.SetDeadline(time.Now().Add(3 * time.Second))
-	go func() { _ = exchange(b, true, identity{}) }()
+	go func() { _ = exchange(b, true, identity{}, nil) }()
 	m, err := NewMux(t.Context(), a, false)
 	if err != nil {
 		t.Fatal(err)
@@ -328,5 +328,54 @@ func TestExtensionInvalidFrames(t *testing.T) {
 			}
 			expectProtocolFailure(t, m)
 		})
+	}
+}
+
+type delayedCarrierClose struct {
+	net.Conn
+	entered, release chan struct{}
+}
+
+func (c *delayedCarrierClose) Close() error {
+	close(c.entered)
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestMuxCloseWaitsForCarrierAfterDisconnect(t *testing.T) {
+	a, b := net.Pipe()
+	c := &delayedCarrierClose{a, make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(c.release) })
+	defer release()
+	go func() {
+		_ = exchange(b, false, identity{}, nil)
+		b.Close()
+	}()
+	m, err := NewMux(t.Context(), c, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.entered:
+	case <-time.After(time.Second):
+		t.Fatal("carrier did not start closing")
+	}
+	select {
+	case <-m.Done():
+	default:
+		t.Fatal("stream cancellation waited for carrier shutdown")
+	}
+	joined := make(chan struct{})
+	go func() { m.Close(); close(joined) }()
+	select {
+	case <-joined:
+		t.Fatal("Close returned before pending carrier close finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-joined:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after carrier shutdown")
 	}
 }

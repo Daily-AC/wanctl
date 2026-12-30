@@ -104,11 +104,15 @@ func (c *Capabilities) UnmarshalJSON(data []byte) error {
 
 // Open is relay-authenticated metadata for one E2E controller session.
 type Open struct {
-	Op                    string       `json:"op,omitempty"`
-	Session               string       `json:"session"`
-	URL                   string       `json:"url,omitempty"`
-	CallerNamespace       string       `json:"caller_namespace"`
-	OwnerNamespace        string       `json:"owner_namespace"`
+	Op              string `json:"op,omitempty"`
+	Session         string `json:"session"`
+	URL             string `json:"url,omitempty"`
+	CallerNamespace string `json:"caller_namespace"`
+	OwnerNamespace  string `json:"owner_namespace"`
+	// ExtensionSource is positive relay attestation for user extensions.
+	// Older relays and all non-owner, Portal or delegated opens leave it
+	// empty. Legacy agents decode open messages into a string map.
+	ExtensionSource       string       `json:"extension_source,omitempty"`
 	Device                string       `json:"device"`
 	Capabilities          Capabilities `json:"capabilities"`
 	GrantID               string       `json:"grant_id,omitempty"`

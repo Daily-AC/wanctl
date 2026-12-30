@@ -199,3 +199,25 @@ func TestReleaseBasePersistsAndYieldsToEnv(t *testing.T) {
 		t.Fatal("ftp release_base accepted")
 	}
 }
+
+func TestClientdSettingIsOptIn(t *testing.T) {
+	t.Setenv("WANCTL_CONFIG_DIR", t.TempDir())
+	t.Setenv("WANCTL_CLIENTD", "")
+	if config.ClientdEnabled() || configSet([]string{"clientd=anything"}) == nil {
+		t.Fatal("clientd must require explicit opt-in")
+	}
+	if err := configSet([]string{"clientd=on"}); err != nil || !config.ClientdEnabled() {
+		t.Fatal("stored opt-in ignored")
+	}
+	t.Setenv("WANCTL_CLIENTD", "0")
+	if config.ClientdEnabled() {
+		t.Fatal("explicit disable ignored")
+	}
+	if err := configUnset([]string{"clientd"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WANCTL_CLIENTD", "1")
+	if !config.ClientdEnabled() {
+		t.Fatal("environment opt-in ignored")
+	}
+}

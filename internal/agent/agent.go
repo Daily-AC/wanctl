@@ -72,6 +72,7 @@ type Options struct {
 
 // Agent is a running controlled node.
 type Agent struct {
+	extensions                 extensionState
 	desktop                    desktop.Service
 	deviceID                   string
 	id                         *transport.Identity
@@ -274,6 +275,7 @@ func New(opts Options) (*Agent, error) {
 		adb:      adbLinkState{kick: make(chan struct{}, 1)},
 	}
 	a.stopCtx, a.stop = context.WithCancel(context.Background())
+	a.initExtensions()
 	if opts.ApprovalsStdio {
 		a.phone = newApprovalPhone(os.Stdout, os.Stdin, a.stopCtx.Done())
 	}
@@ -337,6 +339,10 @@ func (a *Agent) gateDataCapability(cap dataCapability, peerFP string, checks ...
 
 // gate authorizes a request via bypass, saved rules, late grants, or interactive approval.
 func (a *Agent) gate(req policy.Request, checks ...func() bool) (bool, string) {
+	if req.Kind == policy.KindNetworkConnect {
+		// Only the extension gate can check the owner and resolved endpoint.
+		return false, "denied"
+	}
 	if a.engine.Bypasses(req.Kind, a.elevationEnabled()) {
 		return true, "bypass"
 	}
@@ -619,7 +625,15 @@ func (a *Agent) handleSessionAt(ctx context.Context, nc net.Conn, relayURL strin
 	defer wsconn.CloseOnCancel(ctx, conn)()
 
 	fbStart := time.Now()
-	hello, err := protocol.ReadMessage(conn)
+	kind, first, err := protocol.ReadBoundedFrame(conn)
+	var hello protocol.Message
+	if err == nil {
+		if kind != protocol.FrameJSON {
+			err = protocol.ErrBadFrame
+		} else {
+			hello, err = protocol.DecodeMessage(first)
+		}
+	}
 	fbMS := time.Since(fbStart).Milliseconds()
 	if err != nil {
 		stage, code := metrics.ClassifyError(err)
@@ -633,6 +647,12 @@ func (a *Agent) handleSessionAt(ctx context.Context, nc net.Conn, relayURL strin
 			ErrStage:    stage,
 			ErrCode:     code,
 		})
+		return
+	}
+	if hello.Kind == "" {
+		// ext_hello uses the mux's strict op/sid schema, never an RPC kind.
+		// Inspect it only as the very first frame on a fresh relay session.
+		a.serveExtensions(ctx, conn, auth, fp, first)
 		return
 	}
 	if hello.Kind != protocol.KindHello && hello.Kind != protocol.KindConsoleHello && hello.Kind != protocol.KindWorkspaceHello {
@@ -1418,6 +1438,9 @@ func (a *Agent) handleConsoleRPC(msg protocol.Message) protocol.Message {
 		return protocol.Message{Kind: protocol.KindDecide, Verdict: verdict}
 
 	case protocol.KindRuleAdd:
+		if policy.Kind(msg.RuleKind) == policy.KindNetworkConnect {
+			return consoleRPCResult(protocol.KindRuleAdd, errors.New("network.connect requires approval on the device"))
+		}
 		return consoleRPCResult(protocol.KindRuleAdd, a.console.AddRule(policy.Rule{
 			Kind: policy.Kind(msg.RuleKind), Pattern: msg.Pattern, Dir: msg.Dir, Scope: policy.Scope(msg.Scope),
 		}))

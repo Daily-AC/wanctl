@@ -49,6 +49,7 @@ const (
 func init() {
 	settingFiles["relay_node"] = "relay-node"
 	settingFiles["lan_direct"] = "lan-direct"
+	settingFiles["clientd"] = "clientd"
 }
 
 // Setting resolves one endpoint setting and reports where the value came from
@@ -74,6 +75,8 @@ func Setting(key string) (value, source string) {
 		envKey, def = "WANCTL_RELAY_NODE", DefaultRelayNode
 	case "lan_direct":
 		envKey, def = "WANCTL_LAN_DIRECT", DefaultLANDirect
+	case "clientd":
+		envKey, def = "WANCTL_CLIENTD", "off"
 	case "proxy":
 		return ProxySetting()
 	default:
@@ -89,6 +92,13 @@ func Setting(key string) (value, source string) {
 		return def, "build default"
 	}
 	return "", ""
+}
+
+// ClientdEnabled is opt-in, per controller profile. An explicit environment
+// setting, including 0, overrides the stored preference.
+func ClientdEnabled() bool {
+	v, _ := Setting("clientd")
+	return v == "1" || v == "on"
 }
 
 // Relay resolves the public relay URL or explains how to configure one.

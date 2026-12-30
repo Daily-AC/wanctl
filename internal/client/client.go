@@ -83,6 +83,8 @@ type Client struct {
 	httpc              *http.Client // relay HTTP client
 	workspaceLink      *WorkspaceLink
 	pool               *SessionPool
+	singleAttempt      bool
+	storedToken        bool
 	version            string
 	recordLocalMetrics bool
 	metricsStore       *eventlog.MetricsStore
@@ -136,6 +138,7 @@ func New() (*Client, error) {
 		tr = config.Transport()
 	}
 	c := NewWith(id, known, relayURL, token, tr)
+	c.storedToken = os.Getenv("WANCTL_TOKEN") == ""
 	c.label = config.EnvOr("WANCTL_LABEL", config.StoredLabel())
 	c.recordLocalMetrics = true
 	c.lanDirect = config.LANDirectEnabled()
@@ -1003,54 +1006,21 @@ func (c *Client) unaryRPC(ctx context.Context, target string, req protocol.Messa
 		}
 		rpcStart := time.Now()
 		lease.armCancel(ctx)
-		if err := protocol.WriteMessage(lease.conn, req); err != nil {
-			proxyUsed := lease.proxyUsed(c)
-			lease.release(false)
-			if lease.reused {
-				stage, code := classifySessionError(metrics.ErrStageRPC, err)
-				c.RecordSession(metrics.SessionEvent{
-					Path:        lease.effectivePath(c),
-					ProxyUsed:   proxyUsed,
-					PoolHit:     true,
-					FirstByteMS: time.Since(rpcStart).Milliseconds(),
-					ErrStage:    stage,
-					ErrCode:     code,
-				})
-			}
-			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
-				c.onStaleRetry(err)
-				continue
-			}
-			return protocol.Message{}, err
+		var reply protocol.Message
+		if err = protocol.WriteMessage(lease.conn, req); err == nil {
+			reply, err = protocol.ReadMessage(lease.conn)
 		}
-		reply, err := protocol.ReadMessage(lease.conn)
+		c.recordLeaseSession(lease, rpcStart, err)
 		if err != nil {
-			proxyUsed := lease.proxyUsed(c)
 			lease.release(false)
-			if lease.reused {
-				stage, code := classifySessionError(metrics.ErrStageRPC, err)
-				c.RecordSession(metrics.SessionEvent{
-					Path:        lease.effectivePath(c),
-					ProxyUsed:   proxyUsed,
-					PoolHit:     true,
-					FirstByteMS: time.Since(rpcStart).Milliseconds(),
-					ErrStage:    stage,
-					ErrCode:     code,
-				})
+			if c.singleAttempt {
+				return protocol.Message{}, ErrOutcomeUnknown
 			}
 			if lease.reused && attempt == 0 && ctx.Err() == nil && isRetryableStaleErr(err) {
 				c.onStaleRetry(err)
 				continue
 			}
 			return protocol.Message{}, err
-		}
-		if lease.reused {
-			c.RecordSession(metrics.SessionEvent{
-				Path:        lease.effectivePath(c),
-				ProxyUsed:   lease.proxyUsed(c),
-				PoolHit:     true,
-				FirstByteMS: time.Since(rpcStart).Milliseconds(),
-			})
 		}
 		lease.release(reply.Kind != protocol.KindReject && reply.Kind != protocol.KindError)
 		return reply, nil
@@ -1194,25 +1164,36 @@ type ExecRequest struct {
 
 // ExecOutcome reports exit status and optional device-side spill metadata.
 type ExecOutcome struct {
+	Executed   bool // a terminal exit arrived, even if requested elevation was missing
 	Code       int
 	SpillPath  string
 	SpillBytes int64
 	SpillKept  int64
 }
 
-// elevationHonoured detects pre-elevation agents that ignored Elevate and ran unprivileged.
+// UnelevatedExitError accompanies a confirmed exit. The command already ran,
+// so callers must keep its exit code and must not retry it as a failed RPC.
+type UnelevatedExitError struct {
+	Target string
+	Code   int
+}
+
+func (e *UnelevatedExitError) Error() string {
+	target := e.Target
+	if target == "" {
+		target = "<device>"
+	}
+	return fmt.Sprintf(
+		"device did not elevate this command: it ran with the agent's own privileges (exit %d).\n"+
+			"That agent predates elevation support. Check the command's effects before running it again.\n"+
+			"  wanctl status --target %s", e.Code, target)
+}
+
 func elevationHonoured(req ExecRequest, m protocol.Message) error {
 	if !req.Elevate || req.ElevateOptional || m.ElevatedVia != "" {
 		return nil
 	}
-	target := req.Target
-	if target == "" {
-		target = "<device>"
-	}
-	return fmt.Errorf(
-		"device did not elevate this command: it ran with the agent's own privileges (exit %d).\n"+
-			"That agent predates elevation support — update the device, then retry.\n"+
-			"  wanctl status --target %s", m.Code, target)
+	return &UnelevatedExitError{Target: req.Target, Code: m.Code}
 }
 
 // Exec runs a command on target, streaming output to os.Stdout/Stderr.
@@ -1239,9 +1220,19 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 			return failed, err
 		}
 		rpcStart := time.Now()
-		if err := protocol.WriteMessage(lease.conn, msg); err != nil {
+		// The IPC caller may disconnect while a stale carrier is blocked
+		// writing the initial request, before the normal cancel path exists.
+		stopWrite := watchNetConnCancel(ctx, lease.tlsConn.NetConn())
+		err = protocol.WriteMessage(lease.conn, msg)
+		if stopWrite() {
+			err = ctx.Err()
+		}
+		if err != nil {
 			lease.release(false)
 			c.recordLeaseSession(lease, rpcStart, err)
+			if c.singleAttempt {
+				return failed, ErrOutcomeUnknown
+			}
 			if lease.reused && attempt == 0 && ctx.Err() == nil && isWriteUndelivered(err) {
 				c.onStaleRetry(err)
 				continue
@@ -1250,8 +1241,8 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 		}
 		cancelDone := make(chan struct{})
 		stopCancel := context.AfterFunc(ctx, func() {
-			_ = protocol.WriteMessage(lease.conn, protocol.Message{Kind: protocol.KindCancel})
 			time.AfterFunc(cancelGrace, func() { closeTLSConn(lease.tlsConn) })
+			_ = protocol.WriteMessage(lease.conn, protocol.Message{Kind: protocol.KindCancel})
 			close(cancelDone)
 		})
 		out, err := execOver(ctx, lease.conn, req, stdout, stderr)
@@ -1259,10 +1250,10 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 		if cancelled {
 			<-cancelDone
 		}
-		if err == nil && !cancelled && ctx.Err() == nil {
+		if out.Executed {
 			c.recordLeaseSession(lease, rpcStart, nil)
-			lease.release(true)
-			return out, nil
+			lease.release(!cancelled && ctx.Err() == nil)
+			return out, err
 		}
 		closeErr := lease.release(false)
 		recErr := err
@@ -1270,6 +1261,12 @@ func (c *Client) ExecOut(ctx context.Context, req ExecRequest, stdout, stderr io
 			recErr = closeErr
 		}
 		c.recordLeaseSession(lease, rpcStart, recErr)
+		if c.singleAttempt {
+			if isRetryableStaleErr(err) {
+				return failed, ErrOutcomeUnknown
+			}
+			return out, err
+		}
 		if lease.reused && attempt == 0 && !cancelled && ctx.Err() == nil && (isHTTPUpRefused(err) || isHTTPUpRefused(closeErr)) {
 			c.onStaleRetry(err, closeErr)
 			continue
@@ -1291,9 +1288,13 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 		}
 		switch ft {
 		case protocol.FrameStdout:
-			stdout.Write(payload)
+			if _, err := stdout.Write(payload); err != nil {
+				return failed, err
+			}
 		case protocol.FrameStderr:
-			stderr.Write(payload)
+			if _, err := stderr.Write(payload); err != nil {
+				return failed, err
+			}
 		case protocol.FrameJSON:
 			m, perr := protocol.DecodeMessage(payload)
 			if perr != nil {
@@ -1302,14 +1303,14 @@ func execOver(ctx context.Context, rw io.ReadWriter, req ExecRequest, stdout, st
 			switch m.Kind {
 			case protocol.KindExit:
 				return ExecOutcome{
-					Code: m.Code, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept,
+					Executed: true, Code: m.Code, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept,
 				}, elevationHonoured(req, m)
 			case protocol.KindError:
 				lost := ExecOutcome{Code: -1, SpillPath: m.Path, SpillBytes: m.Size, SpillKept: m.SpillKept}
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return lost, ctxErr
 				}
-				return lost, fmt.Errorf("remote error: %s", m.Reason)
+				return lost, &remoteProtocolError{msg: "remote error: " + m.Reason}
 			case protocol.KindReject:
 				return failed, rejectError(m)
 			}

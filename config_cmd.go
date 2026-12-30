@@ -25,7 +25,7 @@ func cmdConfig(args []string) error {
 }
 
 const configHelp = `wanctl config                      查看生效配置与来源
-wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry / proxy / relay_node / lan_direct)
+wanctl config set key=value ...    持久化设置 (relay / portal / transport / release_base / auto_update / telemetry / proxy / relay_node / lan_direct / clientd)
 wanctl config unset key ...        删除持久化设置
 
 例:
@@ -37,11 +37,12 @@ wanctl config unset key ...        删除持久化设置
   wanctl config set proxy=socks5h://127.0.0.1:1080
   wanctl config set relay_node=ls
   wanctl config set lan_direct=off
+  wanctl config set clientd=on
   wanctl config unset transport
 
 优先级: 命令行 flag > 环境变量 > 这里的配置 > 编译期默认值。`
 
-var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry", "proxy", "relay_node", "lan_direct"}
+var configKeys = []string{"relay", "portal", "transport", "release_base", "auto_update", "telemetry", "proxy", "relay_node", "lan_direct", "clientd"}
 
 type kv struct{ k, v string }
 
@@ -147,9 +148,9 @@ func validateSetting(key, value string) error {
 			return fmt.Errorf("transport: want ws or http, got %q", value)
 		}
 		return nil
-	case "auto_update":
+	case "auto_update", "clientd":
 		if value != "on" && value != "off" {
-			return fmt.Errorf("auto_update: want on or off, got %q", value)
+			return fmt.Errorf("%s: want on or off, got %q", key, value)
 		}
 		return nil
 	case "telemetry":
@@ -209,7 +210,8 @@ func syncTelemetryAfterConfigSet(enabled bool) {
 
 func warnEnvShadow(pending []kv) {
 	envKey := map[string]string{
-		"relay": "WANCTL_RELAY", "portal": "WANCTL_PORTAL",
+		"clientd": "WANCTL_CLIENTD",
+		"relay":   "WANCTL_RELAY", "portal": "WANCTL_PORTAL",
 		"transport": "WANCTL_TRANSPORT", "release_base": "WANCTL_RELEASE_BASE",
 		"auto_update": "WANCTL_AUTO_UPDATE", "telemetry": "WANCTL_TELEMETRY",
 		"proxy": "WANCTL_PROXY", "relay_node": "WANCTL_RELAY_NODE", "lan_direct": "WANCTL_LAN_DIRECT",

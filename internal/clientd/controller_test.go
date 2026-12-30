@@ -380,3 +380,47 @@ func TestTerminalFailureIsExplicit(t *testing.T) {
 		t.Fatalf("terminal event: %+v %v", e, err)
 	}
 }
+
+func TestExecWireRejectsOverrides(t *testing.T) {
+	req := ping()
+	req.Op, req.Target = "exec", "test/lab"
+	for _, raw := range []string{
+		`{}`, `{"command":" "}`, `{"command":"ok","command":"other"}`,
+		`{"command":"ok","env":{}}`, `{"command":"ok","token":"other"}`,
+		`{"command":"ok","target":"other"}`, `{"command":"ok","script":"/local"}`,
+		`{"command":"ok","via":"adb"}`, `{"command":"ok","elevate":true,"via":"other"}`,
+		`{"command":"ok","cwd":"a\u0000b"}`,
+	} {
+		req.Args = json.RawMessage(raw)
+		if req.valid() {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	req.Args = json.RawMessage(`{"command":"one","cwd":"dir","oneshot":true,"elevate":true,"via":"su"}`)
+	got, err := req.execRequest()
+	if !req.valid() || err != nil || got != (client.ExecRequest{Target: req.Target, Command: "one", Cwd: "dir", OneShot: true, Elevate: true, Via: "su"}) {
+		t.Fatalf("typed arguments did not survive: %+v, %v", got, err)
+	}
+}
+
+func TestLargeExecFallsBackBeforeStart(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	req := ping()
+	req.Op = "exec"
+	req.Args, _ = json.Marshal(execArgs{Command: string(bytes.Repeat([]byte("x"), protocol.MaxControl))})
+	seen := make(chan error, 1)
+	go func() {
+		if err := serverHello(b, testScope, testSecret); err != nil {
+			seen <- err
+			return
+		}
+		_, err := b.Read(make([]byte, 1))
+		seen <- err
+	}()
+	f := &fallbackCounter{}
+	_, err := (Local{Fallback: f}).openConnected(t.Context(), req, a, testScope, fixtureSecret)
+	if !errors.Is(err, io.EOF) || f.count != 1 || !errors.Is(<-seen, io.EOF) {
+		t.Fatal("oversized start wrote a byte or failed to use the direct path")
+	}
+}

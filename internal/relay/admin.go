@@ -257,6 +257,7 @@ func (r *Relay) adminTokenRevoke(w http.ResponseWriter, req *http.Request) {
 	json.NewDecoder(req.Body).Decode(&body)
 	err := r.admin.RevokeToken(body.Namespace, body.ID)
 	if err == nil {
+		r.closeRevokedTokenLeases(body.Namespace)
 		r.revokeLANTicketsForNamespace(body.Namespace, "token_revoked")
 		r.notifySatellitesInvalidate(body.Namespace, "", "token_revoked")
 	}
