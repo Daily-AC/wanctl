@@ -81,7 +81,8 @@ type session struct {
 	apply        Apply
 	api          *webrtc.API
 	monitor      *input.Monitor
-	inputStopped func(Cause) // local stdio only, never part of signaling
+	display      *display
+	inputStopped func(Cause, error) // local stdio only, never part of signaling
 }
 
 // An input-only offer or an inactive video section cannot provide the
@@ -165,9 +166,8 @@ func (s *session) stopInput(reason Cause) {
 		reason = PhysicalInput
 	}
 	s.control.Revoke(reason)
-	_ = s.control.join()
 	if s.inputStopped != nil {
-		s.inputStopped(reason)
+		s.inputStopped(reason, s.control.join())
 	}
 }
 
@@ -209,7 +209,7 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	defer func() {
 		s.control.Revoke(Disconnected)
 		if err := s.control.join(); err != nil {
-			result = err
+			result = errors.Join(errCleanup, result, err)
 		}
 	}()
 	if s.monitor != nil {

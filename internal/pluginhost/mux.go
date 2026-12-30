@@ -456,11 +456,20 @@ func (m *Mux) receiveLocked(e envelope) error {
 	if s == nil {
 		return ErrProtocol
 	}
+	// Only a local, negotiated writer can report a release result. Keep
+	// that result even when cancel/reset already ended the local stream.
+	var writer *process
+	if b := s.request.desktop; m.hostSide && b != nil && b.done != nil && b.child != nil && b.child.mux == m {
+		writer = b.child
+	}
 	switch e.Op {
 	case "accepted":
 		shape.Credit = e.Credit
 		if e != shape || s.ready || s.sendCredit != 0 || e.Credit == 0 || e.Credit > windowSize {
 			return ErrProtocol
+		}
+		if writer != nil {
+			writer.inputStarted = true
 		}
 		s.ready = true
 		s.sendCredit = e.Credit
@@ -500,6 +509,9 @@ func (m *Mux) receiveLocked(e envelope) error {
 		}
 		if e != shape {
 			return ErrProtocol
+		}
+		if writer != nil && s.ready && e.Op == "reset" && e.Code == Failed {
+			writer.releaseFailed = true
 		}
 		// A terminal packet is acknowledged once. Retaining the SID until
 		// then permits only already-in-flight data, within the original grant.

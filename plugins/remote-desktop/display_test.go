@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,8 +17,9 @@ import (
 )
 
 type fakeInjector struct {
-	mu     sync.Mutex
-	events []input.Event
+	mu            sync.Mutex
+	events        []input.Event
+	refuseRelease bool
 }
 
 func (f *fakeInjector) Post(e input.Event, n uint64) error {
@@ -27,6 +29,9 @@ func (f *fakeInjector) Post(e input.Event, n uint64) error {
 		panic("missing session tag")
 	}
 	f.events = append(f.events, e)
+	if f.refuseRelease && e.Release {
+		return input.ErrDenied
+	}
 	return nil
 }
 func fakeBackend(injector input.Injector) backend {
@@ -101,11 +106,11 @@ func TestDisplayReleasesBeforeTeardown(t *testing.T) {
 // Exercise the actual wire and DataChannel callbacks with a recording
 // injector. No native input, hook, permission check or screen is involved.
 func TestDisplayTransportDrains(t *testing.T) {
-	for _, path := range []string{"channel", "stdio", "escape", "tap-disabled", "pump-stall", "motion"} {
+	for _, path := range []string{"channel", "stdio", "escape", "tap-disabled", "pump-stall", "motion", "cancel", "reset", "cancel-clean", "reset-clean"} {
 		t.Run(path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			f := &fakeInjector{}
+			f := &fakeInjector{refuseRelease: path == "cancel" || path == "reset"}
 			var elapsed atomic.Int64
 			b := fakeBackend(f)
 			if path == "pump-stall" {
@@ -162,6 +167,36 @@ func TestDisplayTransportDrains(t *testing.T) {
 			v.send(t, Input{Type: "keydown", Code: "KeyZ", Seq: 1, Epoch: state.Epoch}, "ack")
 			v.send(t, Input{Type: "pointerdown", Button: new(0), X: new(.1), Y: new(.5), Seq: 2, Epoch: state.Epoch}, "ack")
 			switch path {
+			case "cancel", "reset", "cancel-clean", "reset-clean":
+				abort := envelope{V: 1, SID: 1, Op: strings.TrimSuffix(path, "-clean")}
+				if abort.Op == "reset" {
+					abort.Code = "cancelled"
+				}
+				sendPacket(t, host, jsonPacket(abort))
+				packet := take(t, packets)
+				var reply envelope
+				must(t, strict(packet.data, &reply))
+				err := take(t, done)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if !f.refuseRelease {
+					if reply.Op != "close" || err != nil || len(f.events) != 4 {
+						t.Fatalf("clean abort: %s, %v, events=%d", reply.Op, err, len(f.events))
+					}
+					return
+				}
+				if reply != (envelope{V: 1, SID: 1, Op: "reset", Code: "failed"}) || !errors.Is(err, errStopped) || !errors.Is(err, input.ErrDenied) {
+					t.Fatalf("lost cleanup failure: %s/%s, stream=%v, events=%d", reply.Op, reply.Code, err, len(f.events))
+				}
+				if len(f.events) != 6 {
+					t.Fatalf("expected two downs and two release attempts per key/button, got %d", len(f.events))
+				}
+				for i := 2; i < 6; i += 2 {
+					if f.events[i].Type != "pointerup" || f.events[i].Button != 0 || f.events[i+1].Type != "keyup" || f.events[i+1].Code != "KeyZ" {
+						t.Fatal("incomplete retry")
+					}
+				}
+				return
 			case "channel":
 				must(t, v.dc.Close())
 			case "stdio":

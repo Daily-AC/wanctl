@@ -185,11 +185,15 @@ func (r OpenRequest) ReleaseDesktop() error {
 		return ErrDenied
 	}
 	b.once.Do(func() {
+		var childErr error
 		if b.child != nil {
-			b.child.Close()
+			childErr = b.child.Close()
 		}
 		a := b.arbiter
 		a.mu.Lock()
+		// Publish uncertainty before waking a takeover waiting on b.done.
+		// Neither a subsequent quiesce nor a late FIN can clear this fence.
+		a.failed = a.failed || childErr != nil
 		b.released = true
 		draining := b.draining != nil
 		if draining {

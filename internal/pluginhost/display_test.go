@@ -112,3 +112,64 @@ func TestPhysicalReasonRejectedOnNetwork(t *testing.T) {
 		t.Fatal("network forged physical stop")
 	}
 }
+
+func TestSignedAbortCleanupFence(t *testing.T) {
+	host, _, _, _, _ := signedChild(t)
+	host.(*userHost).opts.EnableDisplay = true
+	for _, tc := range []struct {
+		name   string
+		code   Code
+		failed bool
+	}{
+		{"cancel", "", true}, {"reset", Failed, true}, {"uncertain-exit", Revoked, true},
+		{"drained-after-error", Cancelled, false}, {"clean-abort", Denied, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			p := peerFixture(t)
+			a := NewControl(p.device, "console", DesktopTTL, stopped)
+			req := desktopRequest("human")
+			req.Resource = "display/human"
+			bound, err := a.BindDisplay(ctx, host, p, req, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bound.ReleaseDesktop()
+			child := bound.desktop.child
+			stream, err := child.mux.Open(ctx, bound)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.code == "" {
+				err = stream.Close()
+			} else {
+				err = stream.Reset(tc.code)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-child.done:
+			case <-ctx.Done():
+				t.Fatal("signed child stalled")
+			}
+			err = bound.ReleaseDesktop()
+			if tc.failed && !errors.Is(err, ErrStopped) || !tc.failed && err != nil {
+				t.Fatalf("release result: %v", err)
+			}
+			_, release, err := a.BeginAction(ctx, a.Epoch(), true)
+			if release != nil {
+				release()
+			}
+			if tc.failed && !errors.Is(err, ErrStopped) || !tc.failed && err != nil {
+				t.Fatalf("writer after abort: %v", err)
+			}
+			if tc.failed {
+				if _, err := a.BindDesktop(ctx, p, desktopRequest("human"), a.Epoch()); err == nil {
+					t.Fatal("new writer after failed release")
+				}
+			}
+		})
+	}
+}

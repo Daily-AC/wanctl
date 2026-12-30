@@ -9,6 +9,11 @@ import (
 	"wanctl/plugins/remote-desktop/input"
 )
 
+var (
+	errCleanup  = errors.New("input_cleanup_failed")
+	errReleased = errors.New("input_released_after_session_error")
+)
+
 type backend struct {
 	check func() error
 	open  func() (capture.Source, error)
@@ -80,7 +85,7 @@ func (d *display) session(ctx context.Context, r openRequest) (*session, error) 
 		return nil, input.ErrMonitor
 	}
 	sink := &syntheticInput{}
-	s := &session{id: r.RequestID, api: loopbackAPI(), control: newControl(sink.quiesce)}
+	s := &session{display: d, id: r.RequestID, api: loopbackAPI(), control: newControl(sink.quiesce)}
 	if d.method == "view" {
 		if r.Resource != "display" {
 			return nil, errDenied

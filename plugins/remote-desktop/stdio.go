@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"regexp"
 	"strconv"
@@ -217,7 +218,7 @@ func (w *wire) receive(ctx context.Context, dst any) error {
 
 var noncePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-func serve(parent context.Context, p stdio) error {
+func serve(parent context.Context, p stdio) (result error) {
 	lifetime, finish := context.WithCancel(parent)
 	defer finish()
 	w := newWire(lifetime, p)
@@ -239,7 +240,12 @@ func serve(parent context.Context, p stdio) error {
 	if prepareErr != nil {
 		reply.Error = capabilityCode(prepareErr)
 	}
-	defer d.close()
+	// The stream takes ownership only after acceptance.
+	defer func() {
+		if err := d.close(); err != nil {
+			result = errors.Join(result, errCleanup, err)
+		}
+	}()
 	if err := w.write(ctx, jsonPacket(reply)); err != nil {
 		return err
 	}
@@ -271,7 +277,14 @@ func serve(parent context.Context, p stdio) error {
 		s.source.Close()
 		return err
 	}
-	return w.stream(sessionCtx, s, req.Credit)
+	d = nil
+	err = w.stream(sessionCtx, s, req.Credit)
+	if err != nil && s.monitor != nil && !errors.Is(err, errCleanup) {
+		// Preserve the session error, but distinguish a positively drained
+		// writer from an unconfirmed child exit when stdio has already gone.
+		return errors.Join(err, errReleased)
+	}
+	return err
 }
 
 func openSession(ctx context.Context, r openRequest) (*session, error) {
@@ -383,7 +396,7 @@ func (r *receiver) accept(ctx context.Context, packet []byte, dst chan<- Signal)
 	return nil
 }
 
-func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
+func (w *wire) stream(parent context.Context, s *session, credit uint32) (result error) {
 	ctx, cancel := context.WithCancel(parent)
 	in := make(chan Signal, 8)
 	out := make(chan Signal, maxCandidates+2)
@@ -391,7 +404,12 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 	if s.approved != nil {
 		stopped = make(chan Cause, 1)
 		var once sync.Once
-		s.inputStopped = func(reason Cause) { once.Do(func() { stopped <- reason }) }
+		s.inputStopped = func(reason Cause, releaseErr error) {
+			once.Do(func() { stopped <- reason })
+			if releaseErr != nil {
+				cancel()
+			}
+		}
 	}
 	done := make(chan struct{})
 	var sessionErr error
@@ -400,7 +418,34 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 		sessionErr = s.run(ctx, in, out)
 		cancel()
 	}()
-	defer func() { cancel(); <-done }()
+	// Every terminal path, including EOF or an interrupted write, joins
+	// the lease drain and the final release retry before reporting cleanup.
+	finishInput := sync.OnceValue(func() error {
+		cancel()
+		<-done
+		if err := s.display.close(); err != nil {
+			return errors.Join(errCleanup, sessionErr, err)
+		}
+		if sessionErr == context.Canceled {
+			return nil
+		}
+		return sessionErr
+	})
+	defer func() {
+		if err := finishInput(); errors.Is(err, errCleanup) {
+			// The host can also detect failure from process exit if this
+			// pipe is already closed. Never acknowledge a failed release.
+			notify, end := context.WithTimeout(parent, 200*time.Millisecond)
+			defer end()
+			writeErr := w.write(notify, jsonPacket(envelope{V: 1, SID: 1, Op: "reset", Code: "failed"}))
+			if !errors.Is(result, errCleanup) {
+				result = errors.Join(result, err)
+			}
+			if writeErr != nil {
+				result = errors.Join(result, writeErr)
+			}
+		}
+	}()
 	flushStop := func() error {
 		select {
 		case cause := <-stopped:
@@ -437,6 +482,9 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 				return err
 			}
 		case <-done:
+			if err := finishInput(); err != nil {
+				return err
+			}
 			if err := flushStop(); err != nil {
 				return err
 			}
@@ -500,12 +548,10 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 				if rx.pending.Len() != 0 {
 					return io.ErrUnexpectedEOF
 				}
-				cancel()
-				<-done
-				if err := flushStop(); err != nil {
+				if err := finishInput(); err != nil {
 					return err
 				}
-				if err := s.control.join(); err != nil {
+				if err := flushStop(); err != nil {
 					return err
 				}
 				return w.finish(parent, true)
@@ -513,8 +559,9 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 				if !e.validAbort() {
 					return errProtocol
 				}
-				cancel()
-				<-done
+				if err := finishInput(); err != nil {
+					return err
+				}
 				return w.write(parent, jsonPacket(envelope{V: 1, SID: 1, Op: "close"}))
 			default:
 				return errProtocol

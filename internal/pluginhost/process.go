@@ -25,12 +25,16 @@ type process struct {
 	mux     *Mux
 	cancel  context.CancelFunc
 	done    chan struct{}
+	// Written by the local mux before mux.done closes, then read by the
+	// reaper. Closing done publishes the result to all Close callers.
+	inputStarted, releaseFailed bool
+	cleanupErr                  error
 }
 
 func (p *process) Close() error {
 	p.cancel()
 	<-p.done
-	return nil
+	return p.cleanupErr
 }
 
 type pipes struct {
@@ -108,7 +112,17 @@ func (h *userHost) start(ctx context.Context, id, method, display string) (_ *pr
 		<-p.mux.done
 		p.cancel()
 		_ = p.mux.rw.Close()
-		_ = p.cmd.Wait()
+		waitErr := p.cmd.Wait()
+		if p.inputStarted {
+			// CommandContext can return context.Canceled even with exit status
+			// zero. Only normal exit and the explicit drained-error status of
+			// the signed control child prove release after stdio goes away.
+			const exitReleased = 20
+			code := p.cmd.ProcessState.ExitCode()
+			if p.releaseFailed || code != 0 && code != exitReleased {
+				p.cleanupErr = errors.Join(ErrUnknown, waitErr)
+			}
+		}
 		_ = root.RemoveAll(name)
 		root.Close()
 		h.mu.Lock()
