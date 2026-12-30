@@ -726,6 +726,11 @@ func (q *sideQueue) takeWindowBatch(ctx context.Context, ack, want uint64, timeo
 			q.seq = want
 			q.assign(want, batch)
 			batch.RetainAll()
+		} else if closed && len(q.assigned) != 0 {
+			// A prefetch can reach EOF with an old ack. A 410 would stop
+			// the reader before it acknowledges the last full chunk. A 204
+			// makes it poll again with its current ack, preserving replay.
+			closed = false
 		}
 		q.inflight = false
 		q.ackMu.Unlock()

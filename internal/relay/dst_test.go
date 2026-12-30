@@ -109,8 +109,17 @@ func runDSTCarrierSeed(t *testing.T, seed uint64) int64 {
 	cfgAgent := cfgClient
 	cfgAgent.Seed = seed ^ 0xabcdef1234567890
 
-	clientTr := httpstream.NewChaosTransport(handler, cfgClient, func() { runtime.Gosched() })
-	agentTr := httpstream.NewChaosTransport(handler, cfgAgent, func() { runtime.Gosched() })
+	// Short streams can coalesce into one upload each way and roll no
+	// faults. Drive client-to-agent retries to the cap on every seed,
+	// keeping the reverse direction probabilistic.
+	cfgClient.UpDropAfterRelay = 1
+	cfgAgent.DownTruncateBody = 1
+
+	// Bound failures per seq or (ack, want) across both injection stages.
+	// Passing a pre-relay check or succeeding on another lane must not
+	// replenish the budget for an upload or poll that is still retrying.
+	clientTr := newBoundedChaosTransport(handler, cfgClient, runtime.Gosched)
+	agentTr := newBoundedChaosTransport(handler, cfgAgent, runtime.Gosched)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -218,13 +227,19 @@ func runDSTCarrierSeed(t *testing.T, seed uint64) int64 {
 		t.Fatalf("WANCTL_DST_SEED=%d deadlock/timeout under chaos: %v", seed, ctx.Err())
 	}
 
-	_ = clientConn.Close()
+	// The agent can read every byte before the client gets its upload
+	// acknowledgement. Close waits for those retries while the peer is
+	// still open. The second close may already see a closed session.
+	clientErr := clientConn.Close()
 	_ = agentConn.Close()
 	stopPump()
 	pumpWG.Wait()
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("WANCTL_DST_SEED=%d transfer failed: %v", seed, err)
+	}
+	if clientErr != nil {
+		t.Fatalf("WANCTL_DST_SEED=%d client close: %v", seed, clientErr)
 	}
 
 	if sha256.Sum256(gotC2A) != wantC2A || !bytes.Equal(gotC2A, c2a) {
