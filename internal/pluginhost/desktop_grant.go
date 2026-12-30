@@ -204,7 +204,11 @@ func (r OpenRequest) ReleaseDesktop() error {
 			close(b.done)
 		}
 		a.mu.Unlock()
-		if draining {
+		if b.physicalCleanup != nil {
+			// The physical interrupt started quiescence immediately. Join that
+			// exact result outside the arbiter lock before acknowledging FIN.
+			a.completeRevoke(<-b.physicalCleanup)
+		} else if draining {
 			a.finishRevoke(b.lease, Escape, nil)
 		} else if b.done != nil {
 			a.revoke(Stopped, b.lease.Epoch)
@@ -256,6 +260,9 @@ func (a *Arbiter) BeginAction(ctx context.Context, epoch uint64, fresh bool) (co
 	defer a.mu.Unlock()
 	if a.failed || a.stopping || ctx.Err() != nil || a.epoch != epoch {
 		return nil, nil, ErrStopped
+	}
+	if a.now().Before(a.cooldown) {
+		return nil, nil, ErrCooldown
 	}
 	if a.active.done != nil || a.inFlight != nil {
 		return nil, nil, ErrBusy

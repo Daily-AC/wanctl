@@ -266,7 +266,10 @@ func (a *Arbiter) revoke(cause Cause, expected uint64) {
 }
 
 func (a *Arbiter) finishRevoke(old Lease, cause Cause, wait <-chan struct{}) {
-	err := a.drain(old, cause, wait)
+	a.completeRevoke(a.drain(old, cause, wait))
+}
+
+func (a *Arbiter) completeRevoke(err error) {
 	a.mu.Lock()
 	a.stopping = false
 	a.failed = a.failed || err != nil
