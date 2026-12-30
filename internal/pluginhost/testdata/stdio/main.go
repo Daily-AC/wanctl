@@ -58,7 +58,7 @@ func main() {
 		RequestID                    string `json:"request_id"`
 	}
 	if kind != 1 || json.Unmarshal(data, &open) != nil || open.Op != "open" || open.V != 1 || open.SID != 1 ||
-		open.RequestID != "test" || open.Credit < 32 || open.Plugin != "remote-desktop" || open.Method != "view" || open.Resource != "display" {
+		open.RequestID != "0123456789abcdef0123456789abcdef" || open.Credit < 32 || open.Plugin != "remote-desktop" || open.Method != "view" || open.Resource != "synthetic" {
 		os.Exit(6)
 	}
 	send(1, []byte(`{"v":1,"sid":1,"op":"accepted","credit":32}`))

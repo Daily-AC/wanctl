@@ -272,6 +272,7 @@
         'pre-approved': '规则放行', 'bypass': '免审批',
         'remembered:dir': '已批准并记住（本目录）', 'remembered:global': '已批准并记住（全局）',
         'denied': '已拒绝', 'finished': '已结束', 'console': '控制台操作',
+        'cancelled': '已取消',
         'auto-trust': '自动信任', 'delegation inactive': '委托已失效',
         'workspace access inactive': '工作区授权已失效', 'unsupported-capability': '不支持的操作',
         'rejected:unpaired': '拒绝：未配对', 'rejected:unlabeled': '拒绝：控制端没有标识',

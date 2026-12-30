@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -687,7 +688,7 @@ func (p *SessionPool) putResolved(key resolveCacheKey, res resolvedTarget) {
 }
 
 func clonePeerInfo(in peerInfo) peerInfo {
-	out := peerInfo{Namespace: in.Namespace}
+	out := peerInfo{Namespace: in.Namespace, Desktop: maps.Clone(in.Desktop)}
 	if in.Devices != nil {
 		out.Devices = append([]string(nil), in.Devices...)
 	}

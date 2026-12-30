@@ -258,7 +258,9 @@ impl Endpoint {
         {
             return Err(Error::Untrusted);
         }
-        let expected = env::current_exe()?.with_file_name("wanctl.exe");
+        let own = env::current_exe()?;
+        let parent = safe_dir(own.parent().ok_or(Error::Untrusted)?)?;
+        let expected = parent.join("wanctl.exe");
         let identity = |path: PathBuf| -> Result<_> {
             let info = file_info(
                 &OpenOptions::new()
@@ -266,6 +268,9 @@ impl Endpoint {
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(path)?,
             )?;
+            if info.nNumberOfLinks != 1 {
+                return Err(Error::Untrusted);
+            }
             Ok((
                 info.dwVolumeSerialNumber,
                 info.nFileIndexHigh,

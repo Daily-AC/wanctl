@@ -274,6 +274,7 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
     mut stopped: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(io);
+    let mut reader_stop = stopped.clone();
     let write = async {
         let mut first = true;
         let mut ended = false;
@@ -307,18 +308,34 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Error::Closed)?
     };
     let read = async {
+        let mut draining = *reader_stop.borrow();
         let mut buf = Vec::new();
         let mut first = true;
         let mut ended = false;
         loop {
             let (kind, data) = read_frame(&mut reader).await?;
             if kind == JSON {
-                let result: super::Control<super::Ping> =
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Finished {
+                    ok: bool,
+                }
+                let result: super::Control<Finished> =
                     serde_json::from_slice(&data).map_err(|_| Error::Invalid)?;
-                if result.id != id
-                    || result.kind != "result"
+                if !buf.is_empty() || result.id != id {
+                    return Err(Error::Closed);
+                }
+                if result.kind == "error" && result.result.is_none() {
+                    return Err(match result.code.as_str() {
+                        "outcome_unknown" => Error::OutcomeUnknown,
+                        "denied" => Error::Untrusted,
+                        "stale_epoch" => Error::Stale,
+                        _ => Error::Closed,
+                    });
+                }
+                if result.kind != "result"
                     || !result.code.is_empty()
-                    || !result.result.is_some_and(|r| r.ok && r.gallery.is_none())
+                    || !result.result.is_some_and(|r| r.ok)
                 {
                     return Err(Error::Closed);
                 }
@@ -342,7 +359,16 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
                 first = false;
                 ended = s.op == Op::End;
                 buf.drain(..5 + n);
-                output.send(s).await.map_err(|_| Error::Closed)?;
+                // Once closing starts the UI cannot consume its inbox.
+                // Drop only delivery, including a send already blocked on
+                // capacity. Keep validating the wire through the receipt.
+                if !draining {
+                    tokio::select! {
+                        biased;
+                        _ = reader_stop.changed() => draining = true,
+                        sent = output.send(s) => sent.map_err(|_| Error::Closed)?,
+                    }
+                }
             }
         }
     };
@@ -581,6 +607,71 @@ mod tests {
         .await
         .unwrap();
         pump.await.unwrap().unwrap();
+    }
+
+    // The viewer stops consuming its inbox before waiting for close. Feed
+    // an answer plus 16 ICE candidates without reading a single message.
+    async fn close_full_inbox(receipt: &str) -> Result<()> {
+        let (client, mut server) = duplex(8192);
+        let (_tx, input) = mpsc::channel(1);
+        let (output, rx) = mpsc::channel(16);
+        let (close, stopped) = watch::channel(false);
+        let worker =
+            tokio::spawn(async move { pump(client, "one", input, &output, stopped).await });
+        let mut answer = Signal::stop("one");
+        answer.op = Op::Answer;
+        answer.sdp = "v=0\r\n".into();
+        let mut data = answer.encode().unwrap();
+        for n in 0..16 {
+            let mut ice = Signal::stop("one");
+            ice.op = Op::TrickleIce;
+            ice.candidate = format!("candidate:{n}");
+            data.extend(ice.encode().unwrap());
+        }
+        write_frame(&mut server, DATA, &data).await.unwrap();
+        timeout(Duration::from_secs(1), async {
+            while rx.len() < 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        close.send(true).unwrap();
+        expect_stop(&mut server, "one").await;
+        let mut end = Signal::stop("one");
+        end.op = Op::End;
+        let end = end.encode().unwrap();
+        write_frame(&mut server, DATA, &end[..3]).await.unwrap();
+        if receipt != "truncated" {
+            write_frame(&mut server, DATA, &end[3..]).await.unwrap();
+        }
+        if receipt == "missing" {
+            drop(server);
+        } else if receipt != "lost" {
+            let id = if receipt == "wrong" { "other" } else { "one" };
+            write_json(
+                &mut server,
+                &serde_json::json!({"kind":"result","id":id,"result":{"ok":true}}),
+            )
+            .await
+            .unwrap();
+        }
+        let result = worker.await.unwrap();
+        assert_eq!(rx.len(), 16);
+        result
+    }
+
+    #[tokio::test]
+    async fn full_inbox_does_not_hide_matching_close() {
+        assert_eq!(close_full_inbox("matching").await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn full_inbox_still_requires_intact_frames_and_receipt() {
+        assert_eq!(close_full_inbox("lost").await, Err(Error::OutcomeUnknown));
+        for bad in ["truncated", "wrong", "missing"] {
+            assert_eq!(close_full_inbox(bad).await, Err(Error::Closed), "{bad}");
+        }
     }
 
     #[tokio::test]

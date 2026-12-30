@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 
 	"wanctl/internal/localuser"
 	"wanctl/internal/pluginhost"
@@ -132,5 +133,94 @@ func TestLegacyAgentExtensionFailureIsBoundedAndExplicit(t *testing.T) {
 	status, err := c.Status(ctx, target)
 	if err != nil || status.Version != "legacy" || dials.Load() != 2 {
 		t.Fatalf("legacy status after extension: dials=%d err=%v", dials.Load(), err)
+	}
+}
+
+func TestDesktopDevicesOnlyPinnedOwnerRoutes(t *testing.T) {
+	dev := uuid.NewString()
+	if !transport.ValidDeviceID(dev) {
+		t.Fatal("invalid fixture")
+	}
+	var queries atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peers" {
+			t.Error("discovery contacted a device")
+			w.WriteHeader(404)
+			return
+		}
+		queries.Add(1)
+		_ = json.NewEncoder(w).Encode(peerInfo{Namespace: "owner", Devices: []string{dev, dev, "alias"}, Aliases: map[string]string{dev: "lab"},
+			Desktop: map[string]string{dev: "linux", "alias": "windows"}, Shared: []SharedDevice{{Target: "other/" + dev, Online: true}}})
+	}))
+	defer srv.Close()
+	pins := transport.NewMemStore()
+	fp := seededTestID(t, "desktop").Fingerprint
+	for _, target := range []string{"other/" + dev, "owner/alias"} {
+		if err := pins.Pin(target, fp, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := NewWith(seededTestID(t, "controller"), pins, srv.URL, "test", "ws")
+	if devices, err := c.DesktopDevices(t.Context()); err != nil || len(devices) != 0 {
+		t.Fatal("returned a share or alias", err)
+	}
+	target := "owner/" + dev
+	if err := pins.Pin(target, fp, false); err != nil {
+		t.Fatal(err)
+	}
+	pool := NewSessionPool()
+	defer pool.Close()
+	c.UseSingleAttemptPool(pool)
+	for range 2 {
+		devices, err := c.DesktopDevices(t.Context())
+		if err != nil || len(devices) != 1 || devices[0].Target != target || devices[0].Name != "lab" || devices[0].Platform != "Linux" {
+			t.Fatal("wrong pinned devices", err)
+		}
+		if _, err := c.DialExtension(t.Context(), target, devices[0]); err == nil {
+			t.Fatal("pooled desktop opened")
+		}
+	}
+	if queries.Load() != 2 {
+		t.Fatal("did not share the metadata cache")
+	}
+}
+
+func TestDesktopHandshakeCannotRewriteProfilePins(t *testing.T) {
+	if !localuser.Ordinary() {
+		t.Skip("requires an ordinary user")
+	}
+	for _, mode := range []string{"ws", "http"} {
+		t.Run(mode, func(t *testing.T) {
+			base, agent, fp, _, _ := startPoolFixture(t, mode)
+			target := "alice/" + agent.DeviceID()
+			c := makePinnedClient(t, base, "tok-alice", mode, "ctl", target, fp)
+			if ok, _, err := c.Pair(t.Context(), target); err != nil || !ok {
+				t.Fatal("pairing failed")
+			}
+			selected := DesktopDevice{Target: target, pin: fp}
+			before, _ := c.known.GetByName(target)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			conn, err := c.DialExtension(ctx, target, selected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mux, err := pluginhost.NewMux(ctx, conn, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mux.Close()
+			if after, ok := c.known.GetByName(target); !ok || after != before {
+				t.Fatal("desktop handshake rewrote the profile trust store")
+			}
+			if err := c.known.RemoveName(target); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-mux.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("private snapshot outlived the real pin")
+			}
+		})
 	}
 }

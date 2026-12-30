@@ -74,6 +74,15 @@ func connect(t *testing.T, mode Mode) *viewer {
 		return nil
 	}
 	go func() { v.done <- s.run(ctx, v.in, v.out) }()
+	v.negotiate(t, ctx, sessionID, func(s Signal) { v.in <- s }, func() Signal { return take(t, v.out) })
+	return v
+}
+
+// The same real Pion receiver also exercises the production Rust viewer
+// commands in the opt-in multi-process suite.
+func (v *viewer) negotiate(t *testing.T, ctx context.Context, id string, send func(Signal), receive func() Signal) {
+	t.Helper()
+	pc := v.pc
 	pc.OnTrack(func(track *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
 		if track.Codec().MimeType != webrtc.MimeTypeVP8 || r.Transport().State() != webrtc.DTLSTransportStateConnected ||
 			len(r.Transport().GetRemoteCertificate()) == 0 {
@@ -94,7 +103,7 @@ func connect(t *testing.T, mode Mode) *viewer {
 			}
 		}
 	})
-	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	_, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
 	must(t, err)
 	protocol := inputProtocol
 	dc, err := pc.CreateDataChannel("input", &webrtc.DataChannelInit{Protocol: &protocol})
@@ -114,9 +123,9 @@ func connect(t *testing.T, mode Mode) *viewer {
 	offer, err := pc.CreateOffer(nil)
 	must(t, err)
 	must(t, pc.SetLocalDescription(offer))
-	v.in <- Signal{Session: sessionID, Generation: 1, Op: "offer", SDP: offer.SDP}
-	answer := take(t, v.out)
-	if !answer.valid(sessionID) || answer.Op != "answer" {
+	send(Signal{Session: id, Generation: 1, Op: "offer", SDP: offer.SDP})
+	answer := receive()
+	if !answer.valid(id) || answer.Op != "answer" {
 		t.Fatal("answer missing")
 	}
 	must(t, pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer.SDP}))
@@ -126,13 +135,13 @@ func connect(t *testing.T, mode Mode) *viewer {
 		if c == nil {
 			break
 		}
-		v.in <- Signal{Session: sessionID, Generation: 1, Op: "trickle-ice", Candidate: c.ToJSON().Candidate}
+		send(Signal{Session: id, Generation: 1, Op: "trickle-ice", Candidate: c.ToJSON().Candidate})
 		sent++
 	}
-	v.in <- Signal{Session: sessionID, Generation: 1, Op: "end"}
+	send(Signal{Session: id, Generation: 1, Op: "end"})
 	for {
-		s := take(t, v.out)
-		if !s.valid(sessionID) {
+		s := receive()
+		if !s.valid(id) {
 			t.Fatal("unbound ICE")
 		}
 		if s.Op == "end" {
@@ -148,7 +157,6 @@ func connect(t *testing.T, mode Mode) *viewer {
 	if sent == 0 || received == 0 {
 		t.Fatal("no trickled candidates")
 	}
-	return v
 }
 
 func (v *viewer) wait(t *testing.T, kind string) reply {

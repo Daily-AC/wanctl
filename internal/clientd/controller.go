@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"wanctl/internal/pluginhost"
 	"wanctl/internal/protocol"
 )
 
@@ -43,6 +44,9 @@ type Local struct {
 func (l Local) Open(ctx context.Context, s Start) (Call, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if s.Op == "remote-desktop" && !s.valid() {
+		return nil, ErrProtocol
 	}
 	if s.ID == "" {
 		s.ID = rand.Text()
@@ -91,7 +95,7 @@ func (l Local) fallback(ctx context.Context, s Start, err error) (Call, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if l.Fallback != nil && errors.Is(err, ErrUnavailable) {
+	if s.Op != "remote-desktop" && l.Fallback != nil && errors.Is(err, ErrUnavailable) {
 		return l.Fallback.Open(ctx, s)
 	}
 	return nil, err
@@ -150,6 +154,8 @@ func remoteError(code string) error {
 		return ErrStale
 	case "invalid_clientd_request":
 		return ErrProtocol
+	case "denied":
+		return pluginhost.ErrDenied
 	case "cancelled":
 		return context.Canceled
 	case "deadline":

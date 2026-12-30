@@ -31,8 +31,13 @@ Root, elevated or mismatched identities, SYSTEM, service accounts, Session 0 and
 | `control` | `synthetic/ai/<epoch>` | AI owns the synthetic lease. Human channel input is denied. |
 | `view` | `display` | Native capture unavailable in this MVP |
 
+The relay-facing controller supplies only `synthetic`, `synthetic/human` or `synthetic/ai`. The signed child receives the resolved resources in the table. The host rejects `display` before prompting or launching a child.
+
 The user helper issues a positive JavaScript-safe integer epoch and binds it to the grant. The plugin uses that epoch as its local fence. The helper must own the monotonic counter across child launches and stop any old writer before approving a new one. A human takeover invalidates old screenshots, interrupts in-flight actions, drains state and waits for a fresh frame. Cleanup failure leaves input stopped. No writer is queued. AI can regain control only by a new, explicit human decision and a fresh observation.
 
 The viewer creates the [ordered, reliable DataChannel](https://www.rfc-editor.org/rfc/rfc8831) labeled `input` with protocol `wanctl.input.v1` and no lifetime or retransmit limit. Only the first such channel is attached. Text messages are capped at 1 KiB. Every input needs the active `epoch` and the next `seq` starting at 1. Send `keydown` or `keyup` with a supported `code`. Every `pointermove`, `pointerdown` or `pointerup` requires explicit normalized `x` and `y` and a `button` from 0 to 2, including when a value is zero. These values are consumed by the synthetic sink only.
 
 The plugin returns `state`, `ack` or `rejected` with mode, epoch, readiness and optional reason. A message cannot request or approve a lease. Escape and `{"type":"stop"}` revoke input regardless of epoch. A trusted local input monitor must call `Revoke(PhysicalInput)` or `Revoke(Escape)` and cancel the corresponding grant. The tests exercise those entrypoints directly. Signal loss, transport loss, expiration and cancellation stop the peer. Disconnect never restores a previous writer.
+
+
+Once a controlling child has disarmed on a DataChannel emergency stop, it sends a single `input_stopped` control on SID 1 to its local host. This control has no input payload. The network mux rejects it. The helper cancels the writer immediately and allows up to one second for the normal signaling stop and FIN. An abandoned viewer cannot keep the lease alive. See the [production acceptance test](../../desktop/README.md#multi-process-acceptance) for both WS and HTTP paths.

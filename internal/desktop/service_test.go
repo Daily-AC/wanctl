@@ -84,3 +84,33 @@ func TestResultFramingRejectsTruncationAndWrongPayload(t *testing.T) {
 		t.Fatal("accepted truncated image")
 	}
 }
+
+func TestQuiesceDeadlineFencesLateCapture(t *testing.T) {
+	var service Service
+	entered, finish := make(chan struct{}), make(chan struct{})
+	result := make(chan protocol.DesktopResult, 1)
+	go func() {
+		r, _ := service.Do(t.Context(), "owner", "test", "screenshot", NewID(), &protocol.DesktopRequest{}, func(context.Context, Job) (protocol.DesktopResult, []byte, error) {
+			close(entered)
+			<-finish
+			return protocol.DesktopResult{Status: "completed", Snapshot: &protocol.DesktopSnapshot{}}, []byte("late"), nil
+		})
+		result <- r
+	}()
+	<-entered
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	err := service.Quiesce(ctx)
+	close(finish)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("cleanup did not observe the deadline", err)
+	}
+	if res := <-result; res.Status != "rejected" || res.Snapshot != nil || res.ImageBytes != 0 {
+		t.Fatal("accepted a late result")
+	}
+	service.Store.mu.Lock()
+	defer service.Store.mu.Unlock()
+	if len(service.Store.peers) != 0 {
+		t.Fatal("late helper repopulated a stale index")
+	}
+}

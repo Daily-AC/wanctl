@@ -232,6 +232,53 @@ func signedChild(t *testing.T) (Host, Gate, string, signingFixture, []byte) {
 	return h, g, dir, s, image
 }
 
+func pendingDesktop(t *testing.T, ctx context.Context, peer Peer) (OpenRequest, Stream, <-chan Stream) {
+	t.Helper()
+	a, b := muxPairWithPeer(t, peer)
+	opened := make(chan Stream, 1)
+	go func() {
+		s, _ := a.Open(ctx, desktopRequest("view"))
+		opened <- s
+	}()
+	r, wire, err := b.Pending(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+		t.Fatal("released credit before approval")
+	default:
+	}
+	return r, wire, opened
+}
+
+func openSigned(t *testing.T, ctx context.Context, h Host, g Gate) (Stream, Stream, VerifiedGrant, <-chan error) {
+	t.Helper()
+	p := peerFixture(t)
+	r, remote, opened := pendingDesktop(t, ctx, p)
+	a := NewControl(p.device, "console", DesktopTTL, stopped)
+	r, err := a.BindDesktop(ctx, p, r, a.Epoch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := g.Admit(ctx, p, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.Open(ctx, v, remote) }()
+	select {
+	case caller := <-opened:
+		if caller == nil {
+			t.Fatal("failed to open signed pending stream")
+		}
+		return caller, remote, v, done
+	case <-ctx.Done():
+		t.Fatal("pending stream received no credit")
+		return nil, nil, VerifiedGrant{}, nil
+	}
+}
+
 func TestSignedProcessAndGrantBridge(t *testing.T) {
 	t.Setenv("WANCTL_TOKEN", "fixture")
 	h, g, dir, _, _ := signedChild(t)
@@ -244,14 +291,7 @@ func TestSignedProcessAndGrantBridge(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	a, b := muxPair(t)
-	caller, remote := openPair(t, ctx, a, b)
-	v, err := g.Admit(ctx, peerFixture(t), openRequest())
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- h.Open(ctx, v, remote) }()
+	caller, remote, v, done := openSigned(t, ctx, h, g)
 	if _, err := caller.Write([]byte("isolated")); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +299,12 @@ func TestSignedProcessAndGrantBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	reply, err := io.ReadAll(caller)
-	// The peer may acknowledge both FINs before the bridge waiter runs.
+	if err := WaitClosed(ctx, caller); err != nil {
+		t.Fatal(err)
+	}
+	if g.Recheck(ctx, v) == nil {
+		t.Fatal("terminal acknowledgement preceded grant cleanup")
+	}
 	_ = caller.Close()
 	if err != nil || string(reply) != "isolated" {
 		t.Fatalf("child reply %q: %v", reply, err)
@@ -285,14 +330,7 @@ func TestRevocationInterruptsLiveChild(t *testing.T) {
 	h, g, _, _, _ := signedChild(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
-	a, b := muxPair(t)
-	caller, remote := openPair(t, ctx, a, b)
-	v, err := g.Admit(ctx, peerFixture(t), openRequest())
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- h.Open(ctx, v, remote) }()
+	caller, _, v, done := openSigned(t, ctx, h, g)
 	if _, err := caller.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
@@ -336,23 +374,58 @@ func TestUpgradeStopsOldChildAndRejectsWrongIdentity(t *testing.T) {
 }
 
 func TestGrantCannotCrossStreams(t *testing.T) {
-	host, gate, _ := userFixture(t)
-	a, b := muxPair(t)
-	caller, remote := openPair(t, t.Context(), a, b)
-	r := openRequest()
-	r.RequestID = "separate-request"
-	v, err := gate.Admit(t.Context(), peerFixture(t), r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := host.Open(t.Context(), v, remote); !errors.Is(err, ErrDenied) {
-		t.Fatalf("grant applied to another request: %v", err)
-	}
-	if _, err := caller.Read(make([]byte, 1)); !errors.Is(err, ErrReset) {
-		t.Fatal("unbound stream left open")
-	}
-	if gate.Recheck(t.Context(), v) == nil {
-		t.Fatal("grant still reusable")
+	for _, change := range []string{"peer", "sid", "id", "deadline", "resource", "method", "raw"} {
+		t.Run(change, func(t *testing.T) {
+			host, gate, _ := userFixture(t)
+			p := peerFixture(t)
+			ctx := t.Context()
+			r, wire, opened := pendingDesktop(t, ctx, p)
+			a := NewControl(p.device, "console", DesktopTTL, stopped)
+			switch change {
+			case "peer":
+				p.session = "other"
+			case "sid":
+				r.streamID += 2
+			case "id":
+				r.RequestID = "abcdef0123456789abcdef0123456789"
+			case "deadline":
+				r.Deadline = r.Deadline.Add(time.Second)
+			case "method":
+				r.Method = "control"
+				r.Resource = "synthetic/ai"
+			}
+			if change != "raw" {
+				var err error
+				r, err = a.BindDesktop(ctx, p, r, a.Epoch())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.ReleaseDesktop()
+			}
+			if change == "resource" {
+				r.Resource = "display"
+			}
+			v, err := gate.Admit(ctx, p, r)
+			if change == "resource" || change == "raw" {
+				if !errors.Is(err, ErrDenied) {
+					t.Fatal("tampered resource passed admission")
+				}
+				_ = wire.Reset(Denied)
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := host.Open(ctx, v, wire); !errors.Is(err, ErrDenied) {
+					t.Fatalf("cross-stream open: %v", err)
+				}
+				if gate.Recheck(ctx, v) == nil {
+					t.Fatal("grant still reusable")
+				}
+			}
+			if <-opened != nil {
+				t.Fatal("unbound stream accepted")
+			}
+		})
 	}
 }
 

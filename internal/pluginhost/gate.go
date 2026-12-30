@@ -62,7 +62,8 @@ func AuthenticatedPeer(auth sessionauth.Open, device, session, tlsFP, source str
 }
 
 type OpenRequest struct {
-	streamID  uint32 // assigned only by the receiving mux
+	streamID  uint32          // assigned only by the receiving mux
+	desktop   *desktopBinding // device-local proof, never accepted from the wire
 	RequestID string
 	Plugin    string
 	Method    string
@@ -118,6 +119,9 @@ func (p Policy) allows(ctx context.Context, peer Peer, r OpenRequest) bool {
 	if ctx.Err() != nil || peer.fingerprint == "" || !validOpen(r.RequestID, r.Plugin, r.Method, r.Resource) || !time.Now().Before(r.Deadline) {
 		return false
 	}
+	if (r.Plugin == "remote-desktop" || r.desktop != nil) && !r.DesktopAuthorized(peer) {
+		return false
+	}
 	if r.Plugin == "tunnel" {
 		target, err := p.Tunnel.Validate(r.Forward)
 		if err != nil || target.String() != r.Resource {
@@ -144,6 +148,10 @@ func (g *policyGate) Admit(ctx context.Context, p Peer, r OpenRequest) (Verified
 	}
 	lease, cancel := context.WithDeadline(ctx, r.Deadline)
 	if !g.policy.allows(lease, p, r) || !g.policy.Approve(lease, p, r) || !g.policy.allows(lease, p, r) {
+		cancel()
+		return VerifiedGrant{}, ErrDenied
+	}
+	if r.desktop != nil && !r.desktop.admitted.CompareAndSwap(false, true) {
 		cancel()
 		return VerifiedGrant{}, ErrDenied
 	}

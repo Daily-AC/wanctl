@@ -73,12 +73,13 @@ func loopbackAPI() *webrtc.API {
 }
 
 type session struct {
-	id       string
-	control  *Arbiter
-	approved *Approval // nil on a view grant
-	source   capture.Source
-	apply    Apply
-	api      *webrtc.API
+	id           string
+	control      *Arbiter
+	approved     *Approval // nil on a view grant
+	source       capture.Source
+	apply        Apply
+	api          *webrtc.API
+	inputStopped func() // local stdio only, never part of signaling
 }
 
 // An input-only offer or an inactive video section cannot provide the
@@ -144,6 +145,9 @@ func (s *session) input(l *Lease, msg webrtc.DataChannelMessage) reply {
 	}
 	if e.Type == "stop" || e.Type == "keydown" && e.Code == "Escape" {
 		s.control.Revoke(Escape)
+		if s.inputStopped != nil {
+			s.inputStopped()
+		}
 		return reply{Type: "state", Status: s.control.status()}
 	}
 	kind := "rejected"

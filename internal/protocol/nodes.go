@@ -65,19 +65,20 @@ type NodeRegisterRequest struct {
 // NodePresenceEvent is sent by a satellite relay to POST /admin/nodes/presence
 // whenever an agent connects, heartbeats, or disconnects.
 type NodePresenceEvent struct {
-	NodeID        string `json:"node_id"`
-	Inst          string `json:"inst,omitempty"`
-	Namespace     string `json:"namespace"`
-	DeviceID      string `json:"device_id"`
-	DisplayName   string `json:"display_name,omitempty"`
-	FP            string `json:"fp,omitempty"`
-	Online        bool   `json:"online"`
-	Heartbeat     bool   `json:"heartbeat,omitempty"`
-	Transport     string `json:"transport,omitempty"`
-	Delegation    bool   `json:"delegation,omitempty"`
-	ScopedExec    bool   `json:"scoped_exec,omitempty"`
-	WanctlVersion string `json:"wanctl_version,omitempty"`
-	OpenCUVersion string `json:"opencu_version,omitempty"`
+	NodeID           string `json:"node_id"`
+	Inst             string `json:"inst,omitempty"`
+	Namespace        string `json:"namespace"`
+	DeviceID         string `json:"device_id"`
+	DisplayName      string `json:"display_name,omitempty"`
+	FP               string `json:"fp,omitempty"`
+	Online           bool   `json:"online"`
+	Heartbeat        bool   `json:"heartbeat,omitempty"`
+	Transport        string `json:"transport,omitempty"`
+	Delegation       bool   `json:"delegation,omitempty"`
+	ScopedExec       bool   `json:"scoped_exec,omitempty"`
+	DesktopSynthetic string `json:"desktop_synthetic,omitempty"`
+	WanctlVersion    string `json:"wanctl_version,omitempty"`
+	OpenCUVersion    string `json:"opencu_version,omitempty"`
 }
 
 // NodePresenceResponse is returned by POST /admin/nodes/presence.

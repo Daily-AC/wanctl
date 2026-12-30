@@ -7,6 +7,7 @@ import (
 
 	"wanctl/internal/desktop"
 	"wanctl/internal/eventlog"
+	"wanctl/internal/pluginhost"
 	"wanctl/internal/policy"
 	"wanctl/internal/protocol"
 )
@@ -15,6 +16,12 @@ func (a *Agent) doOpenCU(conn io.ReadWriter, fp, peer string, m protocol.Message
 	ctx, cancel := context.WithCancel(a.shutdown())
 	defer cancel()
 	pending := watchDesktopPeer(conn, cancel)
+	action, release, err := a.beginDesktopAction(ctx, fp)
+	if err != nil {
+		rejectWriter(conn, m.RequestID)
+		return pending
+	}
+	ctx = action
 	summary := desktop.Summary("act", m.Desktop, false)
 	decision := "not-executed"
 	var session *uint32
@@ -28,18 +35,19 @@ func (a *Agent) doOpenCU(conn io.ReadWriter, fp, peer string, m protocol.Message
 		if fresh {
 			// A person's stop cannot be cleared by bypass, saved rules or late grants.
 			// Do not remember this decision as a rule, even if the UI offers that choice.
-			appr := a.currentApprover()
 			decision = "denied: OpenCU stopped; fresh approval required"
-			if appr != nil && appr.Ask(request).Allow {
+			if a.askContext(ctx, request).Allow && ctx.Err() == nil {
 				ok = true
 				decision = "approved: OpenCU resumed by person"
 			}
 		} else {
-			ok, decision = a.gate(request, checks...)
+			ok, decision = a.gateContext(ctx, request, checks...)
 		}
 		return ok && ctx.Err() == nil && checksPass(checks)
 	}
 	res := a.desktop.DoOpenCU(ctx, fp, m.RequestID, *m.Desktop, approve, start)
+	// Local cleanup is complete. A stalled peer must not hold the writer.
+	release()
 	code := 0
 	var toolResult struct {
 		IsError bool `json:"isError"`
@@ -62,6 +70,15 @@ func (a *Agent) PrepareDesktopUpdate() func() {
 	return func() { resume(); a.installMu.Unlock() }
 }
 
-// CloseDesktop is bounded cleanup for the production exit/re-exec path, which
-// must not wait for an unrelated terminal prompt blocked in Scanln.
-func (a *Agent) CloseDesktop() { a.desktop.Close() }
+// CloseDesktop is bounded cleanup for the production exit/re-exec path, independent
+// of any unanswered local approval.
+func (a *Agent) CloseDesktop() {
+	if stop := a.extensions.desktop.stop; stop != nil {
+		// View-only and still-pending grants do not have a writer lease.
+		stop()
+	}
+	if control := a.extensions.desktop.control; control != nil {
+		control.Revoke(pluginhost.Stopped)
+	}
+	a.desktop.Close()
+}

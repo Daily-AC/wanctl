@@ -1,6 +1,7 @@
 package clientd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"wanctl/internal/apppaths"
 	"wanctl/internal/client"
 	"wanctl/internal/localuser"
+	"wanctl/internal/pluginhost"
 	"wanctl/internal/protocol"
 	"wanctl/internal/transport"
 )
@@ -19,6 +21,7 @@ import (
 type handler func(context.Context, *client.SessionPool, Start, <-chan []byte, func(Event) error) (json.RawMessage, error)
 
 type server struct {
+	endpoint  endpoint
 	pools     Pools
 	snapshot  func() (PoolKey, error)
 	refreshMu sync.Mutex
@@ -51,7 +54,7 @@ func Serve(ctx context.Context, idle time.Duration) error {
 	if err := apppaths.SetActiveProfile(ep.profile); err != nil {
 		return err
 	}
-	s := &server{snapshot: ep.snapshot, handle: dispatch}
+	s := &server{endpoint: ep, snapshot: ep.snapshot, handle: ep.dispatch}
 	return s.serve(ctx, ep, idle)
 }
 
@@ -172,6 +175,18 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		return
 	}
 	defer l.release()
+	handle := s.handle
+	if req.Op == "remote-desktop" {
+		handle, err = s.endpoint.prepareDesktop(l.ctx, key, req)
+		if err != nil {
+			if errors.Is(err, ErrStale) {
+				reject(ErrStale.Error())
+			} else {
+				reject("denied")
+			}
+			return
+		}
+	}
 	deadline, _ := ctx.Deadline()
 	// Keep the handshake deadline through accepted, then switch to the
 	// caller's deadline (possibly none). Lease cancellation still wakes I/O.
@@ -180,14 +195,21 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		stopWrite()
 		return
 	}
-	in := make(chan []byte, 1)
+	// A pending desktop approval can last longer than the viewer. Read
+	// through its bounded set of complete signals so cancel/EOF is never
+	// stuck behind an offer or trickle while mux.Open awaits local consent.
+	depth := 1
+	if req.Op == "remote-desktop" {
+		depth = maxDesktopCandidates + 3 // offer, candidates, end, stop
+	}
+	in := make(chan []byte, depth)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer cancel()
-		readInput(l.ctx, c, req.ID, in)
+		readInput(l.ctx, c, req, in)
 	}()
-	result, err := s.handle(l.ctx, l.pool, req, in, func(e Event) error {
+	result, err := handle(l.ctx, l.pool, req, in, func(e Event) error {
 		if err := l.ctx.Err(); err != nil {
 			return err
 		}
@@ -205,9 +227,13 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 		return protocol.WriteBoundedFrame(c, t, e.Data)
 	})
 	if stopWrite() && l.ctx.Err() == nil {
-		if errors.Is(err, client.ErrOutcomeUnknown) {
+		if errors.Is(err, client.ErrOutcomeUnknown) || errors.Is(err, ErrOutcomeUnknown) {
 			reject(ErrOutcomeUnknown.Error())
-		} else if detail := deviceError(err); detail != "" {
+		} else if errors.Is(err, ErrStale) {
+			reject(ErrStale.Error())
+		} else if errors.Is(err, pluginhost.ErrDenied) {
+			reject("denied")
+		} else if detail := deviceError(err); detail != "" && req.Op != "remote-desktop" {
 			_ = writeJSON(c, control{Kind: "error", ID: req.ID, Code: "device_error", Detail: detail})
 		} else if err != nil || !json.Valid(result) {
 			reject("call_failed")
@@ -220,7 +246,10 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 	<-done
 }
 
-func readInput(ctx context.Context, c connection, id string, in chan []byte) {
+func readInput(ctx context.Context, c connection, req Start, in chan []byte) {
+	desktop := req.Op == "remote-desktop"
+	signals := signalFrames{id: req.ID, toDevice: true}
+	left := 512 << 10
 	for {
 		t, data, err := protocol.ReadBoundedFrame(c)
 		if err != nil {
@@ -231,6 +260,20 @@ func readInput(ctx context.Context, c connection, id string, in chan []byte) {
 			if in == nil {
 				return
 			}
+			if desktop {
+				left -= len(data)
+				if left < 0 || signals.feed(data, func(frame []byte) error {
+					select {
+					case in <- bytes.Clone(frame):
+						return nil
+					default:
+						return ErrProtocol
+					}
+				}) != nil {
+					return
+				}
+				continue
+			}
 			select {
 			case in <- data:
 			case <-ctx.Done():
@@ -238,13 +281,13 @@ func readInput(ctx context.Context, c connection, id string, in chan []byte) {
 			}
 		case protocol.FrameJSON:
 			var msg control
-			if protocol.DecodeStrict(data, &msg) != nil || msg.ID != id || msg.Code != "" || msg.Detail != "" || len(msg.Result) != 0 {
+			if protocol.DecodeStrict(data, &msg) != nil || msg.ID != req.ID || msg.Code != "" || msg.Detail != "" || len(msg.Result) != 0 {
 				return
 			}
 			if msg.Kind == "cancel" {
 				return
 			}
-			if msg.Kind != "fin" || in == nil {
+			if msg.Kind != "fin" || in == nil || desktop && (!signals.stopped || signals.pending.Len() != 0) {
 				return
 			}
 			close(in)
@@ -267,10 +310,10 @@ func deviceError(err error) string {
 	return ""
 }
 
-func dispatch(ctx context.Context, pool *client.SessionPool, s Start, _ <-chan []byte, emit func(Event) error) (json.RawMessage, error) {
+func (ep endpoint) dispatch(ctx context.Context, pool *client.SessionPool, s Start, _ <-chan []byte, emit func(Event) error) (json.RawMessage, error) {
 	switch s.Op {
 	case "ping":
-		return json.RawMessage(`{"ok":true}`), nil
+		return ep.ping(ctx, pool, s)
 	case "status", "exec":
 		c, err := client.New()
 		if err != nil {

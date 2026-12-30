@@ -6,6 +6,7 @@
 package console
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -77,6 +78,7 @@ type ADBLink struct {
 }
 
 type pending struct {
+	ctx     context.Context
 	view    Pending
 	decided chan policy.Decision
 }
@@ -350,6 +352,12 @@ func (s *Service) pruneExpiredPairsLocked() {
 // prompt), we deny immediately rather than blocking until timeout. Operators
 // pre-load allow-rules so that legitimate operations are never enqueued at all.
 func (s *Service) Ask(req policy.Request) policy.Decision {
+	return s.AskContext(context.Background(), req)
+}
+
+// AskContext withdraws the console entry before returning on cancellation.
+// A decision racing a handoff cannot approve or remember the old request.
+func (s *Service) AskContext(ctx context.Context, req policy.Request) policy.Decision {
 	s.mu.Lock()
 	hasFrontend := len(s.subs) > 0
 	wait := s.timeout
@@ -358,7 +366,7 @@ func (s *Service) Ask(req policy.Request) policy.Decision {
 	if after == nil {
 		after = time.After
 	}
-	if !hasFrontend {
+	if !hasFrontend || ctx.Err() != nil {
 		// No console front-end is listening (headless: no portal session, no TTY
 		// prompt). Deny by default rather than blocking until timeout; operators
 		// pre-load rules to allow specific operations.
@@ -366,6 +374,7 @@ func (s *Service) Ask(req policy.Request) policy.Decision {
 	}
 	id := newID()
 	p := &pending{
+		ctx: ctx,
 		view: Pending{
 			// CommandLabel, not the raw command: a `-script` run arrives as a
 			// 24 KB base64 blob, and a front-end that draws it asks a human to
@@ -391,7 +400,12 @@ func (s *Service) Ask(req policy.Request) policy.Decision {
 		s.notify()
 	}()
 	select {
+	case <-ctx.Done():
+		return policy.Decision{}
 	case d := <-p.decided:
+		if ctx.Err() != nil {
+			return policy.Decision{}
+		}
 		return d
 	case <-after(wait):
 		return policy.Decision{Allow: false}
@@ -430,9 +444,9 @@ func (s *Service) State() State {
 // single source of truth for remembering rules, so we never Add here.
 func (s *Service) Decide(id, verdict string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := s.pend[id]
-	s.mu.Unlock()
-	if p == nil {
+	if p == nil || p.ctx.Err() != nil {
 		return false
 	}
 	d := policy.ParseVerdict(verdict, policy.Kind(p.view.Kind))

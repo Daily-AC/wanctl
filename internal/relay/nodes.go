@@ -48,6 +48,7 @@ type satellitePresence struct {
 	transport   string
 	delegation  bool
 	scopedExec  bool
+	desktop     string
 	updatedAt   time.Time
 	expiresAt   time.Time
 }
@@ -422,6 +423,7 @@ func (r *Relay) adminNodesPresence(w http.ResponseWriter, req *http.Request) {
 		transport:   ev.Transport,
 		delegation:  ev.Delegation,
 		scopedExec:  ev.ScopedExec,
+		desktop:     desktopPlatform(ev.DesktopSynthetic),
 		updatedAt:   now,
 		expiresAt:   now.Add(satellitePresenceTTL),
 	}
@@ -580,7 +582,7 @@ func (r *Relay) adminNodesPeers(w http.ResponseWriter, req *http.Request) {
 	}
 	devices, aliases := r.livePeers(ns)
 	shared := r.sharedPeers(ns)
-	writeJSON(w, peersBody(ns, devices, aliases, shared))
+	writeJSON(w, r.withDesktopHints(delegation.Access{Namespace: ns}, peersBody(ns, devices, aliases, shared), nil))
 }
 
 func (r *Relay) adminNodesTokenDisabled(w http.ResponseWriter, req *http.Request) {
@@ -1059,16 +1061,17 @@ func (r *Relay) syncAllPresenceToUpstream() {
 			inst = nodeInst
 		}
 		events = append(events, protocol.NodePresenceEvent{
-			NodeID:      id,
-			Inst:        inst,
-			Namespace:   a.ns,
-			DeviceID:    a.device,
-			DisplayName: a.name,
-			Online:      true,
-			Heartbeat:   true,
-			Transport:   "ws",
-			Delegation:  a.delegation,
-			ScopedExec:  a.scopedExec,
+			NodeID:           id,
+			Inst:             inst,
+			Namespace:        a.ns,
+			DeviceID:         a.device,
+			DisplayName:      a.name,
+			Online:           true,
+			Heartbeat:        true,
+			Transport:        "ws",
+			Delegation:       a.delegation,
+			ScopedExec:       a.scopedExec,
+			DesktopSynthetic: a.desktop,
 		})
 	}
 	r.mu.Unlock()
@@ -1081,16 +1084,17 @@ func (r *Relay) syncAllPresenceToUpstream() {
 				inst = nodeInst
 			}
 			events = append(events, protocol.NodePresenceEvent{
-				NodeID:      id,
-				Inst:        inst,
-				Namespace:   a.ns,
-				DeviceID:    a.device,
-				DisplayName: a.name,
-				Online:      true,
-				Heartbeat:   true,
-				Transport:   "http",
-				Delegation:  a.delegation,
-				ScopedExec:  a.scopedExec,
+				NodeID:           id,
+				Inst:             inst,
+				Namespace:        a.ns,
+				DeviceID:         a.device,
+				DisplayName:      a.name,
+				Online:           true,
+				Heartbeat:        true,
+				Transport:        "http",
+				Delegation:       a.delegation,
+				ScopedExec:       a.scopedExec,
+				DesktopSynthetic: a.desktop,
 			})
 		}
 	}
@@ -1238,6 +1242,7 @@ func (r *Relay) accessPeersWithUpstream(a delegation.Access) map[string]any {
 				Devices   []string          `json:"devices"`
 				Aliases   map[string]string `json:"aliases"`
 				Shared    []SharedPeer      `json:"shared"`
+				Desktop   map[string]string `json:"desktop_synthetic"`
 			}
 			if json.Unmarshal(raw, &body) == nil && body.Namespace != "" {
 				devices := body.Devices
@@ -1285,7 +1290,7 @@ func (r *Relay) accessPeersWithUpstream(a delegation.Access) map[string]any {
 					}
 					shared = filteredShared
 				}
-				return peersBody(body.Namespace, devices, aliases, shared)
+				return r.withDesktopHints(a, peersBody(body.Namespace, devices, aliases, shared), body.Desktop)
 			}
 		}
 	}

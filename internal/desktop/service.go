@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -26,9 +27,21 @@ type Service struct {
 	cuIdle   time.Duration // zero uses the production ten-minute timeout
 	busy     sync.Mutex
 	Store    Store
+
+	readMu     sync.Mutex
+	readCancel context.CancelFunc
+	readDone   chan struct{}
+	quiescing  bool
 }
 
 func (s *Service) Do(ctx context.Context, peer, label, action, requestID string, req *protocol.DesktopRequest, run Runner) (protocol.DesktopResult, []byte) {
+	return s.DoWithApproval(ctx, peer, label, action, requestID, req, nil, run)
+}
+
+// DoWithApproval registers a screenshot before it can park in the console.
+// Its reservation lasts through the final observation commit and unlock,
+// but never through writing the response to a potentially stalled peer.
+func (s *Service) DoWithApproval(ctx context.Context, peer, label, action, requestID string, req *protocol.DesktopRequest, approve func(context.Context) bool, run Runner) (protocol.DesktopResult, []byte) {
 	res := protocol.DesktopResult{RequestID: requestID, Status: "rejected", FailedIndex: -1}
 	fail := func(msg string) (protocol.DesktopResult, []byte) { res.Error = msg; return res, nil }
 	if err := ctx.Err(); err != nil {
@@ -39,6 +52,23 @@ func (s *Service) Do(ctx context.Context, peer, label, action, requestID string,
 	}
 	if action == "act" && (len(requestID) != 32 || !validID(requestID)) {
 		return fail("act needs a random 32-digit hexadecimal request_id")
+	}
+	if action == "screenshot" {
+		s.readMu.Lock()
+		if s.quiescing || s.readDone != nil {
+			s.readMu.Unlock()
+			return fail("desktop busy; another call is in progress")
+		}
+		ctx, s.readCancel = context.WithCancel(ctx)
+		s.readDone = make(chan struct{})
+		s.readMu.Unlock()
+		defer s.finishRead()
+	}
+	if approve != nil && !approve(ctx) {
+		return fail("command denied by device policy")
+	}
+	if ctx.Err() != nil {
+		return fail("desktop request cancelled before execution")
 	}
 	if !s.busy.TryLock() {
 		if action == "act" {
@@ -68,7 +98,18 @@ func (s *Service) Do(ctx context.Context, peer, label, action, requestID string,
 			}
 		}
 	}
-	res, data, err := run(ctx, job)
+	result, data, err := run(ctx, job)
+	if action == "screenshot" {
+		// Commit the snapshot under the same lock that begins quiescence.
+		// Even a helper that returns success after cancellation cannot put
+		// an old index back or send the stale image to the caller.
+		s.readMu.Lock()
+		defer s.readMu.Unlock()
+		if ctx.Err() != nil || s.quiescing {
+			return fail("desktop screenshot cancelled")
+		}
+	}
+	res = result
 	res.RequestID = requestID
 	if err != nil {
 		res.Status = "unknown"
@@ -123,4 +164,50 @@ func (s *Service) Busy() bool {
 	}
 	s.busy.Unlock()
 	return false
+}
+
+func (s *Service) finishRead() {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	s.readCancel()
+	close(s.readDone)
+	s.readDone, s.readCancel = nil, nil
+}
+
+// Quiesce closes admission before cancelling a capture. finishRead runs
+// after the native lock is released. An uncooperative helper still fails
+// closed at the arbiter's deadline.
+func (s *Service) Quiesce(ctx context.Context) error {
+	s.readMu.Lock()
+	if s.quiescing {
+		s.readMu.Unlock()
+		return errors.New("desktop cleanup already in progress")
+	}
+	s.quiescing = true
+	done := s.readDone
+	if done != nil {
+		s.readCancel()
+	}
+	s.readMu.Unlock()
+	defer func() {
+		s.readMu.Lock()
+		s.quiescing = false
+		s.readMu.Unlock()
+	}()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if !s.busy.TryLock() {
+		return errors.New("desktop busy during control transfer")
+	}
+	defer s.busy.Unlock()
+	s.Store.mu.Lock()
+	clear(s.Store.peers)
+	s.Store.mu.Unlock()
+	s.CloseIdleOpenCU()
+	return ctx.Err()
 }

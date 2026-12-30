@@ -16,14 +16,14 @@ import (
 )
 
 type extensionState struct {
-	host  pluginhost.Host
-	gate  pluginhost.Gate
-	slots chan struct{}
+	host    pluginhost.Host
+	gate    pluginhost.Gate
+	slots   chan struct{}
+	desktop desktopExtensions
 }
 
 func (a *Agent) initExtensions() {
-	// No paths, environment options, installation or plugin discovery. The
-	// host checks kernel identity before access and on each live operation.
+	// The built-in tunnel has no filesystem or installation path.
 	g := pluginhost.NewGate(pluginhost.Policy{
 		Host: func(ctx context.Context, _ pluginhost.Peer, r pluginhost.OpenRequest) bool {
 			_, err := a.extensions.host.List(ctx)
@@ -48,6 +48,7 @@ func (a *Agent) initExtensions() {
 		host: pluginhost.NewTunnelHost(g), gate: g,
 		slots: make(chan struct{}, pluginhost.MaxTunnelStreams),
 	}
+	a.initDesktopExtensions()
 }
 
 func (a *Agent) extensionTrusted(fp string) bool {
@@ -131,6 +132,18 @@ func (a *Agent) openExtension(ctx context.Context, p pluginhost.Peer, req plugin
 	defer func() {
 		a.logSessionEvent(sessionAudit{}, eventlog.Event{Type: "extension", PeerFP: p.Fingerprint(), Detail: req.Capability(), Decision: decision, Exit: &exit})
 	}()
+	if req.Plugin == "remote-desktop" {
+		if err := a.openDesktop(p, req, s); err != nil {
+			if errors.Is(err, pluginhost.ErrDenied) || errors.Is(err, pluginhost.ErrBusy) {
+				_ = s.Reset(pluginhost.Denied)
+			} else {
+				_ = s.Reset(pluginhost.Failed)
+			}
+			return
+		}
+		decision, exit = "approved once", 0
+		return
+	}
 	if _, err := a.extensions.host.List(ctx); err != nil || req.Capability() != pluginhost.NetworkConnect ||
 		!req.Forward.LocalTCP() || !a.extensionTrusted(p.Fingerprint()) {
 		_ = s.Reset(pluginhost.Denied)

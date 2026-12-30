@@ -21,12 +21,16 @@ func openRequest() OpenRequest {
 }
 
 func muxPair(t *testing.T) (*Mux, *Mux) {
+	return muxPairWithPeer(t, Peer{})
+}
+
+func muxPairWithPeer(t *testing.T, peer Peer) (*Mux, *Mux) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	a, b := net.Pipe()
 	ch := make(chan *Mux, 1)
-	go func() { m, _ := NewMux(ctx, b, false); ch <- m }()
+	go func() { m, _ := newMux(ctx, b, false, identity{}, nil, peer); ch <- m }()
 	first, err := NewMux(ctx, a, true)
 	if err != nil {
 		t.Fatal(err)

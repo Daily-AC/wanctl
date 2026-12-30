@@ -106,6 +106,11 @@ class Peer {
         }
       }
       const { value } = await this.packets.next()
+      if (value?.type === 1) {
+        const notice = JSON.parse(value.data)
+        if (notice.v === 1 && notice.sid === 1 && notice.op === "input_stopped") continue
+        throw Error()
+      }
       if (value?.type !== 5 || value.data.readUInt32BE() !== 1 || value.data.readBigUInt64BE(4) !== ++this.rx) throw Error()
       this.buffer = Buffer.concat([this.buffer, value.data.subarray(12)])
     }
@@ -126,7 +131,7 @@ class Peer {
 }
 
 async function invoke({ name, args }) {
-  if (name === "gallery") return { devices, pending_approvals: 2, active_tunnels: 1 }
+  if (name === "gallery") return { gallery_available: true, devices, pending_approvals: 2, active_tunnels: 1 }
   if (name === "desktop_open") {
     const d = devices.find(v => v.handle === args.handle)
     if (!d) throw "stale"

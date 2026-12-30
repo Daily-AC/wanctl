@@ -188,7 +188,7 @@ func (a *Agent) Close() {
 	}
 	a.closeWorkspaces()
 	a.closeAllLAN()
-	a.desktop.Close()
+	a.CloseDesktop()
 	a.wg.Wait()
 }
 
@@ -339,6 +339,28 @@ func (a *Agent) gateDataCapability(cap dataCapability, peerFP string, checks ...
 
 // gate authorizes a request via bypass, saved rules, late grants, or interactive approval.
 func (a *Agent) gate(req policy.Request, checks ...func() bool) (bool, string) {
+	return a.gateContext(a.shutdown(), req, checks...)
+}
+
+func (a *Agent) askContext(ctx context.Context, req policy.Request) policy.Decision {
+	appr := a.currentApprover()
+	if appr == nil || ctx.Err() != nil {
+		return policy.Decision{}
+	}
+	if prompt, ok := appr.(interface {
+		AskContext(context.Context, policy.Request) policy.Decision
+	}); ok {
+		return prompt.AskContext(ctx, req)
+	}
+	// The production console is cancellable. Keep synchronous policy-only
+	// approvers synchronous; never detach a blocked approval in a goroutine.
+	return appr.Ask(req)
+}
+
+func (a *Agent) gateContext(ctx context.Context, req policy.Request, checks ...func() bool) (bool, string) {
+	if ctx.Err() != nil {
+		return false, "cancelled"
+	}
 	if req.Kind == policy.KindNetworkConnect {
 		// Only the extension gate can check the owner and resolved endpoint.
 		return false, "denied"
@@ -357,7 +379,10 @@ func (a *Agent) gate(req policy.Request, checks ...func() bool) (bool, string) {
 		return ok, decision
 	}
 	a.grants.asked(req)
-	d := a.currentApprover().Ask(req)
+	d := a.askContext(ctx, req)
+	if ctx.Err() != nil {
+		return false, "cancelled"
+	}
 	if !checksPass(checks) {
 		return false, "delegation inactive"
 	}
@@ -428,6 +453,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	if _, err := a.selectRelayNode(ctx, false); err != nil {
 		return err
 	}
+	// On an approval phone stdin carries the app's decisions, and a prompt
+	// reading it would swallow them.
+	if a.phone == nil && term.IsTerminal(int(os.Stdin.Fd())) {
+		a.spawn(func() { a.runConsolePrompt(ctx) })
+	}
 	if a.opts.Transport == "http" {
 		a.spawn(func() {
 			a.watchNodeRouting(ctx, func() {
@@ -494,6 +524,9 @@ func (a *Agent) Run(ctx context.Context) error {
 func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) error {
 	enc := json.NewEncoder(nc)
 	reg := map[string]string{"op": "register", "device": a.DeviceID(), "device_id": a.DeviceID(), "name": a.opts.Name, "fingerprint": a.id.Fingerprint, "inst": a.inst, "delegation": "1", "scoped_exec": "1"}
+	if platform := a.extensions.desktop.platform(ctx); platform != "" {
+		reg["desktop_synthetic"] = platform
+	}
 	for k, v := range a.versionFields() {
 		reg[k] = v
 	}
@@ -520,11 +553,6 @@ func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) 
 		}
 	})
 	fmt.Printf("wanctl agent %q online via %s\n  fingerprint: %s\n", a.opts.Name, relayURL, a.id.Fingerprint)
-	// On an approval phone stdin carries the app's decisions, and a prompt
-	// reading it would swallow them.
-	if a.phone == nil && term.IsTerminal(int(os.Stdin.Fd())) {
-		a.spawn(func() { a.runConsolePrompt(ctx) })
-	}
 
 	dec := json.NewDecoder(bufio.NewReader(nc))
 	for {
@@ -1228,6 +1256,9 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 	fmt.Printf("wanctl agent %q online via %s (http transport)\n  fingerprint: %s\n", a.opts.Name, base, a.id.Fingerprint)
 	hc := &http.Client{Transport: relayhttp.Shared(), Timeout: 35 * time.Second}
 	q := url.Values{"device": {a.DeviceID()}, "device_id": {a.DeviceID()}, "name": {a.opts.Name}, "fp": {a.id.Fingerprint}, "inst": {a.inst}, "delegation": {"1"}, "scoped_exec": {"1"}}
+	if platform := a.extensions.desktop.platform(ctx); platform != "" {
+		q.Set("desktop_synthetic", platform)
+	}
 	backoff := a.httpPollBackoff
 	if backoff <= 0 {
 		backoff = 2 * time.Second
@@ -1601,37 +1632,6 @@ func (a *Agent) serveConsole(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// runConsolePrompt is a local CLI front-end for approval requests. It runs in a
-// goroutine when the agent is launched in an interactive terminal. Decisions feed
-// into the same queue as remote portal decisions; first answer wins.
-func (a *Agent) runConsolePrompt(ctx context.Context) {
-	ch, unsub := a.console.Subscribe()
-	defer unsub()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case _, ok := <-ch:
-			if !ok {
-				return
-			}
-		}
-		snap := a.console.State()
-		for _, p := range snap.Pending {
-			fmt.Print(approvalPrompt(p))
-			var line string
-			fmt.Scanln(&line)
-			// console.Decide speaks the y/a/g/n vocabulary directly; anything
-			// else (incl. empty) maps to deny.
-			verdict := strings.TrimSpace(strings.ToLower(line))
-			if verdict == "" {
-				verdict = "n"
-			}
-			a.console.Decide(p.ID, verdict)
-		}
-	}
-}
-
 // approvalPrompt is what the device's own terminal shows for a pending request.
 // The command is the controller's text, and a terminal would act on control
 // characters in it — enough to show one command while the owner approves
@@ -1661,7 +1661,7 @@ func peerText(s string) string {
 
 // Busy reports whether restarting would interrupt active work (not idle shells/consoles).
 func (a *Agent) Busy() bool {
-	if a.desktop.Busy() || a.workspacesBusy() {
+	if a.desktop.Busy() || a.extensions.desktop.active.Load() > 0 || a.workspacesBusy() {
 		return true
 	}
 	a.sessMu.Lock()
