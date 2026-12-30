@@ -92,3 +92,33 @@ func TestWindowAssignedChunkPreventsSettlement(t *testing.T) {
 		t.Fatal("queue did not settle after acknowledgement")
 	}
 }
+
+func TestWindowPrefetchWaitsForFinalAck(t *testing.T) {
+	r, s, sid := tunnelSession(t)
+	s.toAgent.push([]byte("x"))
+	req := httptest.NewRequest(http.MethodPost, "/h/close?session="+sid+"&role=client", nil)
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	rec := httptest.NewRecorder()
+	r.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close = %d, want 200", rec.Code)
+	}
+
+	// Both polls were issued with ack=0. The second can reach the end of
+	// the queue before the reader has even received the first response.
+	if first := windowPoll(t, r, sid, 0, 1); first.Code != http.StatusOK || first.Body.String() != "x" {
+		t.Fatalf("first poll = %d %q", first.Code, first.Body)
+	}
+	if got := windowPoll(t, r, sid, 0, 2).Code; got != http.StatusNoContent {
+		t.Fatalf("prefetch past the last unacknowledged chunk = %d, want 204", got)
+	}
+	if retry := windowPoll(t, r, sid, 0, 1); retry.Code != http.StatusOK || retry.Body.String() != "x" {
+		t.Fatalf("replay = %d %q", retry.Code, retry.Body)
+	}
+	if got := downPoll(t, r, sid, "agent", 1).Code; got != http.StatusGone {
+		t.Fatalf("final ack = %d, want 410", got)
+	}
+	if r.session(sid) != nil || r.resident.resident() != 0 {
+		t.Fatal("final ack left a closed session or its bytes behind")
+	}
+}
