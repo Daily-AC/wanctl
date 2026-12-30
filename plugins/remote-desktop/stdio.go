@@ -27,6 +27,10 @@ const (
 // The host starts a fresh verified process for each grant. Accept exactly
 // its first odd stream, with no extension listener, multiplexed RPC or HTTP.
 type hello struct {
+	Display    string `json:"display,omitempty"`
+	Capture    string `json:"display_capture,omitempty"`
+	Monitor    string `json:"physical_monitor,omitempty"`
+	Error      string `json:"error,omitempty"`
 	Op         string `json:"op"`
 	SID        uint32 `json:"sid"`
 	Versions   []int  `json:"versions,omitempty"`
@@ -70,6 +74,20 @@ func (e envelope) validAbort() bool {
 		}
 	}
 	return false
+}
+
+type stopNotice struct {
+	V      int    `json:"v"`
+	SID    uint32 `json:"sid"`
+	Op     string `json:"op"`
+	Reason Cause  `json:"reason,omitempty"`
+}
+
+func (w *wire) notifyStop(ctx context.Context, cause Cause) error {
+	if cause != PhysicalInput {
+		cause = ""
+	}
+	return w.write(ctx, jsonPacket(stopNotice{1, 1, "input_stopped", cause}))
 }
 
 type frame struct {
@@ -213,8 +231,20 @@ func serve(parent context.Context, p stdio) error {
 		h.ID != pluginID || h.Version != pluginVersion || h.API != 1 || len(h.Versions) != 1 || h.Versions[0] != 1 {
 		return errProtocol
 	}
-	if err := w.write(ctx, jsonPacket(hello{Op: "ext_ok", ID: pluginID, Version: pluginVersion, API: 1, ExtVersion: 1})); err != nil {
+	if h.Capture != "" || h.Monitor != "" || h.Error != "" {
+		return errProtocol
+	}
+	reply := hello{Op: "ext_ok", ID: pluginID, Version: pluginVersion, API: 1, ExtVersion: 1}
+	d, prepareErr := platformBackend().prepare(h.Display, &reply)
+	if prepareErr != nil {
+		reply.Error = capabilityCode(prepareErr)
+	}
+	defer d.close()
+	if err := w.write(ctx, jsonPacket(reply)); err != nil {
 		return err
+	}
+	if prepareErr != nil || h.Display == "probe" {
+		return prepareErr
 	}
 	var req openRequest
 	if err := w.receive(ctx, &req); err != nil {
@@ -226,7 +256,13 @@ func serve(parent context.Context, p stdio) error {
 	}
 	sessionCtx, end := context.WithTimeout(lifetime, time.Duration(req.DeadlineMS)*time.Millisecond)
 	defer end()
-	s, err := openSession(sessionCtx, req)
+	var s *session
+	var err error
+	if d != nil {
+		s, err = d.session(sessionCtx, req)
+	} else {
+		s, err = openSession(sessionCtx, req)
+	}
 	if err != nil {
 		_ = w.write(sessionCtx, jsonPacket(envelope{V: 1, SID: 1, Op: "reset", Code: "denied"}))
 		return err
@@ -239,8 +275,7 @@ func serve(parent context.Context, p stdio) error {
 }
 
 func openSession(ctx context.Context, r openRequest) (*session, error) {
-	// No implicit synthetic fallback. Native capture remains disabled until
-	// an authenticated user helper can also supply local stop monitoring.
+	// Without local display negotiation only synthetic grants are valid.
 	sink := &syntheticInput{}
 	a := newControl(sink.quiesce)
 	s := &session{id: r.RequestID, control: a, api: loopbackAPI()}
@@ -255,13 +290,17 @@ func openSession(ctx context.Context, r openRequest) (*session, error) {
 	if r.Method != "control" {
 		return nil, errDenied
 	}
+	return approveControl(ctx, r, s, "synthetic/")
+}
+func approveControl(ctx context.Context, r openRequest, s *session, prefix string) (*session, error) {
+	a := s.control
 	// pluginhost launches one process per grant. Only the trusted helper
 	// knows the monotonic device-wide epoch across these processes. Bind
 	// that value to its approved resource, never to an SDP or input field.
-	modeName, epochText, ok := strings.Cut(strings.TrimPrefix(r.Resource, "synthetic/"), "/")
+	modeName, epochText, ok := strings.Cut(strings.TrimPrefix(r.Resource, prefix), "/")
 	mode := Mode(modeName)
 	epoch, parseErr := strconv.ParseUint(epochText, 10, 53)
-	if !strings.HasPrefix(r.Resource, "synthetic/") || !ok || parseErr != nil || epoch == 0 ||
+	if !strings.HasPrefix(r.Resource, prefix) || !ok || parseErr != nil || epoch == 0 ||
 		epochText != strconv.FormatUint(epoch, 10) || mode != AI && mode != Human {
 		return nil, errDenied
 	}
@@ -348,10 +387,11 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 	ctx, cancel := context.WithCancel(parent)
 	in := make(chan Signal, 8)
 	out := make(chan Signal, maxCandidates+2)
-	var stopped chan struct{}
+	var stopped chan Cause
 	if s.approved != nil {
-		stopped = make(chan struct{}, 1)
-		s.inputStopped = sync.OnceFunc(func() { stopped <- struct{}{} })
+		stopped = make(chan Cause, 1)
+		var once sync.Once
+		s.inputStopped = func(reason Cause) { once.Do(func() { stopped <- reason }) }
 	}
 	done := make(chan struct{})
 	var sessionErr error
@@ -361,6 +401,14 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 		cancel()
 	}()
 	defer func() { cancel(); <-done }()
+	flushStop := func() error {
+		select {
+		case cause := <-stopped:
+			return w.notifyStop(parent, cause)
+		default:
+			return nil
+		}
+	}
 	var rx receiver
 	var seq uint64
 	var pending []byte
@@ -382,13 +430,16 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 			continue
 		}
 		select {
-		case <-stopped:
+		case cause := <-stopped:
 			// Notify only the local host. No input data, epoch or new
 			// permission is carried by this irrevocable downgrade.
-			if err := w.write(parent, jsonPacket(envelope{V: 1, SID: 1, Op: "input_stopped"})); err != nil {
+			if err := w.notifyStop(parent, cause); err != nil {
 				return err
 			}
 		case <-done:
+			if err := flushStop(); err != nil {
+				return err
+			}
 			if sessionErr == nil {
 				if rx.pending.Len() != 0 {
 					return io.ErrUnexpectedEOF
@@ -451,6 +502,9 @@ func (w *wire) stream(parent context.Context, s *session, credit uint32) error {
 				}
 				cancel()
 				<-done
+				if err := flushStop(); err != nil {
+					return err
+				}
 				return w.finish(parent, true)
 			case "reset", "cancel":
 				if !e.validAbort() {

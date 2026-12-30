@@ -6,11 +6,11 @@ import (
 	"errors"
 	"io"
 	"net"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"wanctl/plugins/remote-desktop/input"
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
@@ -80,7 +80,8 @@ type session struct {
 	source       capture.Source
 	apply        Apply
 	api          *webrtc.API
-	inputStopped func() // local stdio only, never part of signaling
+	monitor      *input.Monitor
+	inputStopped func(Cause) // local stdio only, never part of signaling
 }
 
 // An input-only offer or an inactive video section cannot provide the
@@ -138,15 +139,13 @@ type reply struct {
 	Status
 }
 
-var keyCode = regexp.MustCompile(`^(Key[A-Z]|Digit[0-9]|Arrow(Up|Down|Left|Right)|Enter|Backspace|Space|Tab|Delete|Home|End|PageUp|PageDown|ShiftLeft|ShiftRight)$`)
-
 func (e Input) valid() bool {
 	if e.Epoch == 0 || e.Seq == 0 {
 		return false
 	}
 	switch e.Type {
 	case "keydown", "keyup":
-		return e.Button == nil && e.X == nil && e.Y == nil && keyCode.MatchString(e.Code)
+		return e.Button == nil && e.X == nil && e.Y == nil && input.Allowed(e.Code)
 	case "pointermove", "pointerdown", "pointerup":
 		return e.Code == "" && e.X != nil && e.Y != nil && e.Button != nil &&
 			*e.X >= 0 && *e.X <= 1 && *e.Y >= 0 && *e.Y <= 1 && *e.Button >= 0 && *e.Button <= 2
@@ -161,22 +160,33 @@ func reliable(dc *webrtc.DataChannel) bool {
 
 // One peer never impersonates OpenCU. Its only possible writer is the
 // particular human lease issued for this open, even when an AI lease exists.
+func (s *session) stopInput(reason Cause) {
+	s.control.Revoke(reason)
+	if s.inputStopped != nil {
+		s.inputStopped(reason)
+	}
+}
+
 func (s *session) input(l *Lease, msg webrtc.DataChannelMessage) reply {
 	var e Input
 	if !msg.IsString || len(msg.Data) > 1024 || strict(msg.Data, &e) != nil {
 		return reply{Type: "rejected", Status: s.control.status()}
 	}
 	if e.Type == "stop" || e.Type == "keydown" && e.Code == "Escape" {
-		s.control.Revoke(Escape)
-		if s.inputStopped != nil {
-			s.inputStopped()
-		}
+		s.stopInput(Escape)
 		return reply{Type: "state", Status: s.control.status()}
 	}
 	kind := "rejected"
-	if e.valid() && l != nil && l.binding == s.id && l.Mode == Human && s.apply != nil &&
-		s.control.Dispatch(l, e, s.apply) == nil {
-		kind = "ack"
+	if e.valid() && l != nil && l.binding == s.id && l.Mode == Human && s.apply != nil {
+		if err := s.control.Dispatch(l, e, s.apply); err == nil {
+			kind = "ack"
+		} else if errors.Is(err, input.ErrDenied) {
+			if !s.monitor.Active() {
+				s.stopInput(PhysicalInput)
+			} else {
+				s.stopInput(Stopped)
+			}
+		}
 	}
 	return reply{Type: kind, Seq: e.Seq, Status: s.control.status()}
 }
@@ -193,6 +203,15 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	var workers sync.WaitGroup
 	defer func() { cancel(); pc.Close(); workers.Wait() }()
 	defer s.control.Revoke(Disconnected)
+	if s.monitor != nil {
+		workers.Go(func() {
+			select {
+			case <-s.monitor.Stopped():
+				s.stopInput(PhysicalInput)
+			case <-ctx.Done():
+			}
+		})
+	}
 
 	source, h264 := s.source.(capture.H264Source)
 	codec := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}
