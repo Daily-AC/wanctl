@@ -256,3 +256,18 @@ func TestEmptyGalleryIsPresentWithoutCounters(t *testing.T) {
 		t.Fatal("unavailable discovery must omit the gallery")
 	}
 }
+
+func TestDisplayIntentDoesNotChangeLegacyResource(t *testing.T) {
+	for _, mode := range []string{"view", "human", "ai"} {
+		s := desktopStart()
+		s.Args, _ = json.Marshal(desktopArgs{"display_" + mode})
+		r, err := s.desktopRequest()
+		if err != nil || !r.IsDisplay() {
+			t.Fatal(mode, err)
+		}
+		r.Deadline = time.Now().Add(time.Second)
+		if got, ok := r.DesktopIntent(); !ok || got != mode {
+			t.Fatal("intent lost")
+		}
+	}
+}

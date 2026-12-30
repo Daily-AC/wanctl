@@ -35,9 +35,14 @@ var (
 type identity struct {
 	id, version string
 	api         int
+	display     string
 }
 
 type greeting struct {
+	Display    string `json:"display,omitempty"`
+	Capture    string `json:"display_capture,omitempty"`
+	Monitor    string `json:"physical_monitor,omitempty"`
+	Error      string `json:"error,omitempty"`
 	SID        uint32 `json:"sid"`
 	Op         string `json:"op"`
 	Versions   []int  `json:"versions,omitempty"`
@@ -51,6 +56,7 @@ func exchange(rw io.ReadWriteCloser, initiator bool, id identity, first []byte) 
 	send := func(hello bool) error {
 		g := greeting{ID: id.id, Version: id.version, HostAPI: id.api}
 		if hello {
+			g.Display = id.display
 			g.Op = "ext_hello"
 			g.Versions = []int{extVersion}
 		} else {
@@ -95,6 +101,17 @@ func exchange(rw io.ReadWriteCloser, initiator bool, id identity, first []byte) 
 		}
 		return ErrUnsupported
 	}
+	if g.Display != "" || g.Error != "" {
+		return ErrDenied
+	}
+	if id.display != "" {
+		if !initiator || id.id != "remote-desktop" || g.Capture != "h264" ||
+			id.display == "control" && g.Monitor != "active" || id.display != "control" && g.Monitor != "" {
+			return ErrDenied
+		}
+	} else if g.Capture != "" || g.Monitor != "" {
+		return ErrUnsupported
+	}
 	if initiator {
 		if g.Op != "ext_ok" || g.ExtVersion != extVersion || len(g.Versions) != 0 {
 			return ErrUnsupported
@@ -108,6 +125,7 @@ func exchange(rw io.ReadWriteCloser, initiator bool, id identity, first []byte) 
 }
 
 type envelope struct {
+	Reason     Cause  `json:"reason,omitempty"`
 	V          int    `json:"v"`
 	SID        uint32 `json:"sid"`
 	Op         string `json:"op"`
@@ -414,7 +432,7 @@ func (m *Mux) receiveLocked(e envelope) error {
 		}
 	}
 	if e.Op == "open" {
-		if m.hostSide || m.remote > ^uint32(0)-2 || e.SID != m.remote || e.Code != "" || e.DeadlineMS == 0 || time.Duration(e.DeadlineMS)*time.Millisecond > maxGrant ||
+		if e.Reason != "" || m.hostSide || m.remote > ^uint32(0)-2 || e.SID != m.remote || e.Code != "" || e.DeadlineMS == 0 || time.Duration(e.DeadlineMS)*time.Millisecond > maxGrant ||
 			e.Credit == 0 || e.Credit > windowSize || len(m.streams) >= maxStreams || len(m.incoming) >= maxStreams ||
 			!validOpen(e.RequestID, e.Plugin, e.Method, e.Resource) {
 			return ErrProtocol
@@ -438,16 +456,26 @@ func (m *Mux) receiveLocked(e envelope) error {
 	if s == nil {
 		return ErrProtocol
 	}
+	// Only a local, negotiated writer can report a release result. Keep
+	// that result even when cancel/reset already ended the local stream.
+	var writer *process
+	if b := s.request.desktop; m.hostSide && b != nil && b.done != nil && b.child != nil && b.child.mux == m {
+		writer = b.child
+	}
 	switch e.Op {
 	case "accepted":
 		shape.Credit = e.Credit
 		if e != shape || s.ready || s.sendCredit != 0 || e.Credit == 0 || e.Credit > windowSize {
 			return ErrProtocol
 		}
+		if writer != nil {
+			writer.inputStarted = true
+		}
 		s.ready = true
 		s.sendCredit = e.Credit
 	case "input_stopped":
-		if !m.hostSide || e != shape || !s.ready || s.remoteFin || !s.request.desktop.inputStopped() {
+		shape.Reason = e.Reason
+		if !m.hostSide || e != shape || !s.ready || s.remoteFin || !s.request.desktop.stopInput(e.Reason) {
 			return ErrProtocol
 		}
 	case "window":
@@ -473,12 +501,17 @@ func (m *Mux) receiveLocked(e envelope) error {
 				return ErrProtocol
 			}
 			shape.Code = e.Code
-			if e.Code == Denied {
+			if e.Code == PhysicalCooldown {
+				terminal = errors.Join(ErrReset, ErrCooldown)
+			} else if e.Code == Denied {
 				terminal = errors.Join(ErrReset, ErrDenied)
 			}
 		}
 		if e != shape {
 			return ErrProtocol
+		}
+		if writer != nil && s.ready && e.Op == "reset" && e.Code == Failed {
+			writer.releaseFailed = true
 		}
 		// A terminal packet is acknowledged once. Retaining the SID until
 		// then permits only already-in-flight data, within the original grant.
@@ -502,7 +535,7 @@ func validOpen(id, plugin, method, resource string) bool {
 }
 
 func validCode(code Code) bool {
-	return code == Denied || code == Cancelled || code == Revoked || code == Failed
+	return code == PhysicalCooldown || code == Denied || code == Cancelled || code == Revoked || code == Failed
 }
 
 // Open binds a request to a fresh, monotonically increasing SID of our

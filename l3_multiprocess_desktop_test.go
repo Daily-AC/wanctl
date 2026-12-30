@@ -42,7 +42,14 @@ import (
 // command bridge, a signed child and a Pion receiver are separate processes.
 // This process owns the real relay and counts route opens without reading
 // signaling. Only temporary login roots and loopback addresses are used.
-func TestL3DesktopLoopback(t *testing.T) {
+func TestL3DesktopLoopback(t *testing.T) { desktopLoopback(t, false) }
+func TestL3DesktopDisplay(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires VideoToolbox")
+	}
+	desktopLoopback(t, true)
+}
+func desktopLoopback(t *testing.T, display bool) {
 	if !localuser.Ordinary() {
 		t.Fatal("requires an ordinary login")
 	}
@@ -65,13 +72,37 @@ func TestL3DesktopLoopback(t *testing.T) {
 		c.Stderr = os.Stderr
 		checkDesktop(t, c.Run())
 	}
-	build(".", "build", "-trimpath", "-ldflags", "-s -w -X main.buildVersion=v1.0.0 -X wanctl/internal/release.TrustedPublicKeys="+trust, "-o", bin, ".")
-	build("plugins/remote-desktop", "build", "-trimpath", "-ldflags", "-s -w", "-o", child, ".")
+	agentBuild := []string{"build", "-trimpath", "-ldflags", "-s -w -X main.buildVersion=v1.0.0 -X wanctl/internal/release.TrustedPublicKeys=" + trust, "-o", bin}
+	if display {
+		// Only the OS OpenCU launcher is replaced. The production writer
+		// fence must cancel and drain its pending call before human takeover.
+		path := filepath.Join(dir, "overlay.json")
+		overlay, err := json.Marshal(map[string]any{"Replace": map[string]string{"internal/agent/android_opencu.go": "internal/agent/testdata/offscreen_opencu.go"}})
+		checkDesktop(t, err)
+		checkDesktop(t, os.WriteFile(path, overlay, 0600))
+		agentBuild = append(agentBuild, "-overlay", path)
+	}
+	build(".", append(agentBuild, ".")...)
+	fixtures := map[string]string{"synthetic": child}
+	if display {
+		fixtures = map[string]string{"offscreen": child, "unarmed": child + "-unarmed"}
+		for name, image := range fixtures {
+			flags := "-s -w"
+			if name == "unarmed" {
+				flags += " -X main.failMonitor=1"
+			}
+			build("plugins/remote-desktop", "build", "-tags=desktop_offscreen", "-trimpath", "-ldflags", flags, "-o", image, ".")
+		}
+	} else {
+		build("plugins/remote-desktop", "build", "-trimpath", "-ldflags", "-s -w", "-o", child, ".")
+	}
 	build("plugins/remote-desktop", "test", "-c", "-tags=desktop_e2e", "-o", viewer, ".")
 	rust := desktopBridgeBinary(t)
 	for _, mode := range []string{"ws", "http"} {
 		t.Run(mode, func(t *testing.T) {
-			testDesktopPath(t, mode, bin, child, viewer, rust, trust, priv)
+			for fixture, image := range fixtures {
+				t.Run(fixture, func(t *testing.T) { testDesktopPath(t, mode, bin, image, viewer, rust, trust, priv, fixture) })
+			}
 		})
 	}
 }
@@ -156,18 +187,32 @@ for line in sys.stdin.buffer:
 }
 
 type desktopDecisions struct {
-	buffer   string
-	keyboard io.Writer
-	allowed  atomic.Int32
-	denyNext atomic.Bool
+	buffer             string
+	keyboard           io.Writer
+	allowed            atomic.Int32
+	denyNext           atomic.Bool
+	views, controls    atomic.Int32
+	entered, cancelled atomic.Bool
 }
 
-var desktopConsent = regexp.MustCompile(`Operation: (view synthetic video[^\n]*)\nType ([A-Z2-7]{6}) to approve once, or n to deny: `)
+var desktopConsent = regexp.MustCompile(`Operation: (\[SYNTHETIC\] view synthetic video[^\n]*|\[LIVE DISPLAY VIEW\] view the primary display|\[LIVE DISPLAY CONTROL - WILL MOVE MOUSE/KEYBOARD\] grant (?:human|ai) control)\nType ([A-Z2-7]{6}) to approve once, or n to deny: `)
 
 func (w *desktopDecisions) Write(p []byte) (int, error) {
 	w.buffer += string(p)
+	if strings.Contains(w.buffer, "E2E OpenCU entered") {
+		w.entered.Store(true)
+	}
+	if strings.Contains(w.buffer, "E2E OpenCU cancelled") {
+		w.cancelled.Store(true)
+	}
 	if match := desktopConsent.FindStringSubmatch(w.buffer); len(match) == 3 {
 		w.buffer = ""
+		if strings.HasPrefix(match[1], "[LIVE DISPLAY VIEW]") {
+			w.views.Add(1)
+		}
+		if strings.HasPrefix(match[1], "[LIVE DISPLAY CONTROL") {
+			w.controls.Add(1)
+		}
 		answer := match[2]
 		if w.denyNext.Swap(false) {
 			answer = "n"
@@ -220,7 +265,8 @@ func (s desktopAccounts) ACLGrant(caller, owner, device string) (relay.Grant, bo
 	return relay.Grant{Manage: true}, caller == "guest" && owner == "lab" && device == s.device.ID
 }
 
-func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string, priv ed25519.PrivateKey) {
+func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string, priv ed25519.PrivateKey, fixture string) {
+	display := fixture != "synthetic"
 	agentDir, controllerDir := t.TempDir(), t.TempDir()
 	t.Setenv("WANCTL_CONFIG_DIR", agentDir)
 	t.Setenv("WANCTL_PROFILE", "default")
@@ -267,6 +313,11 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 	decisions := &desktopDecisions{keyboard: keyboard}
 	agent := exec.CommandContext(ctx, bin, "agent", "--name", "studio", "--yes", "--mode", "bypass")
 	agent.Env = append(env(agentDir), "WANCTL_TOKEN="+accounts.owner)
+	if display {
+		agent.Env = append(agent.Env, "WANCTL_DESKTOP_DISPLAY=1")
+	} else {
+		agent.Env = append(agent.Env, "WANCTL_DESKTOP_DISPLAY=0")
+	}
 	agent.Stdin = tty
 	agent.Stdout = decisions
 	checkDesktop(t, agent.Start())
@@ -285,11 +336,11 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 	c.SetName("test-controller")
 	for until := time.Now().Add(10 * time.Second); ; {
 		devices, err := c.DesktopDevices(ctx)
-		if err == nil && len(devices) == 1 && devices[0].Target == target && devices[0].Name == "studio" {
+		if err == nil && len(devices) == 1 && devices[0].Target == target && devices[0].Name == "studio" && devices[0].Display == display && devices[0].Synthetic {
 			break
 		}
 		if time.Now().After(until) {
-			t.Fatal("signed desktop not advertised by agent")
+			t.Fatalf("signed desktop advertisement: error=%t count=%d synthetic=%t display=%t", err != nil, len(devices), len(devices) == 1 && devices[0].Synthetic, len(devices) == 1 && devices[0].Display)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -334,7 +385,9 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 		{Method: "control", Resource: "synthetic/human/7"},
 		{Method: "control", Resource: "synthetic/ai/7"},
 	} {
-		refused(request)
+		if !display || request.Resource != "display" {
+			refused(request)
+		}
 	}
 	// The agent has already registered a valid generation. Neither that
 	// hint nor a previous successful verification is authority to run it.
@@ -353,7 +406,7 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 		checkDesktop(t, f.Close())
 	}
 	t.Log("tampered detached signature and modified desktop artifact denied before launch")
-	t.Log("display and caller-supplied human/AI epochs rejected before approval")
+	t.Log("caller-supplied human/AI epochs rejected before approval")
 	baseDials := dials.Load()
 	alternate := filepath.Join(controllerDir, "profiles", "alternate")
 	checkDesktop(t, os.MkdirAll(alternate, 0700))
@@ -395,6 +448,9 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 	daemon("alternate")
 	shell := exec.CommandContext(ctx, viewer, "-test.run=^TestProductionViewer$", "-test.timeout=135s", "-test.v")
 	shell.Env = append(env(controllerDir), "WANCTL_E2E_DESKTOP_DIR="+controllerDir, "WANCTL_E2E_BRIDGE="+rust)
+	if display {
+		shell.Env = append(shell.Env, "WANCTL_E2E_DISPLAY="+fixture)
+	}
 	input, err := shell.StdinPipe()
 	checkDesktop(t, err)
 	out, err := shell.StdoutPipe()
@@ -410,6 +466,7 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 	}()
 	scan := bufio.NewScanner(out)
 	events := 0
+	interrupted := make(chan bool, 1)
 	for scan.Scan() {
 		line := scan.Text()
 		event, ok := strings.CutPrefix(line, "E2E ")
@@ -446,7 +503,31 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 			}
 		case "deny-next":
 			decisions.denyNext.Store(true)
+		case "start-opencu":
+			if fixture != "offscreen" {
+				t.Fatal("mock OpenCU required")
+			}
+			go func() {
+				res, err := c.Act(ctx, target, protocol.DesktopRequest{Tool: "synthetic", Arguments: json.RawMessage("{}")})
+				interrupted <- err == nil && res != nil && res.Result.Status == "unknown"
+			}()
+			for until := time.Now().Add(5 * time.Second); !decisions.entered.Load(); {
+				if time.Now().After(until) {
+					t.Fatal("mock OpenCU action did not start")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 		case "native":
+			if fixture == "offscreen" {
+				select {
+				case ok := <-interrupted:
+					if !ok || !decisions.cancelled.Load() {
+						t.Fatal("takeover failed to cancel OpenCU")
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("OpenCU action survived takeover")
+				}
+			}
 			for _, request := range []protocol.DesktopRequest{
 				{Tool: "synthetic", Arguments: json.RawMessage("{}")},
 				{ScreenshotID: protocol.DesktopNewID(), Actions: []protocol.DesktopAction{{Type: "wait", Millis: 1}}},
@@ -501,6 +582,17 @@ func testDesktopPath(t *testing.T, mode, bin, child, viewer, rust, trust string,
 	}
 	// One dial for each approved session, one declined request, two
 	// rejected native commands and the explicit re-pair. No hidden replay.
+	if display {
+		approvals, extra := int32(3), int32(4)
+		if fixture == "unarmed" {
+			approvals, extra = 2, 0
+		}
+		if decisions.views.Load() != 1 || decisions.controls.Load() != approvals-1 || decisions.allowed.Load() != approvals || wrongCarrier.Load() != 0 || dials.Load() != baseDials+approvals+extra {
+			t.Fatalf("wrong display decisions or replays: views %d controls %d dials %d", decisions.views.Load(), decisions.controls.Load(), dials.Load()-baseDials)
+		}
+		t.Logf("%s display: %d local codes, %d dials, 0 wrong carriers", fixture, approvals, dials.Load()-baseDials)
+		return
+	}
 	const approved = 11
 	if events < 12 || wrongCarrier.Load() != 0 || decisions.allowed.Load() != approved || dials.Load() != baseDials+approved+4 {
 		t.Fatal("incomplete scenario, extra dial or wrong carrier")

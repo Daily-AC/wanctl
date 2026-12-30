@@ -25,7 +25,25 @@ func TestSyntheticLoopsAndCancels(t *testing.T) {
 	if _, err := s.Next(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal("source continued after cancel")
 	}
-	if s, err := Native(); s != nil || !errors.Is(err, ErrUnavailable) {
-		t.Fatal("capture stub must fail closed")
+}
+
+func TestPaddedDesktopAndParameterSets(t *testing.T) {
+	if w, h := fit(3840, 2160); w != 1280 || h != 720 {
+		t.Fatal(w, h)
+	}
+	raw := []byte{0, 0, 0, 0, 255, 255, 255, 255, 8, 9, 0, 0, 0, 0, 255, 255, 255, 255, 8, 9}
+	if !bytes.Equal(nv12(raw, 10, 2, 2, 2, 2), []byte{16, 235, 16, 235, 128, 128}) {
+		t.Fatal("row padding or range")
+	}
+	var p parameterSets
+	if p.update([]byte{0, 0, 1, 5}).idr {
+		t.Fatal("allowed IDR before parameter sets")
+	}
+	p.update([]byte{0, 0, 0, 1, 7, 42, 0, 0, 1, 8, 23})
+	for range 2 {
+		f := p.update([]byte{0, 0, 1, 5, 99})
+		if !f.idr || !bytes.Equal(f.data, []byte{0, 0, 1, 7, 42, 0, 0, 1, 8, 23, 0, 0, 1, 5, 99}) {
+			t.Fatal("missing Annex B headers")
+		}
 	}
 }

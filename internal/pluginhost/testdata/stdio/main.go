@@ -39,6 +39,7 @@ func main() {
 	kind, data := frame()
 	var hello struct {
 		Op       string
+		Display  string
 		SID      uint32
 		Versions []int
 		ID       string
@@ -47,6 +48,10 @@ func main() {
 	if kind != 1 || json.Unmarshal(data, &hello) != nil || hello.Op != "ext_hello" || hello.SID != 0 ||
 		len(hello.Versions) != 1 || hello.Versions[0] != 1 || hello.ID != "remote-desktop" || hello.HostAPI != 1 {
 		os.Exit(5)
+	}
+	if hello.Display == "control" {
+		control()
+		return
 	}
 	// Always report our actual identity, including when the host expects a
 	// different version. A mismatch must fail during negotiation.
@@ -78,4 +83,32 @@ func main() {
 	send(1, []byte(`{"v":1,"sid":1,"op":"fin"}`))
 	// Wait for the host to close the dedicated connection.
 	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+// A signed test writer, without an OS adapter. Exercise the two independent
+// ways the host can learn about a failed cleanup, even after a local abort.
+func control() {
+	send(1, []byte(`{"op":"ext_ok","sid":0,"ext_version":1,"host_api":1,"id":"remote-desktop","version":"1.0.0","display_capture":"h264","physical_monitor":"active"}`))
+	kind, b := frame()
+	var req struct{ Op, Method string }
+	if kind != 1 || json.Unmarshal(b, &req) != nil || req.Op != "open" || req.Method != "control" {
+		os.Exit(6)
+	}
+	send(1, []byte(`{"v":1,"sid":1,"op":"accepted","credit":32}`))
+	kind, b = frame()
+	var abort struct{ Op, Code string }
+	if kind != 1 || json.Unmarshal(b, &abort) != nil {
+		os.Exit(7)
+	}
+	switch {
+	case abort.Op == "cancel" || abort.Code == "failed":
+		send(1, []byte(`{"v":1,"sid":1,"op":"reset","code":"failed"}`))
+		// Even a zero exit must not erase a reported failure.
+	case abort.Code == "revoked":
+		os.Exit(1)
+	case abort.Code == "cancelled":
+		os.Exit(20)
+	default:
+		send(1, []byte(`{"v":1,"sid":1,"op":"close"}`))
+	}
 }

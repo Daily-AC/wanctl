@@ -75,6 +75,8 @@ type decision struct {
 type Quiesce func(context.Context, Lease, Cause) error
 
 type Arbiter struct {
+	now                        func() time.Time
+	cooldown                   time.Time
 	mu                         sync.Mutex
 	device, session            string
 	ttl                        time.Duration
@@ -95,7 +97,7 @@ type Arbiter struct {
 var _ Control = (*Arbiter)(nil)
 
 func NewControl(device, session string, ttl time.Duration, stop Quiesce) *Arbiter {
-	return &Arbiter{device: device, session: session, ttl: min(ttl, maxGrant), quiesce: stop,
+	return &Arbiter{now: time.Now, device: device, session: session, ttl: min(ttl, maxGrant), quiesce: stop,
 		failed: device == "" || session == "" || ttl <= 0 || stop == nil}
 }
 
@@ -251,6 +253,9 @@ func (a *Arbiter) revoke(cause Cause, expected uint64) {
 		a.mu.Unlock()
 		return
 	}
+	if cause == PhysicalInput {
+		a.cooldown = a.now().Add(2 * time.Second)
+	}
 	alreadyStopping := a.stopping
 	_, wait := a.stopLocked()
 	a.mu.Unlock()
@@ -261,7 +266,10 @@ func (a *Arbiter) revoke(cause Cause, expected uint64) {
 }
 
 func (a *Arbiter) finishRevoke(old Lease, cause Cause, wait <-chan struct{}) {
-	err := a.drain(old, cause, wait)
+	a.completeRevoke(a.drain(old, cause, wait))
+}
+
+func (a *Arbiter) completeRevoke(err error) {
 	a.mu.Lock()
 	a.stopping = false
 	a.failed = a.failed || err != nil

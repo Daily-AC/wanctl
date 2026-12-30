@@ -22,10 +22,11 @@ type Host interface {
 }
 
 type Options struct {
-	Dir         string
-	HostVersion string
-	RevokedKeys []string
-	Gate        Gate
+	EnableDisplay bool
+	Dir           string
+	HostVersion   string
+	RevokedKeys   []string
+	Gate          Gate
 }
 
 type Bundle struct {
@@ -83,7 +84,7 @@ func (h *userHost) Start(ctx context.Context, id string) (io.Closer, error) {
 	if disabled() {
 		return nil, ErrPrivilegedHostDisabled
 	}
-	p, err := h.start(ctx, id, "")
+	p, err := h.start(ctx, id, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -145,9 +146,18 @@ func (h *userHost) runChild(parent context.Context, v VerifiedGrant, wire *muxSt
 	if r.desktop != nil {
 		defer context.AfterFunc(r.desktop.ctx, cancel)()
 	}
-	p, err := h.start(ctx, r.Plugin, r.Method)
-	if err != nil {
-		return err
+	var p *process
+	if r.desktop != nil && r.desktop.child != nil {
+		p = r.desktop.child
+		if p.host != h || !h.opts.EnableDisplay || p.display != r.Method {
+			return ErrDenied
+		}
+	} else {
+		var err error
+		p, err = h.start(ctx, r.Plugin, r.Method, "")
+		if err != nil {
+			return err
+		}
 	}
 	defer p.Close()
 	gate := h.opts.Gate

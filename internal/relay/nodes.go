@@ -48,6 +48,7 @@ type satellitePresence struct {
 	transport   string
 	delegation  bool
 	scopedExec  bool
+	display     string
 	desktop     string
 	updatedAt   time.Time
 	expiresAt   time.Time
@@ -424,6 +425,7 @@ func (r *Relay) adminNodesPresence(w http.ResponseWriter, req *http.Request) {
 		delegation:  ev.Delegation,
 		scopedExec:  ev.ScopedExec,
 		desktop:     desktopPlatform(ev.DesktopSynthetic),
+		display:     displayPlatform(ev.DesktopDisplay),
 		updatedAt:   now,
 		expiresAt:   now.Add(satellitePresenceTTL),
 	}
@@ -582,7 +584,7 @@ func (r *Relay) adminNodesPeers(w http.ResponseWriter, req *http.Request) {
 	}
 	devices, aliases := r.livePeers(ns)
 	shared := r.sharedPeers(ns)
-	writeJSON(w, r.withDesktopHints(delegation.Access{Namespace: ns}, peersBody(ns, devices, aliases, shared), nil))
+	writeJSON(w, r.withDesktopHints(delegation.Access{Namespace: ns}, peersBody(ns, devices, aliases, shared), nil, nil))
 }
 
 func (r *Relay) adminNodesTokenDisabled(w http.ResponseWriter, req *http.Request) {
@@ -1072,6 +1074,7 @@ func (r *Relay) syncAllPresenceToUpstream() {
 			Delegation:       a.delegation,
 			ScopedExec:       a.scopedExec,
 			DesktopSynthetic: a.desktop,
+			DesktopDisplay:   a.display,
 		})
 	}
 	r.mu.Unlock()
@@ -1095,6 +1098,7 @@ func (r *Relay) syncAllPresenceToUpstream() {
 				Delegation:       a.delegation,
 				ScopedExec:       a.scopedExec,
 				DesktopSynthetic: a.desktop,
+				DesktopDisplay:   a.display,
 			})
 		}
 	}
@@ -1243,6 +1247,7 @@ func (r *Relay) accessPeersWithUpstream(a delegation.Access) map[string]any {
 				Aliases   map[string]string `json:"aliases"`
 				Shared    []SharedPeer      `json:"shared"`
 				Desktop   map[string]string `json:"desktop_synthetic"`
+				Display   map[string]string `json:"desktop_display"`
 			}
 			if json.Unmarshal(raw, &body) == nil && body.Namespace != "" {
 				devices := body.Devices
@@ -1290,7 +1295,7 @@ func (r *Relay) accessPeersWithUpstream(a delegation.Access) map[string]any {
 					}
 					shared = filteredShared
 				}
-				return r.withDesktopHints(a, peersBody(body.Namespace, devices, aliases, shared), body.Desktop)
+				return r.withDesktopHints(a, peersBody(body.Namespace, devices, aliases, shared), body.Desktop, body.Display)
 			}
 		}
 	}

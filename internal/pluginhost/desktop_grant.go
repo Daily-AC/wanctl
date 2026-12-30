@@ -2,7 +2,9 @@ package pluginhost
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,18 +27,18 @@ func DesktopNonce(s string) bool {
 }
 
 // DesktopIntent interprets an untrusted request, never a grant. An epoch,
-// display, input capability or other resource supplied by a peer is invalid.
+// input capability or other resource supplied by a peer is invalid.
 func (r OpenRequest) DesktopIntent() (string, bool) {
 	if r.Plugin != "remote-desktop" || !DesktopNonce(r.RequestID) || r.Forward != (Forward{}) ||
 		r.desktop != nil || !time.Now().Before(r.Deadline) || time.Until(r.Deadline) > DesktopTTL {
 		return "", false
 	}
 	switch {
-	case r.Method == "view" && r.Resource == "synthetic":
+	case r.Method == "view" && (r.Resource == "synthetic" || r.Resource == "display"):
 		return "view", true
-	case r.Method == "control" && r.Resource == "synthetic/human":
+	case r.Method == "control" && (r.Resource == "synthetic/human" || r.Resource == "display/human"):
 		return "human", true
-	case r.Method == "control" && r.Resource == "synthetic/ai":
+	case r.Method == "control" && (r.Resource == "synthetic/ai" || r.Resource == "display/ai"):
 		return "ai", true
 	default:
 		return "", false
@@ -46,28 +48,47 @@ func (r OpenRequest) DesktopIntent() (string, bool) {
 // A binding is local to one pending stream. It is never encoded in the
 // extension envelope. Only its resolved resource reaches the child.
 type desktopBinding struct {
-	arbiter  *Arbiter
-	peer     Peer
-	wire     OpenRequest
-	lease    Lease
-	ctx      context.Context
-	done     chan struct{}
-	once     sync.Once
-	admitted atomic.Bool
-	released bool
-	cancel   context.CancelFunc
-	detach   func() bool
-	draining *time.Timer
+	child           *process
+	physicalCleanup chan error
+	arbiter         *Arbiter
+	peer            Peer
+	wire            OpenRequest
+	lease           Lease
+	ctx             context.Context
+	done            chan struct{}
+	once            sync.Once
+	admitted        atomic.Bool
+	released        bool
+	cancel          context.CancelFunc
+	detach          func() bool
+	draining        *time.Timer
 }
 
 // BindDesktop may be called only after a fresh, device-local decision.
 // promptEpoch is the value observed by the helper before showing the prompt.
 func (a *Arbiter) BindDesktop(ctx context.Context, p Peer, r OpenRequest, promptEpoch uint64) (OpenRequest, error) {
+	return a.bindDesktop(ctx, p, r, promptEpoch, nil)
+}
+
+func (a *Arbiter) bindDesktop(ctx context.Context, p Peer, r OpenRequest, promptEpoch uint64, child *process) (OpenRequest, error) {
 	intent, ok := r.DesktopIntent()
+	if r.IsDisplay() != (child != nil) || child != nil && child.display != r.Method {
+		return OpenRequest{}, ErrDenied
+	}
+	if child != nil {
+		select {
+		case <-child.done:
+			return OpenRequest{}, ErrDenied
+		default:
+		}
+		if intent != "view" && a.CoolingDown() {
+			return OpenRequest{}, ErrCooldown
+		}
+	}
 	if !ok || ctx.Err() != nil || r.streamID == 0 || p.device != a.device || p.session == "" || p.fingerprint == "" {
 		return OpenRequest{}, ErrDenied
 	}
-	b := &desktopBinding{arbiter: a, peer: p, wire: r, ctx: ctx}
+	b := &desktopBinding{child: child, arbiter: a, peer: p, wire: r, ctx: ctx}
 	if intent == "view" {
 		a.mu.Lock()
 		valid := !a.failed && !a.stopping && a.epoch == promptEpoch
@@ -91,7 +112,7 @@ func (a *Arbiter) BindDesktop(ctx context.Context, p Peer, r OpenRequest, prompt
 			a.revoke(Stopped, l.Epoch)
 			return OpenRequest{}, ErrDenied
 		}
-		// The signed child is the sole synthetic writer. A takeover cancels
+		// The signed child is the sole desktop writer. A takeover cancels
 		// its context, then drains this fence before issuing another epoch.
 		b.ctx, b.cancel = context.WithCancel(ctx)
 		b.detach = context.AfterFunc(a.ctx, b.cancel)
@@ -135,8 +156,9 @@ func (r OpenRequest) DesktopAuthorized(p Peer) bool {
 // its DataChannel emergency stop. It contains no input and cannot be sent
 // over the network mux. Advance the lease epoch now, even if the viewer
 // never sends stop/FIN. Permit only a short drain before killing the child.
-func (b *desktopBinding) inputStopped() bool {
-	if b == nil || b.done == nil {
+func (b *desktopBinding) inputStopped() bool { return b.stopInput("") }
+func (b *desktopBinding) stopInput(reason Cause) bool {
+	if b == nil || b.done == nil || reason != "" && (reason != PhysicalInput || b.child == nil) {
 		return false
 	}
 	a := b.arbiter
@@ -146,6 +168,11 @@ func (b *desktopBinding) inputStopped() bool {
 		return false
 	}
 	a.stopLocked()
+	if reason == PhysicalInput {
+		a.cooldown = a.now().Add(2 * time.Second)
+		b.physicalCleanup = make(chan error, 1)
+		go func() { b.physicalCleanup <- a.drain(b.lease, PhysicalInput, nil) }()
+	}
 	b.draining = time.AfterFunc(time.Second, b.cancel)
 	return true
 }
@@ -158,8 +185,15 @@ func (r OpenRequest) ReleaseDesktop() error {
 		return ErrDenied
 	}
 	b.once.Do(func() {
+		var childErr error
+		if b.child != nil {
+			childErr = b.child.Close()
+		}
 		a := b.arbiter
 		a.mu.Lock()
+		// Publish uncertainty before waking a takeover waiting on b.done.
+		// Neither a subsequent quiesce nor a late FIN can clear this fence.
+		a.failed = a.failed || childErr != nil
 		b.released = true
 		draining := b.draining != nil
 		if draining {
@@ -174,7 +208,11 @@ func (r OpenRequest) ReleaseDesktop() error {
 			close(b.done)
 		}
 		a.mu.Unlock()
-		if draining {
+		if b.physicalCleanup != nil {
+			// The physical interrupt started quiescence immediately. Join that
+			// exact result outside the arbiter lock before acknowledging FIN.
+			a.completeRevoke(<-b.physicalCleanup)
+		} else if draining {
 			a.finishRevoke(b.lease, Escape, nil)
 		} else if b.done != nil {
 			a.revoke(Stopped, b.lease.Epoch)
@@ -227,6 +265,9 @@ func (a *Arbiter) BeginAction(ctx context.Context, epoch uint64, fresh bool) (co
 	if a.failed || a.stopping || ctx.Err() != nil || a.epoch != epoch {
 		return nil, nil, ErrStopped
 	}
+	if a.now().Before(a.cooldown) {
+		return nil, nil, ErrCooldown
+	}
 	if a.active.done != nil || a.inFlight != nil {
 		return nil, nil, ErrBusy
 	}
@@ -244,4 +285,54 @@ func (a *Arbiter) BeginAction(ctx context.Context, epoch uint64, fresh bool) (co
 		a.inFlight, a.actionCancel = nil, nil
 		close(done)
 	}), nil
+}
+
+const PhysicalCooldown Code = "physical_cooldown"
+
+var ErrCooldown = errors.New(string(PhysicalCooldown))
+
+func (r OpenRequest) IsDisplay() bool {
+	return r.Resource == "display" || strings.HasPrefix(r.Resource, "display/")
+}
+
+func (a *Arbiter) CoolingDown() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.now().Before(a.cooldown)
+}
+
+// Discovery only. A successful probe is never reusable as a grant.
+func DisplayAvailable(ctx context.Context, host Host) bool {
+	h, ok := host.(*userHost)
+	if !ok || !h.opts.EnableDisplay || disabled() {
+		return false
+	}
+	p, err := h.start(ctx, "remote-desktop", "view", "probe")
+	if err != nil {
+		return false
+	}
+	p.Close()
+	return true
+}
+
+// BindDisplay negotiates with the exact signed child used for this open.
+// No caller-supplied capabilities, cached probe or prior process can arm it.
+func (a *Arbiter) BindDisplay(ctx context.Context, host Host, p Peer, r OpenRequest, epoch uint64) (OpenRequest, error) {
+	h, ok := host.(*userHost)
+	intent, valid := r.DesktopIntent()
+	if !ok || !h.opts.EnableDisplay || disabled() || !valid || !r.IsDisplay() || r.streamID == 0 || p.device != a.device || p.session == "" || p.fingerprint == "" {
+		return OpenRequest{}, ErrDenied
+	}
+	if intent != "view" && a.CoolingDown() {
+		return OpenRequest{}, ErrCooldown
+	}
+	child, err := h.start(ctx, r.Plugin, r.Method, r.Method)
+	if err != nil {
+		return OpenRequest{}, ErrDenied
+	}
+	bound, err := a.bindDesktop(ctx, p, r, epoch, child)
+	if err != nil {
+		child.Close()
+	}
+	return bound, err
 }

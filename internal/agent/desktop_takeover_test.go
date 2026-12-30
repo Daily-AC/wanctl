@@ -295,3 +295,33 @@ func TestControlReleaseWithdrawsScreenshotApproval(t *testing.T) {
 	<-done
 	checkAfterTransfer(t, a)
 }
+
+func TestPhysicalInterruptCancelsNativeAndInvalidatesObservations(t *testing.T) {
+	if !localuser.Ordinary() {
+		t.Skip("ordinary user only")
+	}
+	a := extensionAgent(t)
+	peer := seedTakeoverPeer(t, a)
+	snap, err := a.desktop.Store.Put("owner", protocol.DesktopSnapshot{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := a.extensions.desktop.control
+	ctx, release, err := control.BeginAction(t.Context(), control.Epoch(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan struct{})
+	go func() { control.Revoke(pluginhost.PhysicalInput); close(done) }()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("native action not cancelled")
+	}
+	release()
+	<-done
+	if _, err := a.desktop.Store.Get("owner", snap.ID, false, time.Now()); err == nil || peer.closed.Load() != 1 || !control.CoolingDown() {
+		t.Fatal("OpenCU session or observation survived physical stop")
+	}
+}

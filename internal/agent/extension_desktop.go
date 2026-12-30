@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,13 +21,17 @@ import (
 // Each agent owns one ordinary login's writer and a fixed, signed bundle
 // location. There is no controller-selected path, signer or launch option.
 type desktopExtensions struct {
-	host    pluginhost.Host
-	gate    pluginhost.Gate
-	control *pluginhost.Arbiter
-	prompts chan desktopPrompt
-	ctx     context.Context
-	stop    context.CancelFunc
-	active  atomic.Int32
+	host      pluginhost.Host
+	gate      pluginhost.Gate
+	control   *pluginhost.Arbiter
+	prompts   chan desktopPrompt
+	ctx       context.Context
+	stop      context.CancelFunc
+	active    atomic.Int32
+	display   bool
+	probeMu   sync.Mutex
+	available bool
+	nextProbe time.Time
 }
 
 func (a *Agent) initDesktopExtensions() {
@@ -60,8 +65,10 @@ func (a *Agent) initDesktopExtensions() {
 			return r.DesktopAuthorized(p)
 		},
 	})
+	d.display = os.Getenv("WANCTL_DESKTOP_DISPLAY") == "1" && (runtime.GOOS == "darwin" || runtime.GOOS == "windows")
 	d.host = pluginhost.NewHost(pluginhost.Options{
-		Dir: filepath.Join(dir, "plugins"), HostVersion: a.opts.Version, Gate: d.gate,
+		EnableDisplay: d.display,
+		Dir:           filepath.Join(dir, "plugins"), HostVersion: a.opts.Version, Gate: d.gate,
 	})
 }
 
@@ -82,6 +89,34 @@ func (d *desktopExtensions) platform(ctx context.Context) string {
 		}
 	}
 	return ""
+}
+
+// Cache discovery only. The signed child for each open must negotiate again.
+func (d *desktopExtensions) advertisesDisplay(ctx context.Context) bool {
+	if !d.display {
+		return false
+	}
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
+	if !time.Now().Before(d.nextProbe) {
+		d.available = pluginhost.DisplayAvailable(ctx, d.host)
+		d.nextProbe = time.Now().Add(time.Minute)
+	}
+	return d.available
+}
+
+func desktopOperation(intent string, live bool) string {
+	if live {
+		if intent == "view" {
+			return "[LIVE DISPLAY VIEW] view the primary display"
+		}
+		return "[LIVE DISPLAY CONTROL - WILL MOVE MOUSE/KEYBOARD] grant " + intent + " control"
+	}
+	return "[SYNTHETIC] " + map[string]string{
+		"view":  "view synthetic video",
+		"human": "view synthetic video and take human control",
+		"ai":    "view synthetic video and grant AI control",
+	}[intent]
 }
 
 // Deliberately separate from console.Service, Portal, push, permissive
@@ -137,16 +172,26 @@ func (a *Agent) openDesktop(p pluginhost.Peer, r pluginhost.OpenRequest, stream 
 	if !ok || !a.extensionTrusted(p.Fingerprint()) || d.platform(ctx) == "" || desktop.CheckCaptureSession() != nil {
 		return pluginhost.ErrDenied
 	}
-	op := map[string]string{
-		"view":  "view synthetic video",
-		"human": "view synthetic video and take human control",
-		"ai":    "view synthetic video and grant AI control",
-	}[intent]
+	if r.IsDisplay() {
+		if !d.display {
+			return pluginhost.ErrDenied
+		}
+		if intent != "view" && d.control.CoolingDown() {
+			return pluginhost.ErrCooldown
+		}
+	}
+	op := desktopOperation(intent, r.IsDisplay())
 	epoch := d.control.Epoch()
 	if !d.confirm(ctx, p.Fingerprint(), op) || !a.extensionTrusted(p.Fingerprint()) {
 		return pluginhost.ErrDenied
 	}
-	bound, err := d.control.BindDesktop(ctx, p, r, epoch)
+	var bound pluginhost.OpenRequest
+	var err error
+	if r.IsDisplay() {
+		bound, err = d.control.BindDisplay(ctx, d.host, p, r, epoch)
+	} else {
+		bound, err = d.control.BindDesktop(ctx, p, r, epoch)
+	}
 	if err != nil {
 		return err
 	}

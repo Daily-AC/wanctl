@@ -171,9 +171,9 @@ fn target_handle_cannot_follow_the_same_id_to_another_profile() {
     let before = device_snapshot("first-profile", 7);
     let after = device_snapshot("second-profile", 7);
     let rendered = shown.publish(Ok(before.clone())).unwrap();
-    let handle = &rendered.devices[0].handle;
+    let handle = rendered.devices[0].handle.as_deref().unwrap();
     let payload = serde_json::to_value(&rendered).unwrap();
-    assert_eq!(payload["devices"][0]["handle"], handle.as_str());
+    assert_eq!(payload["devices"][0]["handle"], handle);
     assert!(!payload.to_string().contains("first-profile"));
     assert!(!payload.to_string().contains("epoch"));
     assert!(shown.resolve(handle, Intent::View, &before).is_ok());
@@ -188,13 +188,17 @@ fn target_handle_cannot_follow_the_same_id_to_another_profile() {
         );
     }
     let refreshed = shown.publish(Ok(after.clone())).unwrap();
-    assert_ne!(refreshed.devices[0].handle, *handle);
+    assert_ne!(refreshed.devices[0].handle.as_deref(), Some(handle));
     assert_eq!(
         shown.resolve(handle, Intent::View, &before).err(),
         Some(Error::Stale)
     );
     assert!(shown
-        .resolve(&refreshed.devices[0].handle, Intent::View, &after)
+        .resolve(
+            refreshed.devices[0].handle.as_deref().unwrap(),
+            Intent::View,
+            &after
+        )
         .is_ok());
 }
 
@@ -204,11 +208,15 @@ fn only_unchanged_targets_survive_gallery_polling() {
     let mut live = device_snapshot("fixture", 1);
     let handle = shown.publish(Ok(live.clone())).unwrap().devices[0]
         .handle
-        .clone();
+        .clone()
+        .unwrap();
     live.pending_approvals = Some(9);
     assert_eq!(
-        shown.publish(Ok(live.clone())).unwrap().devices[0].handle,
-        handle
+        shown.publish(Ok(live.clone())).unwrap().devices[0]
+            .handle
+            .as_ref()
+            .unwrap(),
+        &handle
     );
     live.binding.epoch += 1;
     assert_eq!(
@@ -222,7 +230,8 @@ fn only_unchanged_targets_survive_gallery_polling() {
     );
     let replacement = shown.publish(Ok(live.clone())).unwrap().devices[0]
         .handle
-        .clone();
+        .clone()
+        .unwrap();
     assert_ne!(replacement, handle);
     live.devices[0].name = "Different desktop".into();
     assert_eq!(
@@ -232,7 +241,8 @@ fn only_unchanged_targets_survive_gallery_polling() {
     live.devices[0].control = false;
     let view = shown.publish(Ok(live.clone())).unwrap().devices[0]
         .handle
-        .clone();
+        .clone()
+        .unwrap();
     assert_ne!(handle, view);
     assert_eq!(
         shown.resolve(&view, Intent::Human, &live).err(),
@@ -259,7 +269,8 @@ fn changing_the_device_pin_between_gallery_and_open_requires_refresh() {
     let mut shown = Presented::default();
     let handle = shown.publish(Ok(live.clone())).unwrap().devices[0]
         .handle
-        .clone();
+        .clone()
+        .unwrap();
     fs::write(&pins, r#"[{"name":"demo/lab","fingerprint":"changed"}]"#).unwrap();
     live.binding.epoch = profile.epoch().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -269,7 +280,8 @@ fn changing_the_device_pin_between_gallery_and_open_requires_refresh() {
     );
     let renewed = shown.publish(Ok(live.clone())).unwrap().devices[0]
         .handle
-        .clone();
+        .clone()
+        .unwrap();
     assert_ne!(renewed, handle);
     assert!(shown.resolve(&renewed, Intent::Human, &live).is_ok());
 }
@@ -457,4 +469,77 @@ fn empty_gallery_is_available_even_without_counts() {
         assert_eq!(data["gallery_available"], false);
         assert_eq!(data["devices"], serde_json::json!([]));
     }
+}
+
+#[test]
+fn live_intents_require_the_same_rendered_display_capability() {
+    let mut shown = Presented::default();
+    let mut live = device_snapshot("profile", 7);
+    let first = shown.publish(Ok(live.clone())).unwrap();
+    let old = first.devices[0].handle.as_deref().unwrap();
+    assert_eq!(
+        shown.resolve(old, Intent::DisplayView, &live).err(),
+        Some(Error::Untrusted)
+    );
+    live.devices[0].display = true;
+    live.devices[0].synthetic = false;
+    assert_eq!(
+        shown.resolve(old, Intent::DisplayHuman, &live).err(),
+        Some(Error::Stale)
+    );
+    let next = shown.publish(Ok(live.clone())).unwrap();
+    assert!(next.devices[0].handle.is_none());
+    let handle = next.devices[0].display_handle.as_deref().unwrap();
+    assert!(shown.resolve(handle, Intent::DisplayView, &live).is_ok());
+    assert!(shown.resolve(handle, Intent::DisplayHuman, &live).is_ok());
+    assert!(shown.resolve(handle, Intent::DisplayAi, &live).is_ok());
+    assert_eq!(
+        shown.resolve(handle, Intent::Human, &live).err(),
+        Some(Error::Untrusted)
+    );
+}
+
+#[test]
+fn dual_source_handles_cannot_cross_sources() {
+    let mut shown = Presented::default();
+    let mut live = device_snapshot("profile", 7);
+    live.devices[0].display = true;
+    let payload = serde_json::to_value(shown.publish(Ok(live.clone())).unwrap()).unwrap();
+    let row = &payload["devices"][0];
+    let synthetic = row["handle"].as_str().unwrap();
+    let display = row["display_handle"].as_str().unwrap();
+    assert_ne!(synthetic, display);
+    for (handle, other, intents) in [
+        (
+            synthetic,
+            display,
+            [Intent::View, Intent::Human, Intent::Ai],
+        ),
+        (
+            display,
+            synthetic,
+            [Intent::DisplayView, Intent::DisplayHuman, Intent::DisplayAi],
+        ),
+    ] {
+        for intent in intents {
+            assert!(shown.resolve(handle, intent, &live).is_ok());
+            assert_eq!(
+                shown.resolve(other, intent, &live).err(),
+                Some(Error::Untrusted)
+            );
+        }
+    }
+    live.pending_approvals = Some(10);
+    let refresh = serde_json::to_value(shown.publish(Ok(live.clone())).unwrap()).unwrap();
+    assert_eq!(refresh["devices"][0], *row);
+    live.binding.epoch += 1;
+    assert_eq!(
+        shown.resolve(display, Intent::DisplayView, &live).err(),
+        Some(Error::Stale)
+    );
+    live.binding.epoch -= 1;
+    assert_eq!(
+        shown.resolve(synthetic, Intent::View, &live).err(),
+        Some(Error::Stale)
+    );
 }

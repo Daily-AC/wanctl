@@ -19,6 +19,8 @@ import (
 var sessionID = strings.Repeat("a", 32)
 
 type viewer struct {
+	h264    bool
+	ssrc    atomic.Uint32
 	pc      *webrtc.PeerConnection
 	dc      *webrtc.DataChannel
 	replies chan reply
@@ -50,7 +52,8 @@ func take[T any](t *testing.T, from <-chan T) T {
 	return zero
 }
 
-func connect(t *testing.T, mode Mode) *viewer {
+func connect(t *testing.T, mode Mode) *viewer { return connectSource(t, mode, nil) }
+func connectSource(t *testing.T, mode Mode, source capture.H264Source) *viewer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	pc, err := loopbackAPI().NewPeerConnection(webrtc.Configuration{})
@@ -64,6 +67,10 @@ func connect(t *testing.T, mode Mode) *viewer {
 	}
 	s, err := openSession(ctx, openRequest{RequestID: sessionID, Method: method, Resource: resource})
 	must(t, err)
+	if source != nil {
+		s.source = source
+		v.h264 = true
+	}
 	v.arbiter = s.control
 	apply := s.apply
 	s.apply = func(ctx context.Context, l *Lease, e Input) error {
@@ -84,11 +91,17 @@ func (v *viewer) negotiate(t *testing.T, ctx context.Context, id string, send fu
 	t.Helper()
 	pc := v.pc
 	pc.OnTrack(func(track *webrtc.TrackRemote, r *webrtc.RTPReceiver) {
-		if track.Codec().MimeType != webrtc.MimeTypeVP8 || r.Transport().State() != webrtc.DTLSTransportStateConnected ||
+		codec := webrtc.MimeTypeVP8
+		builder := samplebuilder.New(32, &codecs.VP8Packet{}, 90000)
+		if v.h264 {
+			codec = webrtc.MimeTypeH264
+			builder = samplebuilder.New(128, &codecs.H264Packet{}, 90000)
+			v.ssrc.Store(uint32(track.SSRC()))
+		}
+		if track.Codec().MimeType != codec || r.Transport().State() != webrtc.DTLSTransportStateConnected ||
 			len(r.Transport().GetRemoteCertificate()) == 0 {
 			return
 		}
-		builder := samplebuilder.New(32, &codecs.VP8Packet{}, 90000)
 		for {
 			p, _, err := track.ReadRTP()
 			if err != nil {
@@ -308,7 +321,7 @@ func TestInputOnlyOfferIsRejectedBeforeGrant(t *testing.T) {
 	must(t, err)
 	offer, err := pc.CreateOffer(nil)
 	must(t, err)
-	if viewerOffer(offer) {
+	if viewerOffer(offer, false) {
 		t.Fatal("unobserved input-only session")
 	}
 }

@@ -231,6 +231,8 @@ func (s *server) serveConn(parent context.Context, c connection, scope string, s
 			reject(ErrOutcomeUnknown.Error())
 		} else if errors.Is(err, ErrStale) {
 			reject(ErrStale.Error())
+		} else if errors.Is(err, pluginhost.ErrCooldown) {
+			reject("physical_cooldown")
 		} else if errors.Is(err, pluginhost.ErrDenied) {
 			reject("denied")
 		} else if detail := deviceError(err); detail != "" && req.Op != "remote-desktop" {

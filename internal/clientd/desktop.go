@@ -30,6 +30,10 @@ func (s Start) desktopRequest() (pluginhost.OpenRequest, error) {
 		return pluginhost.OpenRequest{}, ErrProtocol
 	}
 	r := pluginhost.OpenRequest{RequestID: s.ID, Plugin: "remote-desktop", Resource: "synthetic"}
+	if intent, ok := strings.CutPrefix(a.Intent, "display_"); ok {
+		r.Resource = "display"
+		a.Intent = intent
+	}
 	switch a.Intent {
 	case "view":
 		r.Method = "view"
@@ -61,7 +65,7 @@ func (ep endpoint) prepareDesktop(ctx context.Context, key PoolKey, s Start) (ha
 			break
 		}
 	}
-	if selection.Target == "" {
+	if selection.Target == "" || r.IsDisplay() && !selection.Display || !r.IsDisplay() && !selection.Synthetic {
 		return nil, pluginhost.ErrDenied
 	}
 	current := func() bool {
@@ -87,6 +91,9 @@ func (ep endpoint) prepareDesktop(ctx context.Context, key PoolKey, s Start) (ha
 		r.Deadline = s.deadline(ctx)
 		stream, err := mux.Open(ctx, r)
 		if err != nil {
+			if errors.Is(err, pluginhost.ErrCooldown) {
+				return nil, pluginhost.ErrCooldown
+			}
 			if errors.Is(err, pluginhost.ErrDenied) {
 				return nil, pluginhost.ErrDenied
 			}

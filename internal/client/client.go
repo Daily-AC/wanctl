@@ -251,6 +251,7 @@ type peerInfo struct {
 	Aliases   map[string]string `json:"aliases"`
 	Shared    []SharedDevice    `json:"shared"`
 	Desktop   map[string]string `json:"desktop_synthetic"`
+	Display   map[string]string `json:"desktop_display"`
 }
 
 func (c *Client) relayGet(ctx context.Context, path string) (*http.Response, error) {

@@ -69,8 +69,10 @@ type Arbiter struct {
 	pending                    *Approval
 	observed, draining, failed bool
 	inFlight                   chan struct{}
+	drained                    chan struct{}
 	cause                      Cause
 	quiesce                    Quiesce
+	armed                      func() bool
 	changed                    chan struct{}
 }
 
@@ -143,7 +145,7 @@ func (a *Arbiter) TryAcquire(ctx context.Context, approval *Approval) (*Lease, e
 }
 
 func (a *Arbiter) issue(ctx context.Context, approval *Approval) (*Lease, error) {
-	if a.failed || ctx.Err() != nil || !time.Now().Before(approval.expires) {
+	if a.failed || a.armed != nil && !a.armed() || ctx.Err() != nil || !time.Now().Before(approval.expires) {
 		return nil, errStopped
 	}
 	a.epoch++
@@ -163,7 +165,7 @@ func (a *Arbiter) issue(ctx context.Context, approval *Approval) (*Lease, error)
 }
 
 func (a *Arbiter) valid(l *Lease) bool {
-	return l != nil && a.current == l && !a.failed && !a.draining && l.ctx.Err() == nil && time.Now().Before(l.Expires)
+	return l != nil && a.current == l && (a.armed == nil || a.armed()) && !a.failed && !a.draining && l.ctx.Err() == nil && time.Now().Before(l.Expires)
 }
 
 // The publisher supplies a new frame after takeover. A message claiming to
@@ -230,6 +232,7 @@ func (a *Arbiter) Handoff(ctx context.Context, old *Lease, approval *Approval) (
 	err := a.drain(old, Transfer, done)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	close(a.drained)
 	a.draining = false
 	a.failed = a.failed || err != nil
 	if a.epoch != epoch {
@@ -254,6 +257,7 @@ func (a *Arbiter) revoke(cause Cause, expected *Lease) {
 	}
 	err := a.drain(old, cause, done)
 	a.mu.Lock()
+	close(a.drained)
 	a.draining = false
 	a.failed = a.failed || err != nil
 	a.mu.Unlock()
@@ -265,11 +269,29 @@ func (a *Arbiter) fence(cause Cause) (uint64, <-chan struct{}) {
 	if l := a.current; l != nil {
 		a.current = nil
 		a.draining = true
+		a.drained = make(chan struct{})
 		l.stop()
 		l.cancel()
 	}
 	a.notify()
 	return a.epoch, a.inFlight
+}
+
+// A deadline watcher and a transport callback can fence the same writer.
+// The second caller must join the first before acknowledging a clean FIN.
+func (a *Arbiter) join() error {
+	a.mu.Lock()
+	done := a.drained
+	a.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failed {
+		return errStopped
+	}
+	return nil
 }
 
 func (a *Arbiter) drain(l *Lease, cause Cause, done <-chan struct{}) error {

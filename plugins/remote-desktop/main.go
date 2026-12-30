@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -27,7 +29,14 @@ func run(ctx context.Context, ordinary func() bool, pipe stdio) error {
 	return serve(ctx, pipe)
 }
 
+// Only this dedicated exit status proves cleanup after a lost carrier.
+// A crash, forced kill or failed release is never a successful drain.
+const exitReleased = 20
+
 func main() {
+	// A closed host pipe must unwind through release, even on Unix where
+	// writing to stdout would otherwise terminate the process immediately.
+	signal.Ignore(syscall.SIGPIPE)
 	if err := run(context.Background(), ordinaryUser, stdio{os.Stdin, os.Stdout}); err != nil {
 		// Neither raw Pion errors nor SDP, input, addresses or local paths
 		// belong on the diagnostic stream.
@@ -35,6 +44,9 @@ func main() {
 			fmt.Fprintln(os.Stderr, errPrivileged)
 		} else {
 			fmt.Fprintln(os.Stderr, "desktop_session_closed")
+		}
+		if errors.Is(err, errReleased) {
+			os.Exit(exitReleased)
 		}
 		os.Exit(1)
 	}

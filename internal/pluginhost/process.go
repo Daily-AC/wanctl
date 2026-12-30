@@ -19,16 +19,22 @@ import (
 const maxProcesses = 8
 
 type process struct {
-	cmd    *exec.Cmd
-	mux    *Mux
-	cancel context.CancelFunc
-	done   chan struct{}
+	host    *userHost
+	display string
+	cmd     *exec.Cmd
+	mux     *Mux
+	cancel  context.CancelFunc
+	done    chan struct{}
+	// Written by the local mux before mux.done closes, then read by the
+	// reaper. Closing done publishes the result to all Close callers.
+	inputStarted, releaseFailed bool
+	cleanupErr                  error
 }
 
 func (p *process) Close() error {
 	p.cancel()
 	<-p.done
-	return nil
+	return p.cleanupErr
 }
 
 type pipes struct {
@@ -45,7 +51,7 @@ func (p *pipes) Close() error {
 	return nil
 }
 
-func (h *userHost) start(ctx context.Context, id, method string) (_ *process, err error) {
+func (h *userHost) start(ctx context.Context, id, method, display string) (_ *process, err error) {
 	if disabled() {
 		return nil, ErrPrivilegedHostDisabled
 	}
@@ -95,17 +101,28 @@ func (h *userHost) start(ctx context.Context, id, method string) (_ *process, er
 		root.RemoveAll(name)
 		return nil, err
 	}
-	p, err := spawn(ctx, dir, entry)
+	p, err := spawn(ctx, dir, entry, display)
 	if err != nil {
 		root.RemoveAll(name)
 		return nil, err
 	}
+	p.host, p.display = h, display
 	h.running[p] = id
 	go func() {
 		<-p.mux.done
 		p.cancel()
 		_ = p.mux.rw.Close()
-		_ = p.cmd.Wait()
+		waitErr := p.cmd.Wait()
+		if p.inputStarted {
+			// CommandContext can return context.Canceled even with exit status
+			// zero. Only normal exit and the explicit drained-error status of
+			// the signed control child prove release after stdio goes away.
+			const exitReleased = 20
+			code := p.cmd.ProcessState.ExitCode()
+			if p.releaseFailed || code != 0 && code != exitReleased {
+				p.cleanupErr = errors.Join(ErrUnknown, waitErr)
+			}
+		}
 		_ = root.RemoveAll(name)
 		root.Close()
 		h.mu.Lock()
@@ -116,7 +133,7 @@ func (h *userHost) start(ctx context.Context, id, method string) (_ *process, er
 	return p, nil
 }
 
-func spawn(parent context.Context, dir *os.Root, entry installed) (*process, error) {
+func spawn(parent context.Context, dir *os.Root, entry installed, display string) (*process, error) {
 	a := entry.artifact
 	file, err := localuser.OpenFile(dir, a.Name, os.O_RDONLY, 0700)
 	if err != nil {
@@ -161,7 +178,7 @@ func spawn(parent context.Context, dir *os.Root, entry installed) (*process, err
 		pair.Close()
 		return nil, err
 	}
-	expected := identity{entry.manifest.ID, entry.manifest.Version, HostAPI}
+	expected := identity{entry.manifest.ID, entry.manifest.Version, HostAPI, display}
 	mux, err := newMux(ctx, pair, true, expected, nil, Peer{})
 	if err != nil {
 		cancel()

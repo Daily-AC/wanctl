@@ -41,6 +41,7 @@ pub enum Error {
     Busy,
     Closed,
     OutcomeUnknown,
+    PhysicalCooldown,
 }
 
 impl From<io::Error> for Error {
@@ -61,6 +62,8 @@ pub struct Device {
     pub view: bool,
     pub control: bool,
     synthetic: bool,
+    #[serde(default)]
+    display: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -93,7 +96,11 @@ pub struct Binding {
 // target and the generation (including the sorted pin set) are inseparable.
 #[derive(Clone, Serialize)]
 pub struct Target {
-    handle: String,
+    // The legacy field remains synthetic-only even on dual-source devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_handle: Option<String>,
     #[serde(flatten)]
     device: Device,
     #[serde(skip)]
@@ -122,7 +129,8 @@ impl Presented {
             devices.push(match entry {
                 Some(e) => e.clone(),
                 None => Target {
-                    handle: request_id()?,
+                    handle: device.synthetic.then(request_id).transpose()?,
+                    display_handle: device.display.then(request_id).transpose()?,
                     device,
                     binding: gallery.binding.clone(),
                 },
@@ -141,7 +149,9 @@ impl Presented {
         let index = self
             .devices
             .iter()
-            .position(|e| e.handle == handle)
+            .position(|e| {
+                e.handle.as_deref() == Some(handle) || e.display_handle.as_deref() == Some(handle)
+            })
             .ok_or(Error::Stale)?;
         let target = &self.devices[index];
         if target.binding != live.binding || !live.devices.contains(&target.device) {
@@ -151,7 +161,17 @@ impl Presented {
             return Err(Error::Stale);
         }
         let d = &target.device;
-        if !d.online || !d.view || !matches!(intent, Intent::View) && !d.control {
+        let source = match intent {
+            Intent::DisplayView | Intent::DisplayHuman | Intent::DisplayAi => {
+                target.display_handle.as_deref()
+            }
+            Intent::View | Intent::Human | Intent::Ai => target.handle.as_deref(),
+        };
+        if source != Some(handle)
+            || !d.online
+            || !d.view
+            || !matches!(intent, Intent::View | Intent::DisplayView) && !d.control
+        {
             return Err(Error::Untrusted);
         }
         Ok(target.clone())
@@ -393,6 +413,7 @@ async fn submit<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, req: Request<'_>)
         ("error", "invalid_clientd_request") => Err(Error::Unsupported),
         ("error", "stale_epoch") => Err(Error::Stale),
         ("error", "busy") => Err(Error::Busy),
+        ("error", "physical_cooldown") => Err(Error::PhysicalCooldown),
         ("error", "denied") => Err(Error::Untrusted),
         _ => Err(Error::OutcomeUnknown),
     }

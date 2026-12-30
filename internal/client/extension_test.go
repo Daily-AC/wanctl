@@ -224,3 +224,12 @@ func TestDesktopHandshakeCannotRewriteProfilePins(t *testing.T) {
 		})
 	}
 }
+
+func TestDisplayHintsSurviveWarmGallery(t *testing.T) {
+	p := peerInfo{Display: map[string]string{"host": "windows"}, Desktop: map[string]string{"host": "windows"}}
+	c := clonePeerInfo(p)
+	delete(p.Display, "host")
+	if c.Display["host"] != "windows" || c.Desktop["host"] != "windows" {
+		t.Fatal("display capabilities lost from cached pins")
+	}
+}

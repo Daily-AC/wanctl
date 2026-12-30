@@ -688,7 +688,7 @@ func (p *SessionPool) putResolved(key resolveCacheKey, res resolvedTarget) {
 }
 
 func clonePeerInfo(in peerInfo) peerInfo {
-	out := peerInfo{Namespace: in.Namespace, Desktop: maps.Clone(in.Desktop)}
+	out := peerInfo{Namespace: in.Namespace, Desktop: maps.Clone(in.Desktop), Display: maps.Clone(in.Display)}
 	if in.Devices != nil {
 		out.Devices = append([]string(nil), in.Devices...)
 	}

@@ -33,6 +33,7 @@ function disconnect() {
   if (!call) return closing
   // Fence locally before any await. Old handlers cannot send to the next peer.
   call.armed = false
+  call.keys.clear()
   clearTimeout(call.timeout)
   clearInterval(call.watch)
   if (call.dc?.readyState === "open") {
@@ -53,7 +54,7 @@ function disconnect() {
 }
 
 async function ended(text, cause) {
-  const refused = !current?.id && ["busy", "untrusted", "unsupported"].includes(cause)
+  const refused = cause === "physical_cooldown" || !current?.id && ["busy", "untrusted", "unsupported"].includes(cause)
   const pending = disconnect()
   controls("正在停止", "本地输入已断开。")
   $("stop").hidden = true
@@ -85,7 +86,8 @@ export function stopViewer() {
 
 function fail(call, error) {
   if (!live(call)) return
-  ended(error === "unsupported" ? "当前桌面服务不支持远程桌面。" :
+  ended(error === "physical_cooldown" ? "设备上有人操作，请等两秒再申请控制。" :
+    error === "unsupported" ? "当前桌面服务不支持远程桌面。" :
     error === "untrusted" ? "本次请求未获批准。" :
     error === "busy" ? "设备正由其他人控制。" :
     error === "outcome_unknown" ? "连接中断，未自动重试。" : "桌面连接已结束。", error)
@@ -108,7 +110,7 @@ function update(call) {
     video.focus({ preventScroll: true })
   }
   clearTimeout(call.timeout)
-  if (armed) controls("你在控制", device.synthetic ? "测试输入不会操作真实设备。" : "实体操作或 Esc 会立即停止控制。", "give")
+  if (armed) controls("你在控制", device.live ? "实体操作或 Esc 会立即停止控制。" : "测试输入不会操作真实设备。", "give")
   else if (mode === "human") controls("仅查看", "正在等待新的画面…")
   else if (mode === "ai") controls("AI 在控制", "你的键鼠输入不会发送。", "take")
   else controls("仅查看", "你的键鼠输入不会发送。", device.control ? "take" : null)
@@ -121,6 +123,10 @@ function onState(call, data) {
     const state = JSON.parse(data)
     if (!Number.isSafeInteger(state.epoch) || state.epoch < 0 || typeof state.ready !== "boolean" ||
         !["human", "view-only", "ai"].includes(state.mode) || state.epoch < (call.state?.epoch || 0)) throw "stale"
+    if (state.reason === "physical_input") {
+      ended("设备上的人已接管，远程输入已停止。", "physical_input")
+      return
+    }
     if (state.type === "rejected") throw "stale"
     if (state.type === "ack") {
       if (!call.armed || state.epoch !== call.epoch || state.seq !== call.ack + 1 || state.seq > call.seq) throw "stale"
@@ -161,7 +167,7 @@ function sendSignal(call, payload) {
 
 async function connect(intent) {
   disconnect()
-  const call = { intent, ack: 0, sending: Promise.resolve(), armed: false, playing: false }
+  const call = { intent, keys: new Set(), ack: 0, sending: Promise.resolve(), armed: false, playing: false }
   current = call
   controls("仅查看", intent === "view" ? "正在建立加密连接…" : "正在等待设备批准…")
   message(intent === "view" ? "正在连接桌面…" : intent === "human" ? "正在申请接管…" : "正在申请交回给 AI…")
@@ -171,11 +177,20 @@ async function connect(intent) {
     if (!live(call)) return
     if (!confirmed && intent !== "view") throw "outcome_unknown"
     if (!device.handle) throw "stale"
-    call.opened = invoke("desktop_open", { handle: device.handle, intent })
+    call.opened = invoke("desktop_open", { handle: device.handle, intent: device.live ? "display_" + intent : intent })
     call.id = await call.opened
     if (!live(call)) return
     const pc = call.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: "max-bundle" })
-    pc.addTransceiver("video", { direction: "recvonly" })
+    const videoTrack = pc.addTransceiver("video", { direction: "recvonly" })
+    if (device.live) {
+      const codecs = RTCRtpReceiver.getCapabilities("video")?.codecs.filter(codec => {
+        const params = codec.sdpFmtpLine?.toLowerCase().split(";").map(s => s.trim())
+        return codec.mimeType.toLowerCase() === "video/h264" && params?.includes("packetization-mode=1") &&
+          params.includes("profile-level-id=42e01f")
+      })
+      if (!codecs?.length) throw "unsupported"
+      videoTrack.setCodecPreferences?.(codecs)
+    }
     const dc = call.dc = pc.createDataChannel("input", { ordered: true, protocol: "wanctl.input.v1" })
     dc.onopen = () => update(call)
     dc.onmessage = event => onState(call, event.data)
@@ -224,11 +239,12 @@ async function connect(intent) {
   } catch (error) { fail(call, error) }
 }
 
-export function openViewer(d) {
-  device = d
+export function openViewer(d, live = false) {
+  if (live ? !d.display : !d.synthetic) return
+  device = { control: d.control, live, handle: live ? d.display_handle : d.handle }
   refreshRequired = false
   $("viewerName").textContent = d.name
-  $("source").textContent = d.synthetic ? "本机合成画面" : "远程桌面"
+  $("source").textContent = live ? "实时桌面" : "本机合成画面"
   dialog.showModal()
   connect("view")
 }
@@ -239,6 +255,7 @@ function input(event) {
   if (call.dc.bufferedAmount > 16384 || call.seq - call.ack >= 128) return fail(call, "closed")
   try {
     call.dc.send(JSON.stringify({ ...event, epoch: call.epoch, seq: ++call.seq }))
+    return true
   } catch { fail(call, "closed") }
 }
 
@@ -265,15 +282,33 @@ for (const type of ["pointerdown", "pointermove", "pointerup"]) {
 }
 video.onpointercancel = stopViewer
 video.oncontextmenu = event => event.preventDefault()
-for (const type of ["keydown", "keyup"]) {
-  video.addEventListener(type, event => {
-    if (!current?.armed || event.metaKey || event.ctrlKey || event.altKey || !allowedKey.test(event.code)) return
-    event.preventDefault()
-    if (!event.repeat) input({ type, code: event.code })
-  })
+video.addEventListener("keydown", event => {
+  const call = current
+  const { code } = event
+  if (!call?.armed || event.metaKey || event.ctrlKey || event.altKey || !allowedKey.test(code)) return
+  event.preventDefault()
+  if (!event.repeat && !call.keys.has(code) && input({ type: "keydown", code })) call.keys.add(code)
+})
+
+// A held key still needs its up after modifiers or keyboard focus change.
+function releaseKey(event) {
+  const call = current
+  const { code } = event
+  if (!call?.armed || !call.keys.has(code)) return
+  event.preventDefault()
+  if (input({ type: "keyup", code })) call.keys.delete(code)
 }
-window.addEventListener("blur", () => {
+video.addEventListener("keyup", releaseKey)
+document.addEventListener("keyup", event => {
+  if (event.target !== video) releaseKey(event)
+}, true)
+
+function stopControl() {
   if (current && current.intent !== "view") stopViewer()
+}
+window.addEventListener("blur", stopControl)
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopControl()
 })
 $("back").onclick = () => { disconnect(); dialog.close() }
 $("take").onclick = () => { if (device.control && current && !$("take").hidden) connect("human") }

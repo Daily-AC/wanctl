@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,8 +13,10 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"wanctl/plugins/remote-desktop/capture"
+	"wanctl/plugins/remote-desktop/input"
 )
 
 const (
@@ -79,13 +80,17 @@ type session struct {
 	source       capture.Source
 	apply        Apply
 	api          *webrtc.API
-	inputStopped func() // local stdio only, never part of signaling
+	monitor      *input.Monitor
+	display      *display
+	inputStopped func(Cause, error) // local stdio only, never part of signaling
 }
 
 // An input-only offer or an inactive video section cannot provide the
 // required post-grant observation. Limit a session to one receive-only
 // video stream and the negotiated SCTP transport.
-func viewerOffer(offer webrtc.SessionDescription) bool {
+const h264FMTP = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+
+func viewerOffer(offer webrtc.SessionDescription, h264 bool) bool {
 	description, err := offer.Unmarshal()
 	if err != nil || len(description.MediaDescriptions) != 2 {
 		return false
@@ -97,8 +102,28 @@ func viewerOffer(offer webrtc.SessionDescription) bool {
 			if _, recv := m.Attribute("recvonly"); !recv || m.MediaName.Port.Value == 0 {
 				return false
 			}
-			for _, a := range m.Attributes {
-				if a.Key == "rtpmap" && strings.HasSuffix(strings.ToUpper(a.Value), " VP8/90000") {
+			for _, pt := range m.MediaName.Formats {
+				var codec, profile, packet bool
+				for _, a := range m.Attributes {
+					value, ok := strings.CutPrefix(strings.ToLower(a.Value), pt+" ")
+					if !ok {
+						continue
+					}
+					switch a.Key {
+					case "rtpmap":
+						codec = value == "vp8/90000" && !h264 || value == "h264/90000" && h264
+					case "fmtp":
+						for _, param := range strings.Split(value, ";") {
+							switch strings.TrimSpace(param) {
+							case "profile-level-id=42e01f":
+								profile = true
+							case "packetization-mode=1":
+								packet = true
+							}
+						}
+					}
+				}
+				if codec && (!h264 || profile && packet) {
 					video = true
 				}
 			}
@@ -115,15 +140,13 @@ type reply struct {
 	Status
 }
 
-var keyCode = regexp.MustCompile(`^(Key[A-Z]|Digit[0-9]|Arrow(Up|Down|Left|Right)|Enter|Backspace|Space|Tab|Delete|Home|End|PageUp|PageDown|ShiftLeft|ShiftRight)$`)
-
 func (e Input) valid() bool {
 	if e.Epoch == 0 || e.Seq == 0 {
 		return false
 	}
 	switch e.Type {
 	case "keydown", "keyup":
-		return e.Button == nil && e.X == nil && e.Y == nil && keyCode.MatchString(e.Code)
+		return e.Button == nil && e.X == nil && e.Y == nil && input.Allowed(e.Code)
 	case "pointermove", "pointerdown", "pointerup":
 		return e.Code == "" && e.X != nil && e.Y != nil && e.Button != nil &&
 			*e.X >= 0 && *e.X <= 1 && *e.Y >= 0 && *e.Y <= 1 && *e.Button >= 0 && *e.Button <= 2
@@ -138,27 +161,41 @@ func reliable(dc *webrtc.DataChannel) bool {
 
 // One peer never impersonates OpenCU. Its only possible writer is the
 // particular human lease issued for this open, even when an AI lease exists.
+func (s *session) stopInput(reason Cause) {
+	if s.monitor != nil && !s.monitor.Active() {
+		reason = PhysicalInput
+	}
+	s.control.Revoke(reason)
+	if s.inputStopped != nil {
+		s.inputStopped(reason, s.control.join())
+	}
+}
+
 func (s *session) input(l *Lease, msg webrtc.DataChannelMessage) reply {
 	var e Input
 	if !msg.IsString || len(msg.Data) > 1024 || strict(msg.Data, &e) != nil {
 		return reply{Type: "rejected", Status: s.control.status()}
 	}
 	if e.Type == "stop" || e.Type == "keydown" && e.Code == "Escape" {
-		s.control.Revoke(Escape)
-		if s.inputStopped != nil {
-			s.inputStopped()
-		}
+		s.stopInput(Escape)
 		return reply{Type: "state", Status: s.control.status()}
 	}
 	kind := "rejected"
-	if e.valid() && l != nil && l.binding == s.id && l.Mode == Human && s.apply != nil &&
-		s.control.Dispatch(l, e, s.apply) == nil {
-		kind = "ack"
+	if e.valid() && l != nil && l.binding == s.id && l.Mode == Human && s.apply != nil {
+		if err := s.control.Dispatch(l, e, s.apply); err == nil {
+			kind = "ack"
+		} else if errors.Is(err, input.ErrDenied) {
+			if !s.monitor.Active() {
+				s.stopInput(PhysicalInput)
+			} else {
+				s.stopInput(Stopped)
+			}
+		}
 	}
 	return reply{Type: kind, Seq: e.Seq, Status: s.control.status()}
 }
 
-func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signal) error {
+func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signal) (result error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer s.source.Close()
 	defer cancel()
@@ -169,9 +206,29 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	}
 	var workers sync.WaitGroup
 	defer func() { cancel(); pc.Close(); workers.Wait() }()
-	defer s.control.Revoke(Disconnected)
+	defer func() {
+		s.control.Revoke(Disconnected)
+		if err := s.control.join(); err != nil {
+			result = errors.Join(errCleanup, result, err)
+		}
+	}()
+	if s.monitor != nil {
+		workers.Go(func() {
+			select {
+			case <-s.monitor.Stopped():
+				s.stopInput(PhysicalInput)
+			case <-ctx.Done():
+			}
+		})
+	}
 
-	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}, "desktop", "wanctl")
+	source, h264 := s.source.(capture.H264Source)
+	codec := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}
+	if h264 {
+		codec.MimeType = webrtc.MimeTypeH264
+		codec.SDPFmtpLine = h264FMTP
+	}
+	track, err := webrtc.NewTrackLocalStaticSample(codec, "desktop", "wanctl")
 	if err != nil {
 		return err
 	}
@@ -179,11 +236,26 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 	if err != nil {
 		return err
 	}
+	if h264 {
+		codec.RTCPFeedback = []webrtc.RTCPFeedback{{Type: "nack", Parameter: "pli"}, {Type: "nack"}}
+		if err := pc.GetTransceivers()[0].SetCodecPreferences([]webrtc.RTPCodecParameters{{RTPCodecCapability: codec, PayloadType: 106}}); err != nil {
+			return err
+		}
+	}
 	// The sender's interceptor chain needs an active RTCP reader.
 	workers.Go(func() {
 		for {
-			if _, _, err := sender.ReadRTCP(); err != nil {
+			packets, _, err := sender.ReadRTCP()
+			if err != nil {
 				return
+			}
+			if h264 {
+				for _, p := range packets {
+					switch p.(type) {
+					case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+						source.RequestKeyFrame()
+					}
+				}
 			}
 		}
 	})
@@ -259,7 +331,7 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 		return errProtocol
 	}
 	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: first.SDP}
-	if !viewerOffer(offer) || pc.SetRemoteDescription(offer) != nil {
+	if !viewerOffer(offer, h264) || pc.SetRemoteDescription(offer) != nil {
 		return errProtocol
 	}
 	ans, err := pc.CreateAnswer(nil)
@@ -313,6 +385,10 @@ func (s *session) run(parent context.Context, in <-chan Signal, out chan<- Signa
 			}
 		case dc = <-opened:
 			if s.approved != nil {
+				if s.monitor != nil && !s.monitor.Active() {
+					s.stopInput(PhysicalInput)
+					return errStopped
+				}
 				l, err := s.control.TryAcquire(ctx, s.approved)
 				if err != nil {
 					return err

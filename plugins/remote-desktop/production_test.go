@@ -24,8 +24,9 @@ import (
 // The peer negotiates through Sessions over clientd; all media and input
 // use the independent loopback DTLS-SRTP/SCTP connection.
 type rustShell struct {
-	in  io.WriteCloser
-	out *bufio.Scanner
+	display bool
+	in      io.WriteCloser
+	out     *bufio.Scanner
 }
 
 func openShell(t *testing.T) *rustShell {
@@ -44,7 +45,7 @@ func openShell(t *testing.T) *rustShell {
 	t.Cleanup(func() { input.Close(); _ = cmd.Wait() })
 	s := bufio.NewScanner(output)
 	s.Buffer(nil, 512<<10)
-	return &rustShell{input, s}
+	return &rustShell{in: input, out: s, display: os.Getenv("WANCTL_E2E_DISPLAY") != ""}
 }
 
 type command map[string]any
@@ -82,8 +83,9 @@ func (s *rustShell) gallery(t *testing.T) string {
 	t.Helper()
 	var result struct {
 		Devices []struct {
-			ID, Handle, Name, Platform       string
-			Online, View, Control, Synthetic bool
+			DisplayHandle                             string `json:"display_handle"`
+			ID, Handle, Name, Platform                string
+			Online, View, Control, Synthetic, Display bool
 		}
 	}
 	s.invoke(t, command{"op": "gallery"}, &result)
@@ -91,8 +93,14 @@ func (s *rustShell) gallery(t *testing.T) string {
 		t.Fatal("missing authorized gallery device")
 	}
 	d := result.Devices[0]
-	if d.Name != "studio" || !strings.HasPrefix(d.ID, "lab/") || d.Platform == "" || !d.Online || !d.View || !d.Control || !d.Synthetic || !noncePattern.MatchString(d.Handle) {
+	if d.Display != s.display || d.Name != "studio" || !strings.HasPrefix(d.ID, "lab/") || d.Platform == "" || !d.Online || !d.View || !d.Control || !d.Synthetic || !noncePattern.MatchString(d.Handle) {
 		t.Fatal("invalid gallery metadata")
+	}
+	if s.display {
+		if !noncePattern.MatchString(d.DisplayHandle) || d.DisplayHandle == d.Handle {
+			t.Fatal("non-distinct source handles")
+		}
+		return d.DisplayHandle
 	}
 	return d.Handle
 }
@@ -110,6 +118,9 @@ func (s *rustShell) live(t *testing.T, mode Mode) *liveViewer {
 	if mode == ViewOnly {
 		intent = "view"
 	}
+	if s.display {
+		intent = "display_" + intent
+	}
 	var id string
 	handle := s.gallery(t)
 	s.invoke(t, command{"op": "open", "handle": handle, "intent": intent}, &id)
@@ -123,7 +134,7 @@ func (s *rustShell) live(t *testing.T, mode Mode) *liveViewer {
 	pc, err := loopbackAPI().NewPeerConnection(webrtc.Configuration{})
 	must(t, err)
 	t.Cleanup(func() { cancel(); pc.Close() })
-	v := &viewer{pc: pc, frames: make(chan []byte, 8), replies: make(chan reply, 64), cancel: cancel}
+	v := &viewer{h264: s.display, pc: pc, frames: make(chan []byte, 8), replies: make(chan reply, 64), cancel: cancel}
 	v.negotiate(t, ctx, id, func(sig Signal) {
 		s.invoke(t, command{"op": "send", "signal": sig}, nil)
 	}, func() Signal {
@@ -140,8 +151,12 @@ func (s *rustShell) live(t *testing.T, mode Mode) *liveViewer {
 	if pair == nil || !net.ParseIP(pair.Local.Address).IsLoopback() || !net.ParseIP(pair.Remote.Address).IsLoopback() {
 		t.Fatal("non-loopback ICE route")
 	}
-	decodeVP8(t, v)
-	t.Logf("%s epoch %d: 3 decrypted, decoded VP8 frames and ordered reliable input", mode, state.Epoch)
+	if s.display {
+		decodeH264(t, v)
+	} else {
+		decodeVP8(t, v)
+		t.Logf("%s epoch %d: 3 decrypted, decoded VP8 frames and ordered reliable input", mode, state.Epoch)
+	}
 	return &liveViewer{v, id, s, state.Epoch}
 }
 
@@ -255,6 +270,48 @@ func TestProductionViewer(t *testing.T) {
 		}
 	}
 	s := openShell(t)
+	if s.display {
+		view := s.live(t, ViewOnly)
+		view.input(t, false)
+		view.close(t, true)
+		request("quiescent")
+		refused := func(want string) {
+			var id string
+			s.invoke(t, command{"op": "open", "handle": s.gallery(t), "intent": "display_human"}, &id)
+			if code := s.call(t, command{"op": "receive", "id": id}, nil); code != want {
+				t.Fatalf("display admission got %s want %s", code, want)
+			}
+			if code := s.call(t, command{"op": "close", "id": id}, nil); code != want {
+				t.Fatalf("display close got %s want %s", code, want)
+			}
+		}
+		if os.Getenv("WANCTL_E2E_DISPLAY") == "unarmed" {
+			refused("untrusted")
+			request("quiescent")
+			return
+		}
+		request("start-opencu")
+		human := s.live(t, Human)
+		human.input(t, true)
+		request("native")
+		human.send(t, Input{Type: "keydown", Code: "KeyB", Epoch: human.epoch, Seq: 3}, "ack")
+		stopped := human.state(t, ViewOnly)
+		if stopped.Cause != PhysicalInput || stopped.Epoch <= human.epoch || stopped.Ready {
+			t.Fatal("physical stop missing")
+		}
+		human.close(t, true)
+		request("quiescent")
+		refused("physical_cooldown")
+		time.Sleep(2100 * time.Millisecond)
+		ai := s.live(t, AI)
+		if ai.epoch <= human.epoch {
+			t.Fatal("stale display epoch")
+		}
+		ai.input(t, false)
+		ai.close(t, true)
+		request("quiescent")
+		return
+	}
 	for _, pair := range [][2]string{{"switch", "restore"}, {"repin", "unpin"}} {
 		handle := s.gallery(t)
 		open := command{"op": "open", "handle": handle, "intent": "human"}

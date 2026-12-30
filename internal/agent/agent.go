@@ -526,6 +526,9 @@ func (a *Agent) runWSControl(ctx context.Context, nc net.Conn, relayURL string) 
 	reg := map[string]string{"op": "register", "device": a.DeviceID(), "device_id": a.DeviceID(), "name": a.opts.Name, "fingerprint": a.id.Fingerprint, "inst": a.inst, "delegation": "1", "scoped_exec": "1"}
 	if platform := a.extensions.desktop.platform(ctx); platform != "" {
 		reg["desktop_synthetic"] = platform
+		if a.extensions.desktop.advertisesDisplay(ctx) {
+			reg["desktop_display"] = platform
+		}
 	}
 	for k, v := range a.versionFields() {
 		reg[k] = v
@@ -1258,6 +1261,9 @@ func (a *Agent) runHTTP(ctx context.Context) error {
 	q := url.Values{"device": {a.DeviceID()}, "device_id": {a.DeviceID()}, "name": {a.opts.Name}, "fp": {a.id.Fingerprint}, "inst": {a.inst}, "delegation": {"1"}, "scoped_exec": {"1"}}
 	if platform := a.extensions.desktop.platform(ctx); platform != "" {
 		q.Set("desktop_synthetic", platform)
+		if a.extensions.desktop.advertisesDisplay(ctx) {
+			q.Set("desktop_display", platform)
+		}
 	}
 	backoff := a.httpPollBackoff
 	if backoff <= 0 {
